@@ -9,6 +9,7 @@ mod health;
 mod machine;
 mod neighbors;
 mod poe;
+mod roam_signal;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,7 +42,7 @@ const MIN_FAILURES: usize = 2;
 
 /// Every rule id that `check` can report. A new rule needs a line here and a section in
 /// `skills/wrtscope/references/rules.md`.
-pub const RULES: [&str; 36] = [
+pub const RULES: [&str; 37] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -76,6 +77,7 @@ pub const RULES: [&str; 36] = [
     machine::REBOOT,
     machine::MESH,
     events::PING_PONG,
+    roam_signal::STICKY,
     events::WAN,
     STORE,
 ];
@@ -462,5 +464,6 @@ pub fn run(snapshots: &[Snapshot], runs: &[RunRecord], logs: &[DeviceLog]) -> Re
     clients::run(&mut report, &tracks);
     machine::run(&mut report, &tracks);
     events::run(&mut report, recent, &tracks, &logs);
+    roam_signal::run(&mut report, recent.last(), &logs);
     report
 }

@@ -447,6 +447,21 @@ Words used below:
 - A person can: change power or steering thresholds, one change at a time.
 - Wrong if: complete logs show fewer than 4 reversals in each hour.
 
+## roaming.client_roam_sticky_or_degraded
+
+- Looks at: the signal before and after each roam in the logs of 7 days: 802.11k beacon
+  reports (as the client hears the APs) or `usteer` lines (as the APs hear the client).
+  A client needs 3 roams with both levels, within 30 s. The two views are never mixed.
+- Info: sticky: median before a roam -78 dBm or lower. Degraded: 5 dB or more lower after,
+  in 3 or more roams and 60% or more. The thresholds are not calibrated.
+- Warn: never.
+- INDET: no log shows a signal, or no client has 3 such roams. With no roam at all, a log
+  complete for less than 90%. Do not install a steering daemon only for this.
+- Causes: sticky client, hole in the coverage, a kick by a steering daemon. They look the same.
+- Next: `wrtscope events --since 7d`, `wrtscope series clients`, `wrtscope inspect radios`.
+- A person can: change power or steering thresholds, one change at a time.
+- Wrong if: 3 later roams have a median before above -78 dBm and fewer than 60% drops.
+
 ## wan.health_degraded
 
 - Looks at: devices with the role `router`: interfaces that had a default route in a

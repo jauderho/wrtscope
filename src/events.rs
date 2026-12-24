@@ -256,8 +256,17 @@ fn restarted(before: &Batch, read: &LogRead) -> bool {
     }
 }
 
-/// What a log line says. Only lines that a rule or label uses are read.
+/// Who measured a signal level.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum View {
+    /// The client heard the AP with this BSSID (an 802.11k beacon report).
+    Client { bssid: Mac },
+    /// The AP heard the client (usteer).
+    Ap,
+}
+
+/// What a log line says. Only lines that a rule or label uses are read.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Connected {
         ifname: IfName,
@@ -280,6 +289,13 @@ pub enum Event {
     InterfaceLost {
         interface: String,
     },
+    /// The signal level of a client. `ifname` is the interface that the line names.
+    Heard {
+        ifname: IfName,
+        mac: Mac,
+        dbm: f64,
+        view: View,
+    },
     /// A line of a known kind in a form that is not known.
     Unreadable,
 }
@@ -298,6 +314,7 @@ pub fn parse(msg: &str) -> Option<Event> {
         "hostapd" => hostapd(text),
         "dropbear" => dropbear(text),
         "netifd" => netifd(text),
+        "usteer" => usteer(text),
         "login" => text.contains("root login on").then(|| Event::Login {
             user: "root".to_string(),
             from: "console".to_string(),
@@ -315,6 +332,9 @@ fn hostapd(text: &str) -> Option<Event> {
     let kind = words.next()?;
     if rest.starts_with("DFS-RADAR-DETECTED Ignoring") {
         return None;
+    }
+    if kind == "BEACON-RESP-RX" {
+        return beacon(ifname, words);
     }
     let mut known = || {
         let ifname = IfName::parse(ifname).ok()?;
@@ -334,6 +354,55 @@ fn hostapd(text: &str) -> Option<Event> {
         "AP-STA-CONNECTED" | "AP-STA-DISCONNECTED" | "DFS-RADAR-DETECTED"
     )
     .then(|| known().unwrap_or(Event::Unreadable))
+}
+
+/// The hex digits of a beacon report that reach the end of its TSF field.
+const REPORT_DIGITS: usize = 52;
+/// Higher RCPI values are reserved or say that no level is available.
+const RCPI_MAX: u8 = 219;
+
+/// `MAC token mode report`. A line that gives no level is not `Unreadable`, because that
+/// means doubt about logins.
+fn beacon<'a>(ifname: &str, mut words: impl Iterator<Item = &'a str>) -> Option<Event> {
+    let mac = Mac::parse(words.next()?).ok()?;
+    let (_token, mode, hex) = (words.next()?, words.next()?, words.next()?);
+    if mode != "00" || hex.len() < REPORT_DIGITS || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    // Byte 13 is the RCPI, bytes 15 to 20 are the BSSID.
+    let rcpi = u8::from_str_radix(hex.get(26..28)?, 16).ok()?;
+    if rcpi > RCPI_MAX {
+        return None;
+    }
+    Some(Event::Heard {
+        ifname: IfName::parse(ifname).ok()?,
+        mac,
+        dbm: f64::from(rcpi) / 2.0 - 110.0,
+        view: View::Client {
+            bssid: Mac::parse(hex.get(30..42)?).ok()?,
+        },
+    })
+}
+
+/// `usteer event=TYPE node=hostapd.IFNAME sta=MAC signal=DBM` and more words. A node of
+/// another device has its address before `#hostapd`.
+fn usteer(text: &str) -> Option<Event> {
+    let rest = text.strip_prefix("usteer event=")?;
+    let value = |key: &str| {
+        rest.split_ascii_whitespace()
+            .find_map(|word| word.strip_prefix(key)?.strip_prefix('='))
+    };
+    // 255 means no signal.
+    let dbm: i16 = value("signal")?.parse().ok()?;
+    if !(-110..=-1).contains(&dbm) {
+        return None;
+    }
+    Some(Event::Heard {
+        ifname: IfName::parse(value("node")?.strip_prefix("hostapd.")?).ok()?,
+        mac: Mac::parse(value("sta")?).ok()?,
+        dbm: f64::from(dbm),
+        view: View::Ap,
+    })
 }
 
 /// `Pubkey auth succeeded for 'root' with ... from ADDRESS:PORT` and similar.
@@ -374,7 +443,7 @@ fn netifd(text: &str) -> Option<Event> {
 }
 
 /// An event with its place in time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Placed {
     /// Collector clock. When `None`, it was between `after_ms` and `before_ms`.
     pub at_ms: Option<u64>,
@@ -438,6 +507,9 @@ pub struct Roam {
     /// Index of the device in the list of logs.
     pub from: usize,
     pub to: usize,
+    /// The interface that the client left, and the one that it joined.
+    pub from_ifname: IfName,
+    pub to_ifname: IfName,
     pub at_ms: u64,
 }
 
@@ -456,24 +528,24 @@ pub struct Roams {
 pub fn roams(logs: &[DeviceLog]) -> BTreeMap<Mac, Roams> {
     #[derive(Default)]
     struct Client {
-        connects: Vec<(u64, usize)>,
+        connects: Vec<(u64, usize, IfName)>,
         leaves: Vec<(u64, usize)>,
         unplaced: usize,
     }
     let mut clients: BTreeMap<Mac, Client> = BTreeMap::new();
     for (device, log) in logs.iter().enumerate() {
         for placed in log.events() {
-            let (mac, connect) = match placed.event {
-                Event::Connected { mac, .. } => (mac, true),
-                Event::Disconnected { mac, .. } => (mac, false),
+            let (mac, joined) = match placed.event {
+                Event::Connected { mac, ifname } => (mac, Some(ifname)),
+                Event::Disconnected { mac, .. } => (mac, None),
                 _ => continue,
             };
             let client = clients.entry(mac).or_default();
-            match placed.at_ms {
-                Some(at) if connect => client.connects.push((at, device)),
-                Some(at) => client.leaves.push((at, device)),
-                None if connect => client.unplaced += 1,
-                None => {}
+            match (placed.at_ms, joined) {
+                (Some(at), Some(ifname)) => client.connects.push((at, device, ifname)),
+                (Some(at), None) => client.leaves.push((at, device)),
+                (None, Some(_)) => client.unplaced += 1,
+                (None, None) => {}
             }
         }
     }
@@ -486,14 +558,17 @@ pub fn roams(logs: &[DeviceLog]) -> BTreeMap<Mac, Roams> {
     clients
         .into_iter()
         .map(|(mac, mut client)| {
-            client.connects.sort_unstable();
+            client
+                .connects
+                .sort_by_key(|(at, device, _)| (*at, *device));
             let mut out = Roams {
                 chains: vec![Vec::new()],
                 unordered: client.unplaced,
             };
-            let mut last: Option<(u64, usize)> = None;
-            for (at, device) in client.connects {
-                let Some((since, previous)) = last.replace((at, device)) else {
+            let mut last: Option<(u64, usize, IfName)> = None;
+            for (at, device, ifname) in client.connects {
+                let Some((since, previous, left)) = last.replace((at, device, ifname.clone()))
+                else {
                     continue;
                 };
                 if device == previous {
@@ -514,6 +589,8 @@ pub fn roams(logs: &[DeviceLog]) -> BTreeMap<Mac, Roams> {
                     chain.push(Roam {
                         from: previous,
                         to: device,
+                        from_ifname: left,
+                        to_ifname: ifname,
                         at_ms: at,
                     });
                 }

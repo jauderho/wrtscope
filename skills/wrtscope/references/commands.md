@@ -348,6 +348,7 @@ INDET roaming.client_alternate_ap_observed: ap-two: needs DAWN
 INDET ap_health.port_errors_or_flaps_climbing: ap-one lan1: link changes are not collected
 INDET ap_health.port_errors_or_flaps_climbing: ap-two lan1: link changes are not collected
 INDET wan.health_degraded: no device with the role router is recorded
+INDET roaming.client_roam_sticky_or_degraded: no log shows the signal at a roam: DAWN with 802.11k beacon reports, or usteer with event_log_types, gives it. Do not install one only for this
 ```
 
 ## explain

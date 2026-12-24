@@ -87,7 +87,13 @@ fn incomplete(log: Option<&DeviceLog>, now: u64) -> Option<String> {
     })
 }
 
-fn coverage(report: &mut Report, rule: &'static str, name: &str, logs: &[DeviceLog], now: u64) {
+pub(super) fn coverage(
+    report: &mut Report,
+    rule: &'static str,
+    name: &str,
+    logs: &[DeviceLog],
+    now: u64,
+) {
     if let Some(why) = incomplete(log_of(logs, name), now) {
         report.unknown(rule, format!("{name}: {why}"));
     }

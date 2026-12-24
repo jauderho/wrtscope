@@ -1,0 +1,237 @@
+//! Rule 26: the signal of a client at the moment of a roam.
+//!
+//! The client view (how the client hears each AP) and the AP view (how each AP hears the
+//! client) are different numbers, so one judgment uses one view only.
+
+use std::collections::BTreeMap;
+
+use super::events::coverage;
+use super::{Node, Report, Severity, ap_count, window};
+use crate::events::{DeviceLog, Event, Roam, View, roams};
+use crate::radio::{self, reply};
+use crate::record::Snapshot;
+use crate::registry::Source;
+use crate::series::median;
+use crate::types::{IfName, Mac};
+
+pub(super) const STICKY: &str = "roaming.client_roam_sticky_or_degraded";
+
+/// A level counts for a roam when it is at most this far from it.
+const NEAR_MS: u64 = 30_000;
+/// Roams with a level on both sides.
+const MIN_PAIRS: usize = 3;
+const STICKY_DBM: f64 = -78.0;
+const DROP_DB: f64 = 5.0;
+const MIN_DROPS: usize = 3;
+const DROP_PERCENT: usize = 60;
+
+/// Time and dBm.
+type Levels = Vec<(u64, f64)>;
+
+#[derive(Default)]
+struct Samples {
+    /// By client and BSSID. Any device can log these.
+    client: BTreeMap<(Mac, Mac), Levels>,
+    /// By client, index of the log and interface.
+    ap: BTreeMap<(Mac, usize, IfName), Levels>,
+    any: bool,
+}
+
+fn samples(logs: &[DeviceLog]) -> Samples {
+    let mut out = Samples::default();
+    for (device, log) in logs.iter().enumerate() {
+        for placed in log.events() {
+            let Event::Heard {
+                ifname,
+                mac,
+                dbm,
+                view,
+            } = placed.event
+            else {
+                continue;
+            };
+            out.any = true;
+            let Some(at) = placed.at_ms else {
+                continue;
+            };
+            let list = match view {
+                View::Client { bssid } => out.client.entry((mac, bssid)).or_default(),
+                View::Ap => out.ap.entry((mac, device, ifname)).or_default(),
+            };
+            list.push((at, dbm));
+        }
+    }
+    out
+}
+
+/// The levels before and after one roam.
+struct Pair {
+    at_ms: u64,
+    before: f64,
+    after: f64,
+}
+
+/// The newest level at or before the roam, and the level nearest to it on either side.
+fn pair(at: u64, left: Option<&Levels>, joined: Option<&Levels>) -> Option<Pair> {
+    let before = left?
+        .iter()
+        .filter(|(t, _)| *t <= at && at - *t <= NEAR_MS)
+        .max_by_key(|(t, _)| *t)?;
+    let after = joined?
+        .iter()
+        .filter(|(t, _)| t.abs_diff(at) <= NEAR_MS)
+        // At the same distance, the level after the roam is used.
+        .min_by_key(|(t, _)| (t.abs_diff(at), *t < at))?;
+    Some(Pair {
+        at_ms: at,
+        before: before.1,
+        after: after.1,
+    })
+}
+
+/// The BSSID of each interface in the newest snapshot, by device name and interface.
+fn bssid(snapshot: &Snapshot, device: &str, ifname: &IfName) -> Option<Mac> {
+    let device = snapshot.devices.iter().find(|d| d.name == device)?;
+    let info = reply(device, &Source::IwinfoInfo(ifname.clone())).ok()?;
+    Mac::parse(info.get("bssid")?.as_str()?).ok()
+}
+
+/// The roams of one client that have a level on both sides. `levels` gives the levels of one
+/// view for a device and an interface.
+fn pairs<'a>(roams: &[Roam], levels: impl Fn(usize, &IfName) -> Option<&'a Levels>) -> Vec<Pair> {
+    roams
+        .iter()
+        .filter_map(|r| {
+            pair(
+                r.at_ms,
+                levels(r.from, &r.from_ifname),
+                levels(r.to, &r.to_ifname),
+            )
+        })
+        .collect()
+}
+
+fn judge(report: &mut Report, mac: &Mac, total: usize, pairs: &[Pair], view: &str) {
+    let Some(before) = median(pairs.iter().map(|p| p.before)) else {
+        return;
+    };
+    let count = pairs.len();
+    let drops = pairs
+        .iter()
+        .filter(|p| p.before - p.after >= DROP_DB)
+        .count();
+    let sticky = before <= STICKY_DBM;
+    let degraded = drops >= MIN_DROPS && drops * 100 >= count * DROP_PERCENT;
+    let (met, what) = match (sticky, degraded) {
+        (true, true) => (
+            "sticky and degraded",
+            "leaves an AP late and often gets a weaker one",
+        ),
+        (true, false) => ("sticky", "leaves an AP late"),
+        (false, true) => ("degraded", "often roams to a weaker AP"),
+        (false, false) => return,
+    };
+    let mut times: Vec<u64> = pairs.iter().map(|p| p.at_ms).collect();
+    times.sort_unstable();
+    report.find(
+        STICKY,
+        Severity::Info,
+        format!("{mac}: the client {what}"),
+        vec![
+            format!("condition: {met}"),
+            format!(
+                "median signal before a roam: {before} dBm; sticky at {STICKY_DBM} dBm or lower"
+            ),
+            format!(
+                "{drops} of {count} roams ({}%) are {DROP_DB} dB or more weaker after; degraded \
+                 at {MIN_DROPS} roams and {DROP_PERCENT}%",
+                drops * 100 / count
+            ),
+            format!("{count} of {total} roams have a signal before and after"),
+            format!("view: {view}"),
+            window("roam", times),
+            "a sticky client, a hole in the coverage and a kick by a steering daemon look the same"
+                .to_string(),
+        ],
+        "3 later roams with a median before above -78 dBm and fewer than 60% drops disprove \
+         this.",
+    );
+}
+
+pub(super) fn run(report: &mut Report, newest: Option<&Snapshot>, logs: &[DeviceLog]) {
+    let Some(snapshot) = newest.filter(|s| !s.devices.is_empty()) else {
+        let reason = match newest {
+            Some(_) => "the newest snapshot has no device",
+            None => "no snapshot is recorded",
+        };
+        report.unknown(STICKY, reason.to_string());
+        return;
+    };
+    let nodes: Vec<Node> = snapshot
+        .devices
+        .iter()
+        .map(|device| Node {
+            device,
+            radios: radio::radios(device),
+        })
+        .collect();
+    // A device with unknown radios can be an AP.
+    let aps = nodes
+        .iter()
+        .filter(|n| n.radios.is_err() || ap_count(std::slice::from_ref(*n)) > 0);
+    if ap_count(&nodes) < 2 {
+        for node in aps {
+            if let Err(why) = &node.radios {
+                report.unknown(STICKY, format!("{}: {why}", node.name()));
+            }
+        }
+        return;
+    }
+    let samples = samples(logs);
+    if !samples.any {
+        report.unknown(
+            STICKY,
+            "no log shows the signal at a roam: DAWN with 802.11k beacon reports, or usteer \
+             with event_log_types, gives it. Do not install one only for this"
+                .to_string(),
+        );
+        return;
+    }
+    let (mut total, mut most_client, mut most_ap, mut judged) = (0, 0, 0, false);
+    for (mac, client) in roams(logs) {
+        let list: Vec<Roam> = client.chains.into_iter().flatten().collect();
+        total += list.len();
+        let by_client = pairs(&list, |device, ifname| {
+            let bssid = bssid(snapshot, &logs.get(device)?.name, ifname)?;
+            samples.client.get(&(mac.clone(), bssid))
+        });
+        let by_ap = pairs(&list, |device, ifname| {
+            samples.ap.get(&(mac.clone(), device, ifname.clone()))
+        });
+        most_client = most_client.max(by_client.len());
+        most_ap = most_ap.max(by_ap.len());
+        let (chosen, view) = if by_client.len() >= MIN_PAIRS {
+            (by_client, "as the client hears the APs")
+        } else if by_ap.len() >= MIN_PAIRS {
+            (by_ap, "as the APs hear the client")
+        } else {
+            continue;
+        };
+        judged = true;
+        judge(report, &mac, list.len(), &chosen, view);
+    }
+    if total == 0 {
+        for node in aps {
+            coverage(report, STICKY, node.name(), logs, snapshot.taken_ms);
+        }
+    } else if !judged {
+        report.unknown(
+            STICKY,
+            format!(
+                "{total} roams, but no client has {MIN_PAIRS} with a signal before and after; \
+                 most for one client: {most_client} as the client hears the APs, {most_ap} as \
+                 the APs hear it"
+            ),
+        );
+    }
+}

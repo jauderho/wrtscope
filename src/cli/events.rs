@@ -208,7 +208,7 @@ fn entries(log: &DeviceLog, since: u64) -> (Vec<Row>, usize) {
                 unreadable += 1;
                 continue;
             }
-            Event::Connected { .. } | Event::Disconnected { .. } => continue,
+            Event::Connected { .. } | Event::Disconnected { .. } | Event::Heard { .. } => continue,
         };
         rows.push(Row::new(&log.name, placed.at_ms, placed.before_ms, what));
     }
