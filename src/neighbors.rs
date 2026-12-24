@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::radio::{radios, reply};
+use crate::radio::{Band, radios, reply};
 use crate::record::{DeviceSnapshot, Snapshot};
 use crate::registry::Source;
 use crate::types::{IfName, Mac};
@@ -31,7 +31,8 @@ pub(crate) fn neighbor(row: &Value) -> Option<(Mac, Neighbor)> {
     let signal = row.get("signal")?.as_i64().filter(|s| *s < 0)?;
     let part = |name: &str| row.get(name);
     let number = |from: Option<&Value>, name: &str| from?.get(name)?.as_u64();
-    // At 5 GHz `center_freq_1` is a channel number. A wide network is never made narrower.
+    // `center_freq_1` is a channel number. A wide network is never made narrower.
+    let band = Band::of_frequency(mhz).filter(|b| *b != Band::G2);
     let wide = ["eht_operation", "he_operation", "vht_operation"]
         .iter()
         .filter_map(|name| {
@@ -41,8 +42,8 @@ pub(crate) fn neighbor(row: &Value) -> Option<(Mac, Neighbor)> {
                 320 => 320,
                 _ => return None,
             };
-            let center = number(part(name), "center_freq_1").filter(|c| (36..=177).contains(c))?;
-            (mhz >= 4900).then_some((5000 + 5 * center - width / 2, 5000 + 5 * center + width / 2))
+            let center = band?.frequency(number(part(name), "center_freq_1")?)?;
+            Some((center - width / 2, center + width / 2))
         })
         .max_by_key(|(low, high)| high - low);
     let offset = part("ht_operation")

@@ -184,6 +184,20 @@ mod t {
         assert!(!says(finding, &mac(0x31)));
     }
 
+    /// The same channel numbers are other frequencies at 5 and 6 GHz.
+    #[test]
+    fn the_center_of_a_wide_network_depends_on_the_band() {
+        let wide = |mhz: u64| {
+            let mut row = row(0x31, mhz, -60);
+            row["he_operation"] = json!({"channel_width": 80, "center_freq_1": 39});
+            row
+        };
+        // 6105-6185 MHz is far from our 5170-5250 MHz.
+        quiet(&one(vec![wide(6135)]));
+        let report = check(&one(vec![wide(5180)]));
+        assert!(says(only(&report), "5155-5235 MHz"));
+    }
+
     #[test]
     fn signal_and_frequency_boundaries() {
         only(&check(&one(vec![row(0x31, 5180, -72)])));

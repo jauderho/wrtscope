@@ -183,6 +183,8 @@ pub enum Source {
     DawnNetwork,
     UsteerClients,
     Mwan3Status,
+    /// The PoE state of `realtek-poe`.
+    PoeInfo,
     /// The whole log buffer. Not part of a snapshot.
     Log,
     IwinfoInfo(IfName),
@@ -226,6 +228,7 @@ impl Source {
             Self::DawnNetwork => ("dawn".into(), "get_network", json!({})),
             Self::UsteerClients => ("usteer".into(), "get_clients", json!({})),
             Self::Mwan3Status => ("mwan3".into(), "status", json!({ "section": "interfaces" })),
+            Self::PoeInfo => ("poe".into(), "info", json!({})),
             // Without `stream: false` the reply is a file descriptor, not data.
             Self::Log => (
                 "log".into(),
@@ -310,6 +313,7 @@ pub fn device_plan() -> Vec<Source> {
         Source::DawnNetwork,
         Source::UsteerClients,
         Source::Mwan3Status,
+        Source::PoeInfo,
     ]);
     plan
 }

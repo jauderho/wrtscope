@@ -29,7 +29,7 @@ impl Band {
         }
     }
 
-    fn of_frequency(mhz: u64) -> Option<Self> {
+    pub(crate) fn of_frequency(mhz: u64) -> Option<Self> {
         match mhz {
             2400..=2500 => Some(Self::G2),
             4900..=5895 => Some(Self::G5),
@@ -39,7 +39,7 @@ impl Band {
     }
 
     /// Center frequency of a channel number.
-    fn frequency(self, channel: u64) -> Option<u64> {
+    pub(crate) fn frequency(self, channel: u64) -> Option<u64> {
         match (self, channel) {
             (Self::G2, 14) => Some(2484),
             (Self::G2, 1..=13) => Some(2407 + 5 * channel),

@@ -8,6 +8,7 @@ mod governance;
 mod health;
 mod machine;
 mod neighbors;
+mod poe;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,7 +41,7 @@ const MIN_FAILURES: usize = 2;
 
 /// Every rule id that `check` can report. A new rule needs a line here and a section in
 /// `skills/wrtscope/references/rules.md`.
-pub const RULES: [&str; 35] = [
+pub const RULES: [&str; 36] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -59,6 +60,7 @@ pub const RULES: [&str; 35] = [
     neighbors::STRONG,
     coverage::CLASSIFICATION,
     health::UPLINK,
+    poe::BUDGET,
     clients::AP_RETRY,
     clients::RADIO_RETRY,
     clients::AIRTIME,
@@ -345,7 +347,7 @@ const RADIO_RULES: [&str; 11] = [
     neighbors::STRONG,
 ];
 /// All rules that judge the newest snapshot only.
-const SNAPSHOT_RULES: [&str; 15] = [
+const SNAPSHOT_RULES: [&str; 16] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -361,6 +363,7 @@ const SNAPSHOT_RULES: [&str; 15] = [
     neighbors::STRONG,
     coverage::CLASSIFICATION,
     health::UPLINK,
+    poe::BUDGET,
 ];
 
 /// One device of the newest snapshot, with its radios or why they are unknown.
@@ -428,6 +431,7 @@ fn snapshot_rules(
     neighbors::run(report, &nodes, tracks, recent);
     coverage::run(report, &nodes);
     health::run(report, &nodes);
+    poe::run(report, &nodes);
 }
 
 /// Runs all rules. `snapshots` and `runs` are oldest first. `logs` has the devices of the

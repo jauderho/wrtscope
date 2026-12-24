@@ -248,6 +248,19 @@ Words used below:
 - A person can: change the cable, then the port, then look at the peer.
 - Wrong if: the link runs at the highest common speed, or the peer offers no more.
 
+## ap_health.poe_budget_high
+
+- Looks at: `poe info` of `realtek-poe` and the `pse` table of each port in
+  `network.device.status`, newest snapshot, one finding for each device.
+- Info: the consumption is 75% of the power budget or more.
+- Warn: 85% or more, or a port has a PoE fault and is not disabled.
+- INDET: no device reports PoE (a switch with a supported Realtek PoE chip needs the package
+  `realtek-poe`), the budget or a port status is not reported, or `poe info` fails.
+- Causes: too many or too large powered devices, a damaged cable or device, a short circuit.
+- Next: `wrtscope inspect ports`, `wrtscope events`, `wrtscope diff`.
+- A person can: move a powered device to another supply, or check the cable of a faulted port.
+- Wrong if: a later read is below 75% of the budget with no fault.
+
 ## capacity.ap_retry_share
 
 - Looks at: retry counter differences of all clients of one device, in UTC hours before the
