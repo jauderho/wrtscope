@@ -501,6 +501,20 @@ impl DeviceLog {
     }
 }
 
+/// The logs as they were at `to`: without the batches that were read later and without later
+/// entries. A log with no batch left is left out.
+#[must_use]
+pub fn until(mut logs: Vec<DeviceLog>, to: u64) -> Vec<DeviceLog> {
+    for log in &mut logs {
+        log.batches.retain(|b| b.read_ms <= to);
+        for batch in &mut log.batches {
+            batch.entries.retain(|e| e.at_ms.is_none_or(|at| at <= to));
+        }
+    }
+    logs.retain(|l| !l.batches.is_empty());
+    logs
+}
+
 /// A client that went from one device to another without a break.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Roam {

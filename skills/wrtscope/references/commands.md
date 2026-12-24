@@ -290,6 +290,23 @@ wrtscope doctor --device ap-one
 
 Runs all rules. Exit `1` only when there is a `WARN`.
 
+`--new` shows only what is different from the state 24 hours before the newest snapshot:
+
+```sh
+wrtscope check --new
+```
+
+| Line | Meaning |
+|---|---|
+| `NEW` | A finding that was not there |
+| `WORSE` | A finding that was `INFO` and is `WARN` now |
+| `GONE` | A finding that is not there now |
+| `NOT KNOWN NOW` | Not found now, but the rule or a device cannot be judged. Never call it gone |
+| `INDET` | Only the reasons that are new. The others still apply |
+
+Exit `1` only for a new or worse `WARN`, so use `check` to see the warnings that stay. Without a
+snapshot that is 24 hours older, it is an error (exit `2`).
+
 ```console
 $ wrtscope check
 INFO governance.channel_auto: ap-two radio0: the channel is automatic

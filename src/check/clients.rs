@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::{Report, Severity, window};
+use super::{Finding, Report, Severity, window};
 use crate::radio::{Missing, Radio, radios, reply};
 use crate::registry::Source;
 use crate::series::{
@@ -643,13 +643,20 @@ fn per_client(report: &mut Report, group: Group, mut affected: Vec<Affected>) {
         );
     }
     evidence.extend(group.notes);
-    report.find(
+    // The number of clients changes all the time, so it does not make a new finding.
+    let key = group
+        .summary
+        .replacen(&format!(" {count} clients"), " clients", 1);
+    let finding = Finding::new(
         group.rule,
         group.severity,
         group.summary,
         evidence,
-        group.falsifier,
+        group.falsifier.to_string(),
     );
+    report
+        .findings
+        .extend(finding.map(|f| Finding { key, ..f }));
 }
 
 fn signal(report: &mut Report, device: &History) {

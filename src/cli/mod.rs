@@ -1,6 +1,7 @@
 //! Command definitions and dispatch.
 
 mod change;
+mod check_new;
 mod collect;
 mod config;
 mod diff;
@@ -14,7 +15,7 @@ mod prune;
 mod series;
 mod skills;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -24,8 +25,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
-use wrtscope::check::{self, Report, Severity};
-use wrtscope::events::DeviceLog;
+use wrtscope::check::{self, Finding, Indeterminate, Report, Severity};
+use wrtscope::events::{self as log_events, DeviceLog};
 use wrtscope::inventory::{Inventory, xdg_dir};
 use wrtscope::ledger::Entry;
 use wrtscope::record::Snapshot;
@@ -77,6 +78,9 @@ enum Command {
     },
     /// Run the rules over the recorded data
     Check {
+        /// Show only what is different from the state 24 hours before the newest snapshot
+        #[arg(long)]
+        new: bool,
         /// Print the result as JSON
         #[arg(long)]
         json: bool,
@@ -383,26 +387,31 @@ fn json(out: &mut String, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn report_text(out: &mut String, report: &Report) -> Result<()> {
-    for finding in &report.findings {
-        let severity = match finding.severity() {
-            Severity::Info => "INFO",
-            Severity::Warn => "WARN",
-        };
-        writeln!(
-            out,
-            "{severity} {}: {}",
-            finding.rule(),
-            sanitize(finding.summary())
-        )?;
-        for line in finding.evidence() {
-            writeln!(out, "  {}", sanitize(line))?;
-        }
-        writeln!(out, "  falsifier: {}", sanitize(finding.falsifier()))?;
+fn finding_text(out: &mut String, prefix: &str, finding: &Finding) -> Result<()> {
+    let severity = match finding.severity() {
+        Severity::Info => "INFO",
+        Severity::Warn => "WARN",
+    };
+    writeln!(
+        out,
+        "{prefix}{severity} {}: {}",
+        finding.rule(),
+        sanitize(finding.summary())
+    )?;
+    for line in finding.evidence() {
+        writeln!(out, "  {}", sanitize(line))?;
     }
-    // One unreachable device stops many rules for one reason: print the reason once.
+    writeln!(out, "  falsifier: {}", sanitize(finding.falsifier()))?;
+    Ok(())
+}
+
+/// One unreachable device stops many rules for one reason: print the reason once.
+fn indeterminate_text<'a>(
+    out: &mut String,
+    unknowns: impl IntoIterator<Item = &'a Indeterminate>,
+) -> Result<()> {
     let mut reasons: Vec<(&str, Vec<&str>)> = Vec::new();
-    for unknown in &report.indeterminate {
+    for unknown in unknowns {
         match reasons.iter_mut().find(|(r, _)| *r == unknown.reason) {
             Some((_, rules)) => rules.push(unknown.rule),
             None => reasons.push((&unknown.reason, vec![unknown.rule])),
@@ -411,19 +420,42 @@ fn report_text(out: &mut String, report: &Report) -> Result<()> {
     for (reason, rules) in reasons {
         writeln!(out, "INDET {}: {}", rules.join(", "), sanitize(reason))?;
     }
+    Ok(())
+}
+
+fn report_text(out: &mut String, report: &Report) -> Result<()> {
+    for finding in &report.findings {
+        finding_text(out, "", finding)?;
+    }
+    indeterminate_text(out, &report.indeterminate)?;
     if report.findings.is_empty() {
         writeln!(out, "no findings")?;
     }
     Ok(())
 }
 
-fn check_command(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
+/// The report of some snapshots, and what a comparison needs to know about them.
+struct Assessment {
+    report: Report,
+    /// The newest snapshot that could be read.
+    newest_ms: Option<u64>,
+    /// The devices that this snapshot reached.
+    reached: BTreeSet<String>,
+}
+
+/// Runs the rules over the newest `check::WINDOW` of `list`. With `until`, the runs and logs
+/// are those of that time. The snapshots are dropped before this returns.
+fn assess(
+    ctx: &Ctx,
+    store: Option<&Store>,
+    list: &[SnapshotRef],
+    until: Option<u64>,
+) -> Result<Assessment> {
     let mut snapshots = Vec::new();
     let mut runs = Vec::new();
     let mut damaged = Vec::new();
     let mut device_logs = Vec::new();
-    if let Some(store) = ctx.store()? {
-        let list = store.list()?;
+    if let Some(store) = store {
         for reference in &list[list.len().saturating_sub(check::WINDOW)..] {
             ctx.step(&format!("loading {}", reference.path.display()));
             match store.load(reference) {
@@ -440,19 +472,42 @@ fn check_command(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
             warn(&format!("warn: {unreadable} run lines cannot be read"));
         }
         runs = read;
+        if let Some(to) = until {
+            runs.retain(|r| r.started_ms.is_some_and(|started| started <= to));
+        }
         if let Some(newest) = snapshots.last() {
             let from = newest.taken_ms.saturating_sub(check::EVENT_WINDOW_MS);
-            device_logs = logs(&store, newest, from)?;
+            device_logs = logs(store, newest, from)?;
+            if let Some(to) = until {
+                device_logs = log_events::until(device_logs, to);
+            }
         }
     }
     let mut report = check::run(&snapshots, &runs, &device_logs);
     // A snapshot that was left out must be visible in the result.
     report
         .indeterminate
-        .extend(damaged.into_iter().map(|reason| check::Indeterminate {
+        .extend(damaged.into_iter().map(|reason| Indeterminate {
             rule: check::STORE,
             reason,
         }));
+    let newest = snapshots.last();
+    Ok(Assessment {
+        report,
+        newest_ms: newest.map(|s| s.taken_ms),
+        reached: newest
+            .iter()
+            .flat_map(|s| &s.devices)
+            .filter(|d| d.connect_error.is_none())
+            .map(|d| d.name.clone())
+            .collect(),
+    })
+}
+
+fn check_command(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
+    let store = ctx.store()?;
+    let list = store.as_ref().map(Store::list).transpose()?;
+    let report = assess(ctx, store.as_ref(), &list.unwrap_or_default(), None)?.report;
     if as_json {
         json(out, &report)?;
     } else {
@@ -483,7 +538,8 @@ fn dispatch(ctx: &Ctx, command: Command, out: &mut String) -> Result<u8> {
             };
             collect::run(ctx, out, &device, what, dryrun, json)
         }
-        Command::Check { json } => check_command(ctx, out, json),
+        Command::Check { new: false, json } => check_command(ctx, out, json),
+        Command::Check { new: true, json } => check_new::run(ctx, out, json),
         Command::Diff {
             since,
             device,

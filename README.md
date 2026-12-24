@@ -27,6 +27,7 @@ wrtscope collect --dryrun       # show each call, and make none
 wrtscope collect                # store a snapshot and the new log entries
 wrtscope collect --events       # only the logs: run this every two minutes
 wrtscope check                  # run the rules on the stored data
+wrtscope check --new            # only what is different from 24 hours before
 wrtscope diff                   # show what changed since the snapshot before
 wrtscope history                # show every recorded configuration change
 wrtscope events                 # logins, roams, radar, lost links and gaps in the logs

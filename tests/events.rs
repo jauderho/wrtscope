@@ -4,8 +4,8 @@
 mod t {
     use serde_json::{Value, json};
     use wrtscope::events::{
-        Batch, DeviceLog, Event, Gap, LogRead, NO_LOGIN_LIMITS, Origin, Roam, advance, origin,
-        parse, roams,
+        Batch, DeviceLog, EVENT_SCHEMA, Entry, Event, Gap, LogRead, NO_LOGIN_LIMITS, Origin, Roam,
+        advance, origin, parse, roams, until,
     };
     use wrtscope::store::Store;
     use wrtscope::types::{Mac, Site};
@@ -537,5 +537,52 @@ mod t {
         let error = store.events(&mac, 0).unwrap_err().to_string();
         assert!(error.contains("schema 2"), "{error}");
         assert!(store.append_events(&mac, |_| None).is_err());
+    }
+
+    #[test]
+    fn a_log_cut_to_a_time_shows_nothing_later() {
+        let entry = |id: u64, at_ms: Option<u64>| Entry {
+            id,
+            time_ms: id,
+            at_ms,
+            priority: 30,
+            msg: String::new(),
+        };
+        let batch = |read_ms, entries| Batch {
+            schema: EVENT_SCHEMA,
+            collector: "example".to_string(),
+            device: "ap".to_string(),
+            read_ms,
+            covers_from_ms: 0,
+            gap: None,
+            buffer_ms: None,
+            last: None,
+            skipped: 0,
+            unreadable: 0,
+            entries,
+        };
+        let log = |name: &str, batches| DeviceLog {
+            name: name.to_string(),
+            batches,
+        };
+        let early = vec![entry(1, Some(99)), entry(2, None), entry(3, Some(101))];
+        let logs = vec![
+            log(
+                "one",
+                vec![batch(100, early), batch(101, vec![entry(4, Some(98))])],
+            ),
+            log("late", vec![batch(101, Vec::new())]),
+        ];
+        let cut = until(logs, 100);
+        let [one] = &cut[..] else {
+            panic!("{cut:?}");
+        };
+        let ids: Vec<u64> = one
+            .batches
+            .iter()
+            .flat_map(|b| &b.entries)
+            .map(|e| e.id)
+            .collect();
+        assert_eq!((one.batches.len(), ids), (1, vec![1, 2]));
     }
 }

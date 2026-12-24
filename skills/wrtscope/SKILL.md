@@ -35,7 +35,8 @@ only after a person approved that one change.
 
 1. `wrtscope doctor` - does the setup work, and how old is the newest snapshot? If collection
    fails or is old, say so first. The record is older than it looks.
-2. `wrtscope check` - findings and INDET lines.
+2. `wrtscope check` - findings and INDET lines. Use it for a first look. For a daily look at a
+   stable site, use `wrtscope check --new`: only what is different from 24 hours before.
 3. `wrtscope explain <RULE>` - read the rule before you rely on it.
 4. Look at the data: `wrtscope inspect radios`, `wrtscope series airtime`, `wrtscope events`,
    `wrtscope diff`, `wrtscope history`.

@@ -2,6 +2,7 @@
 
 mod capacity;
 mod clients;
+mod compare;
 mod coverage;
 mod events;
 mod governance;
@@ -23,6 +24,8 @@ use crate::registry::{self, Source};
 use crate::series;
 use crate::store::RunRecord;
 use crate::types::utc;
+
+pub use compare::{Delta, compare};
 
 const BEHIND: &str = "governance.collector_behind_binary";
 const TRANSPORT: &str = "governance.collector_transport_failures";
@@ -104,6 +107,10 @@ pub struct Finding {
     summary: String,
     evidence: Vec<String>,
     falsifier: String,
+    /// What makes this the same finding as one of another day: the summary without what
+    /// changes all the time.
+    #[serde(skip)]
+    key: String,
 }
 
 /// A rule that could not decide, and why. Never shown as healthy.
@@ -136,6 +143,7 @@ impl Finding {
         Some(Self {
             rule,
             severity,
+            key: summary.clone(),
             summary,
             evidence,
             falsifier,
