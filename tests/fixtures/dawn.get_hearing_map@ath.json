@@ -1,0 +1,348 @@
+{
+  "x1": {
+    "02:00:00:00:00:01": {
+      "02:00:00:00:00:02": {
+        "signal": -64,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 97
+      }
+    },
+    "02:00:00:00:00:03": {
+      "02:00:00:00:00:02": {
+        "signal": -82,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 46
+      }
+    },
+    "02:00:00:00:00:04": {
+      "02:00:00:00:00:05": {
+        "signal": -62,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2437,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 40,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 101
+      },
+      "02:00:00:00:00:02": {
+        "signal": -73,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 79
+      }
+    },
+    "02:00:00:00:00:06": {
+      "02:00:00:00:00:05": {
+        "signal": -66,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2437,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 40,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 93
+      },
+      "02:00:00:00:00:02": {
+        "signal": -48,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 129
+      }
+    },
+    "02:00:00:00:00:07": {
+      "02:00:00:00:00:02": {
+        "signal": -67,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": false,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "rrm-caps": "x2",
+        "score": 86
+      }
+    },
+    "02:00:00:00:00:08": {
+      "02:00:00:00:00:02": {
+        "signal": -80,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 50
+      }
+    },
+    "02:00:00:00:00:09": {
+      "02:00:00:00:00:02": {
+        "signal": -54,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 117
+      }
+    },
+    "02:00:00:00:00:0a": {
+      "02:00:00:00:00:02": {
+        "signal": -82,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 46
+      }
+    },
+    "02:00:00:00:00:0b": {
+      "02:00:00:00:00:05": {
+        "signal": -66,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2437,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 40,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 93
+      },
+      "02:00:00:00:00:02": {
+        "signal": -83,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 44
+      }
+    },
+    "02:00:00:00:00:0c": {
+      "02:00:00:00:00:02": {
+        "signal": -72,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 81
+      }
+    },
+    "02:00:00:00:00:0d": {
+      "02:00:00:00:00:02": {
+        "signal": -85,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": false,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 35
+      }
+    },
+    "02:00:00:00:00:0e": {
+      "02:00:00:00:00:02": {
+        "signal": -85,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 40
+      }
+    },
+    "02:00:00:00:00:0f": {
+      "02:00:00:00:00:02": {
+        "signal": -82,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 46
+      }
+    },
+    "02:00:00:00:00:10": {
+      "02:00:00:00:00:02": {
+        "signal": -86,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2462,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 72,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "score": 38
+      }
+    },
+    "02:00:00:00:00:11": {
+      "02:00:00:00:00:05": {
+        "signal": -49,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 2437,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 40,
+        "num_sta": 1,
+        "ht_support": true,
+        "vht_support": false,
+        "rrm-caps": "x2",
+        "score": 127
+      }
+    }
+  },
+  "x3": {
+    "02:00:00:00:00:0c": {
+      "02:00:00:00:00:12": {
+        "signal": -77,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 5180,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 28,
+        "num_sta": 0,
+        "ht_support": true,
+        "vht_support": true,
+        "score": 91
+      },
+      "02:00:00:00:00:13": {
+        "signal": -83,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 5745,
+        "ht_capabilities": true,
+        "vht_capabilities": false,
+        "channel_utilization": 5,
+        "num_sta": 3,
+        "ht_support": true,
+        "vht_support": true,
+        "score": 64
+      }
+    },
+    "02:00:00:00:00:14": {
+      "02:00:00:00:00:13": {
+        "signal": -69,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 5745,
+        "ht_capabilities": true,
+        "vht_capabilities": true,
+        "channel_utilization": 5,
+        "num_sta": 3,
+        "ht_support": true,
+        "vht_support": true,
+        "rrm-caps": "x4",
+        "score": 112
+      }
+    },
+    "02:00:00:00:00:15": {
+      "02:00:00:00:00:13": {
+        "signal": -49,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 5745,
+        "ht_capabilities": true,
+        "vht_capabilities": true,
+        "channel_utilization": 5,
+        "num_sta": 3,
+        "ht_support": true,
+        "vht_support": true,
+        "rrm-caps": "x5",
+        "score": 152
+      }
+    },
+    "02:00:00:00:00:16": {
+      "02:00:00:00:00:13": {
+        "signal": -30,
+        "rcpi": -1,
+        "rsni": -1,
+        "freq": 5745,
+        "ht_capabilities": true,
+        "vht_capabilities": true,
+        "channel_utilization": 5,
+        "num_sta": 3,
+        "ht_support": true,
+        "vht_support": true,
+        "rrm-caps": "x6",
+        "score": 190
+      }
+    }
+  }
+}

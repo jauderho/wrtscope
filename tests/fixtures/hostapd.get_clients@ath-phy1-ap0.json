@@ -1,0 +1,46 @@
+{
+  "freq": 2437,
+  "clients": {
+    "02:00:00:00:00:01": {
+      "auth": true,
+      "assoc": true,
+      "authorized": true,
+      "preauth": false,
+      "wds": false,
+      "wmm": true,
+      "ht": true,
+      "vht": false,
+      "he": false,
+      "wps": false,
+      "mfp": false,
+      "mbo": false,
+      "rrm": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "extended_capabilities": [],
+      "aid": 1,
+      "bytes": {
+        "rx": 38415048,
+        "tx": 318511
+      },
+      "airtime": {
+        "rx": 9254257,
+        "tx": 184196
+      },
+      "packets": {
+        "rx": 125826,
+        "tx": 3335
+      },
+      "rate": {
+        "rx": 7220000,
+        "tx": 6500000
+      },
+      "signal": -36,
+      "capabilities": {}
+    }
+  }
+}

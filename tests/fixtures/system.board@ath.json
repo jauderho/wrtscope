@@ -1,0 +1,17 @@
+{
+  "kernel": "6.12.122",
+  "hostname": "x1",
+  "system": "x2",
+  "model": "x3",
+  "board_name": "x4",
+  "rootfs_type": "x5",
+  "release": {
+    "distribution": "OpenWrt",
+    "version": "25.12.7",
+    "firmware_url": "x6",
+    "revision": "r33553-be3d18fc70",
+    "target": "x7",
+    "description": "x8",
+    "builddate": "1797698925"
+  }
+}

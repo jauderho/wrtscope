@@ -1,0 +1,15 @@
+{
+  "kernel": "5.15.167",
+  "hostname": "x1",
+  "system": "x2",
+  "model": "x3",
+  "board_name": "x4",
+  "rootfs_type": "x5",
+  "release": {
+    "distribution": "OpenWrt",
+    "version": "23.05.5",
+    "revision": "r24106-10cc5fcd00",
+    "target": "x6",
+    "description": "x7"
+  }
+}

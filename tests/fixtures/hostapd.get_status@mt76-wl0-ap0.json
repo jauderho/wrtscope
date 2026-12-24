@@ -1,0 +1,29 @@
+{
+  "status": "ENABLED",
+  "bssid": "02:00:00:00:00:01",
+  "ssid": "x1",
+  "freq": 2462,
+  "channel": 11,
+  "op_class": 81,
+  "beacon_interval": 100,
+  "bss_color": -1,
+  "phy": "x2",
+  "rrm": {
+    "neighbor_report_tx": 0
+  },
+  "wnm": {
+    "bss_transition_query_rx": 0,
+    "bss_transition_request_tx": 0,
+    "bss_transition_response_rx": 0
+  },
+  "airtime": {
+    "time": 30671453,
+    "time_busy": 7963984,
+    "utilization": 70
+  },
+  "dfs": {
+    "cac_seconds": 0,
+    "cac_active": false,
+    "cac_seconds_left": 0
+  }
+}

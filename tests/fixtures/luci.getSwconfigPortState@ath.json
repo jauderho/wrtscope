@@ -1,0 +1,400 @@
+{
+  "result": [
+    {
+      "port": 0,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 0,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 3,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 4,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 5,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 6,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 0,
+      "duplex": true,
+      "speed": 1000,
+      "link": true,
+      "auto": false,
+      "rxflow": true,
+      "txflow": true
+    },
+    {
+      "port": 1,
+      "duplex": false,
+      "speed": 0,
+      "link": false,
+      "auto": false,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 2,
+      "duplex": true,
+      "speed": 1000,
+      "link": true,
+      "auto": true,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 3,
+      "duplex": true,
+      "speed": 1000,
+      "link": true,
+      "auto": true,
+      "rxflow": true,
+      "txflow": true
+    },
+    {
+      "port": 4,
+      "duplex": true,
+      "speed": 1000,
+      "link": true,
+      "auto": true,
+      "rxflow": true,
+      "txflow": true
+    },
+    {
+      "port": 5,
+      "duplex": true,
+      "speed": 100,
+      "link": true,
+      "auto": true,
+      "rxflow": false,
+      "txflow": false
+    },
+    {
+      "port": 6,
+      "duplex": true,
+      "speed": 1000,
+      "link": true,
+      "auto": false,
+      "rxflow": true,
+      "txflow": true
+    }
+  ]
+}

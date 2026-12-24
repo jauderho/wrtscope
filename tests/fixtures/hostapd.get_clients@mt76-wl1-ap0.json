@@ -1,0 +1,238 @@
+{
+  "freq": 5745,
+  "clients": {
+    "02:00:00:00:00:01": {
+      "auth": true,
+      "assoc": true,
+      "authorized": true,
+      "preauth": false,
+      "wds": false,
+      "wmm": true,
+      "ht": true,
+      "vht": true,
+      "he": true,
+      "wps": false,
+      "mfp": false,
+      "mbo": false,
+      "rrm": [
+        67,
+        8,
+        1,
+        0,
+        0
+      ],
+      "extended_capabilities": [
+        4,
+        0,
+        8,
+        0,
+        0,
+        0,
+        0,
+        64
+      ],
+      "aid": 8,
+      "signature": "x1",
+      "bytes": {
+        "rx": 7811511,
+        "tx": 24265693
+      },
+      "airtime": {
+        "rx": 2682673,
+        "tx": 146410654
+      },
+      "packets": {
+        "rx": 33191,
+        "tx": 29091
+      },
+      "rate": {
+        "rx": 2400000,
+        "tx": 90740000
+      },
+      "signal": -66,
+      "capabilities": {
+        "vht": {
+          "su_beamformee": true,
+          "mu_beamformee": false,
+          "mcs_map": {
+            "rx": {
+              "x2": 9,
+              "x3": 9,
+              "x4": -1,
+              "x5": -1,
+              "x6": -1,
+              "x7": -1,
+              "x8": -1,
+              "x9": -1
+            },
+            "tx": {
+              "x2": 9,
+              "x3": 9,
+              "x4": -1,
+              "x5": -1,
+              "x6": -1,
+              "x7": -1,
+              "x8": -1,
+              "x9": -1
+            }
+          }
+        }
+      }
+    },
+    "02:00:00:00:00:02": {
+      "auth": true,
+      "assoc": true,
+      "authorized": true,
+      "preauth": false,
+      "wds": false,
+      "wmm": true,
+      "ht": true,
+      "vht": true,
+      "he": false,
+      "wps": false,
+      "mfp": false,
+      "mbo": false,
+      "rrm": [
+        48,
+        8,
+        1,
+        0,
+        0
+      ],
+      "extended_capabilities": [
+        0,
+        0,
+        8,
+        0,
+        0,
+        0,
+        0,
+        64
+      ],
+      "aid": 1,
+      "bytes": {
+        "rx": 12521028,
+        "tx": 3603558034
+      },
+      "airtime": {
+        "rx": 10965080,
+        "tx": 497007341
+      },
+      "packets": {
+        "rx": 115681,
+        "tx": 2423506
+      },
+      "rate": {
+        "rx": 2400000,
+        "tx": 39000000
+      },
+      "signal": -59,
+      "capabilities": {
+        "vht": {
+          "su_beamformee": true,
+          "mu_beamformee": false,
+          "mcs_map": {
+            "rx": {
+              "x2": 9,
+              "x3": 9,
+              "x4": -1,
+              "x5": -1,
+              "x6": -1,
+              "x7": -1,
+              "x8": -1,
+              "x9": -1
+            },
+            "tx": {
+              "x2": 9,
+              "x3": 9,
+              "x4": -1,
+              "x5": -1,
+              "x6": -1,
+              "x7": -1,
+              "x8": -1,
+              "x9": -1
+            }
+          }
+        }
+      }
+    },
+    "02:00:00:00:00:03": {
+      "auth": true,
+      "assoc": true,
+      "authorized": true,
+      "preauth": false,
+      "wds": false,
+      "wmm": true,
+      "ht": true,
+      "vht": true,
+      "he": true,
+      "wps": false,
+      "mfp": false,
+      "mbo": false,
+      "rrm": [
+        65,
+        8,
+        1,
+        0,
+        0
+      ],
+      "extended_capabilities": [
+        0,
+        0,
+        8,
+        0,
+        0,
+        0,
+        0,
+        64
+      ],
+      "aid": 4,
+      "signature": "x10",
+      "bytes": {
+        "rx": 47136191,
+        "tx": 30595971
+      },
+      "airtime": {
+        "rx": 27131701,
+        "tx": 342428878
+      },
+      "packets": {
+        "rx": 144981,
+        "tx": 54920
+      },
+      "rate": {
+        "rx": 2400000,
+        "tx": 600000
+      },
+      "signal": -30,
+      "capabilities": {
+        "vht": {
+          "su_beamformee": true,
+          "mu_beamformee": false,
+          "mcs_map": {
+            "rx": {
+              "x2": 9,
+              "x3": 9,
+              "x4": -1,
+              "x5": -1,
+              "x6": -1,
+              "x7": -1,
+              "x8": -1,
+              "x9": -1
+            },
+            "tx": {
+              "x2": 9,
+              "x3": 9,
+              "x4": -1,
+              "x5": -1,
+              "x6": -1,
+              "x7": -1,
+              "x8": -1,
+              "x9": -1
+            }
+          }
+        }
+      }
+    }
+  }
+}

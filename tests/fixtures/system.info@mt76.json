@@ -1,0 +1,33 @@
+{
+  "localtime": 0,
+  "uptime": 30691,
+  "load": [
+    1440,
+    1408,
+    0
+  ],
+  "memory": {
+    "total": 514560000,
+    "free": 406945792,
+    "shared": 77824,
+    "buffered": 0,
+    "available": 395587584,
+    "cached": 20135936
+  },
+  "root": {
+    "total": 82228,
+    "free": 79132,
+    "used": 3096,
+    "avail": 74900
+  },
+  "tmp": {
+    "total": 251248,
+    "free": 251172,
+    "used": 76,
+    "avail": 251172
+  },
+  "swap": {
+    "total": 0,
+    "free": 0
+  }
+}

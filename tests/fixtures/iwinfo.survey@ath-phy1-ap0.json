@@ -1,0 +1,103 @@
+{
+  "results": [
+    {
+      "mhz": 2412,
+      "noise": 181,
+      "active_time": 6,
+      "busy_time": 6,
+      "busy_time_ext": 0,
+      "rx_time": 0,
+      "tx_time": 0
+    },
+    {
+      "mhz": 2417,
+      "noise": 0,
+      "active_time": 0,
+      "busy_time": 0,
+      "busy_time_ext": 0,
+      "rx_time": 0,
+      "tx_time": 0
+    },
+    {
+      "mhz": 2422,
+      "noise": 0,
+      "active_time": 0,
+      "busy_time": 0,
+      "busy_time_ext": 0,
+      "rx_time": 0,
+      "tx_time": 0
+    },
+    {
+      "mhz": 2427,
+      "noise": 0,
+      "active_time": 0,
+      "busy_time": 0,
+      "busy_time_ext": 0,
+      "rx_time": 0,
+      "tx_time": 0
+    },
+    {
+      "mhz": 2432,
+      "noise": 0,
+      "active_time": 0,
+      "busy_time": 0,
+      "busy_time_ext": 0,
+      "rx_time": 0,
+      "tx_time": 0
+    },
+    {
+      "mhz": 2437,
+      "noise": 185,
+      "active_time": 156276934,
+      "busy_time": 25399841,
+      "busy_time_ext": 0,
+      "rx_time": 23160509,
+      "tx_time": 849625
+    },
+    {
+      "mhz": 2442,
+      "noise": 0,
+      "active_time": 0,
+      "busy_time": 0,
+      "busy_time_ext": 0,
+      "rx_time": 0,
+      "tx_time": 0
+    },
+    {
+      "mhz": 2447,
+      "noise": 0,
+      "active_time": 0,
+      "busy_time": 0,
+      "busy_time_ext": 0,
+      "rx_time": 0,
+      "tx_time": 0
+    },
+    {
+      "mhz": 2452,
+      "noise": 0,
+      "active_time": 0,
+      "busy_time": 0,
+      "busy_time_ext": 0,
+      "rx_time": 0,
+      "tx_time": 0
+    },
+    {
+      "mhz": 2457,
+      "noise": 0,
+      "active_time": 0,
+      "busy_time": 0,
+      "busy_time_ext": 0,
+      "rx_time": 0,
+      "tx_time": 0
+    },
+    {
+      "mhz": 2462,
+      "noise": 0,
+      "active_time": 0,
+      "busy_time": 0,
+      "busy_time_ext": 0,
+      "rx_time": 0,
+      "tx_time": 0
+    }
+  ]
+}

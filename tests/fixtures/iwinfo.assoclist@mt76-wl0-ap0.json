@@ -1,0 +1,52 @@
+{
+  "results": [
+    {
+      "mac": "02:00:00:00:00:01",
+      "signal": -74,
+      "signal_avg": -72,
+      "noise": -87,
+      "inactive": 9450,
+      "connected_time": 30633,
+      "thr": 23437,
+      "authorized": true,
+      "authenticated": true,
+      "preamble": "x1",
+      "wme": true,
+      "mfp": false,
+      "tdls": false,
+      "x2": 0,
+      "x3": 0,
+      "x4": "",
+      "x5": "",
+      "x6": "",
+      "x7": "",
+      "rx": {
+        "drop_misc": 556,
+        "packets": 8628,
+        "bytes": 734651,
+        "ht": true,
+        "vht": false,
+        "he": false,
+        "mhz": 20,
+        "rate": 26000,
+        "mcs": 3,
+        "x8": false,
+        "short_gi": false
+      },
+      "tx": {
+        "failed": 31,
+        "retries": 7241,
+        "packets": 3943,
+        "bytes": 742293,
+        "ht": true,
+        "vht": false,
+        "he": false,
+        "mhz": 20,
+        "rate": 28900,
+        "mcs": 3,
+        "x8": false,
+        "short_gi": true
+      }
+    }
+  ]
+}

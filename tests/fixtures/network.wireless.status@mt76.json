@@ -1,0 +1,88 @@
+{
+  "radio0": {
+    "up": true,
+    "pending": false,
+    "autostart": true,
+    "disabled": false,
+    "retry_setup_failed": false,
+    "config": {
+      "path": "x1",
+      "band": "2g",
+      "htmode": "HT20",
+      "country": "US",
+      "cell_density": 0,
+      "channel": "11"
+    },
+    "interfaces": [
+      {
+        "section": "x2",
+        "ifname": "wl0-ap0",
+        "config": {
+          "mode": "ap",
+          "ssid": "x3",
+          "dtim_period": 3,
+          "key": "SECRET",
+          "isolate": false,
+          "ieee80211r": true,
+          "ieee80211k": true,
+          "bss_transition": true,
+          "wnm_sleep_mode": true,
+          "wnm_sleep_mode_no_keys": true,
+          "mobility_domain": "x91",
+          "ft_over_ds": false,
+          "ft_psk_generate_local": true,
+          "encryption": "psk2+ccmp",
+          "reassociation_deadline": 20000,
+          "network": [
+            "lan"
+          ]
+        },
+        "vlans": [],
+        "stations": []
+      }
+    ]
+  },
+  "radio1": {
+    "up": true,
+    "pending": false,
+    "autostart": true,
+    "disabled": false,
+    "retry_setup_failed": false,
+    "config": {
+      "path": "x4",
+      "band": "5g",
+      "country": "US",
+      "cell_density": 0,
+      "htmode": "HE80",
+      "channel": "149"
+    },
+    "interfaces": [
+      {
+        "section": "x5",
+        "ifname": "wl1-ap0",
+        "config": {
+          "mode": "ap",
+          "ssid": "x6",
+          "dtim_period": 3,
+          "key": "SECRET",
+          "ieee80211r": true,
+          "ieee80211k": true,
+          "bss_transition": true,
+          "wnm_sleep_mode": true,
+          "wnm_sleep_mode_no_keys": true,
+          "mobility_domain": "x92",
+          "ft_over_ds": false,
+          "ft_psk_generate_local": true,
+          "isolate": false,
+          "encryption": "psk2+ccmp",
+          "reassociation_deadline": 20000,
+          "network": [
+            "lan"
+          ]
+        },
+        "vlans": [],
+        "stations": []
+      }
+    ]
+  }
+}

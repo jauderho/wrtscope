@@ -1,0 +1,100 @@
+{
+  "x1": {
+    "02:00:00:00:00:01": {
+      "channel": 6,
+      "freq": 2437,
+      "channel_utilization": 40,
+      "num_sta": 1,
+      "ht_support": true,
+      "vht_support": false,
+      "op_class": 81,
+      "local": true,
+      "neighbor_report": "x2",
+      "iface": "phy1-ap0",
+      "hostname": "x3",
+      "02:00:00:00:00:02": {
+        "ht": true,
+        "vht": false,
+        "rrm-caps": "x4",
+        "signal": -49,
+        "rcpi": -1,
+        "rsni": -1
+      }
+    },
+    "02:00:00:00:00:03": {
+      "channel": 11,
+      "freq": 2462,
+      "channel_utilization": 72,
+      "num_sta": 1,
+      "ht_support": true,
+      "vht_support": false,
+      "op_class": 81,
+      "local": false,
+      "neighbor_report": "x5",
+      "iface": "wl0-ap0",
+      "hostname": "x6",
+      "02:00:00:00:00:04": {
+        "ht": true,
+        "vht": false,
+        "rrm-caps": "x4",
+        "signal": -67,
+        "rcpi": -1,
+        "rsni": -1
+      }
+    }
+  },
+  "x7": {
+    "02:00:00:00:00:05": {
+      "channel": 36,
+      "freq": 5180,
+      "channel_utilization": 28,
+      "num_sta": 0,
+      "ht_support": true,
+      "vht_support": true,
+      "op_class": 128,
+      "local": true,
+      "neighbor_report": "x8",
+      "iface": "phy0-ap0",
+      "hostname": "x3"
+    },
+    "02:00:00:00:00:06": {
+      "channel": 149,
+      "freq": 5745,
+      "channel_utilization": 5,
+      "num_sta": 3,
+      "ht_support": true,
+      "vht_support": true,
+      "op_class": 128,
+      "local": false,
+      "neighbor_report": "x9",
+      "iface": "wl1-ap0",
+      "hostname": "x6",
+      "02:00:00:00:00:07": {
+        "signature": "x10",
+        "ht": true,
+        "vht": true,
+        "rrm-caps": "x11",
+        "signal": -69,
+        "rcpi": -1,
+        "rsni": -1
+      },
+      "02:00:00:00:00:08": {
+        "ht": true,
+        "vht": true,
+        "rrm-caps": "x12",
+        "signal": -49,
+        "rcpi": -1,
+        "rsni": -1
+      },
+      "02:00:00:00:00:09": {
+        "signature": "x13",
+        "ht": true,
+        "vht": true,
+        "rrm-caps": "x14",
+        "signal": -30,
+        "rcpi": -1,
+        "rsni": -1
+      }
+    }
+  }
+}

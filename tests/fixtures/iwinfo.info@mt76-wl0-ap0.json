@@ -1,0 +1,51 @@
+{
+  "phy": "x1",
+  "ssid": "x2",
+  "bssid": "02:00:00:00:00:01",
+  "country": "US",
+  "mode": "Master",
+  "channel": 11,
+  "center_chan1": 11,
+  "frequency": 2462,
+  "frequency_offset": 0,
+  "txpower": 28,
+  "txpower_offset": 0,
+  "quality": 36,
+  "quality_max": 70,
+  "signal": -74,
+  "noise": -87,
+  "bitrate": 28900,
+  "encryption": {
+    "enabled": true,
+    "wpa": [
+      2
+    ],
+    "authentication": [
+      "psk"
+    ],
+    "ciphers": [
+      "ccmp"
+    ]
+  },
+  "htmodes": [
+    "HT20",
+    "HT40"
+  ],
+  "hwmodes": [
+    "b",
+    "g",
+    "n"
+  ],
+  "hwmodes_text": "x3",
+  "hwmode": "n",
+  "htmode": "HT20",
+  "hardware": {
+    "id": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "name": "x4"
+  }
+}

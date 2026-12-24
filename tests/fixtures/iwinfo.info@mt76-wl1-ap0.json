@@ -1,0 +1,58 @@
+{
+  "phy": "x1",
+  "ssid": "x2",
+  "bssid": "02:00:00:00:00:01",
+  "country": "US",
+  "mode": "Master",
+  "channel": 149,
+  "center_chan1": 155,
+  "frequency": 5745,
+  "frequency_offset": 0,
+  "txpower": 27,
+  "txpower_offset": 0,
+  "quality": 59,
+  "quality_max": 70,
+  "signal": -51,
+  "noise": 0,
+  "bitrate": 434400,
+  "encryption": {
+    "enabled": true,
+    "wpa": [
+      2
+    ],
+    "authentication": [
+      "psk"
+    ],
+    "ciphers": [
+      "ccmp"
+    ]
+  },
+  "htmodes": [
+    "HT20",
+    "HT40",
+    "VHT20",
+    "VHT40",
+    "VHT80",
+    "HE20",
+    "HE40",
+    "HE80",
+    "HE160"
+  ],
+  "hwmodes": [
+    "n",
+    "ac",
+    "ax"
+  ],
+  "hwmodes_text": "x3",
+  "hwmode": "ax",
+  "htmode": "HE80",
+  "hardware": {
+    "id": [
+      5315,
+      30997,
+      5315,
+      30997
+    ],
+    "name": "x4"
+  }
+}
