@@ -9,6 +9,8 @@ pub mod diff;
 pub mod events;
 pub mod fingerprint;
 pub mod inventory;
+pub mod ledger;
+pub mod metrics;
 pub mod ports;
 pub mod radio;
 pub mod record;

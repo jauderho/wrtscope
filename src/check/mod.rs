@@ -22,6 +22,8 @@ use crate::types::utc;
 
 const BEHIND: &str = "governance.collector_behind_binary";
 const TRANSPORT: &str = "governance.collector_transport_failures";
+/// Not a rule: a part of the record that could not be read, such as a damaged snapshot.
+pub const STORE: &str = "store";
 /// How many of the newest snapshots are judged: 25 hours at one each 15 minutes, so that a
 /// daily pattern is seen once.
 pub const WINDOW: usize = 100;
@@ -34,6 +36,45 @@ const MIN_RUNS: usize = 5;
 const FAILURE_PERCENT: usize = 10;
 /// One failure alone is never a finding.
 const MIN_FAILURES: usize = 2;
+
+/// Every rule id that `check` can report. A new rule needs a line here and a section in
+/// `skills/wrtscope/references/rules.md`.
+pub const RULES: [&str; 34] = [
+    governance::CHANNEL_AUTO,
+    governance::CHANNEL,
+    governance::WIDTH,
+    governance::TX_POWER,
+    governance::BAND_IMBALANCE,
+    governance::OVERLAP_2G,
+    governance::MIN_RSSI,
+    governance::ROAMING,
+    governance::HYGIENE,
+    governance::OPTIMIZER,
+    governance::FIRMWARE,
+    events::DFS,
+    BEHIND,
+    TRANSPORT,
+    capacity::OVERLAP,
+    coverage::CLASSIFICATION,
+    health::UPLINK,
+    clients::AP_RETRY,
+    clients::RADIO_RETRY,
+    clients::AIRTIME,
+    clients::SILENT,
+    clients::SIGNAL,
+    clients::LOW_RATE,
+    clients::CLIENT_RETRY,
+    clients::ALTERNATE,
+    machine::SPEED,
+    machine::PORT_ERRORS,
+    machine::CPU,
+    machine::HEAT,
+    machine::REBOOT,
+    machine::MESH,
+    events::PING_PONG,
+    events::WAN,
+    STORE,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]

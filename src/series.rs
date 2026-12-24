@@ -170,6 +170,30 @@ pub struct ClientDelta {
     pub tx_failed: u64,
 }
 
+/// Packets, retries and failures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sum {
+    pub packets: u64,
+    pub retries: u64,
+    pub failed: u64,
+}
+
+impl Sum {
+    pub fn of<'a>(deltas: impl IntoIterator<Item = &'a ClientDelta>) -> Self {
+        deltas.into_iter().fold(Self::default(), |sum, d| Self {
+            packets: sum.packets.saturating_add(d.tx_packets),
+            retries: sum.retries.saturating_add(d.tx_retries),
+            failed: sum.failed.saturating_add(d.tx_failed),
+        })
+    }
+
+    /// Retries in percent of packets and retries. Not a share of frames.
+    #[must_use]
+    pub fn index(self) -> Option<f64> {
+        percent(self.retries, self.packets.saturating_add(self.retries))
+    }
+}
+
 /// A client at the time of one snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientPoint {
@@ -236,6 +260,24 @@ pub fn client_points(shot: &Shot) -> Vec<ClientPoint> {
         }
     }
     out
+}
+
+/// The number of clients of each radio. A radio with a list that was not read is left out.
+#[must_use]
+pub fn client_counts(device: &DeviceSnapshot) -> Vec<(String, u32)> {
+    ap_interfaces(device)
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .filter_map(|(radio, names)| {
+            let mut count = 0u32;
+            for ifname in names {
+                let list = reply(device, &Source::IwinfoAssoc(ifname)).ok()?;
+                let rows = list.get("results")?.as_array()?.len();
+                count = count.checked_add(u32::try_from(rows).ok()?)?;
+            }
+            Some((radio.name, count))
+        })
+        .collect()
 }
 
 /// The client stayed associated: its connection time grew as much as the clock did.

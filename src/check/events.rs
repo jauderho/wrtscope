@@ -15,9 +15,9 @@ use crate::registry::Source;
 use crate::series::Track;
 use crate::types::{Mac, utc};
 
-const DFS: &str = "governance.dfs_radar_recurring";
-const PING_PONG: &str = "roaming.client_ping_pong";
-const WAN: &str = "wan.health_degraded";
+pub(super) const DFS: &str = "governance.dfs_radar_recurring";
+pub(super) const PING_PONG: &str = "roaming.client_ping_pong";
+pub(super) const WAN: &str = "wan.health_degraded";
 
 /// With less of the time in the log, "nothing found" is not an answer.
 const COVERED_PERCENT: u64 = 90;

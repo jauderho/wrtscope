@@ -528,6 +528,10 @@ pub fn roams(logs: &[DeviceLog]) -> BTreeMap<Mac, Roams> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "label", rename_all = "snake_case")]
 pub enum Origin {
+    /// A prediction from before the change claims it.
+    Attributed {
+        id: String,
+    },
     /// Not authorship: somebody was logged in at that time.
     LoginInWindow {
         logins: Vec<String>,
@@ -543,6 +547,7 @@ pub const NO_LOGIN_LIMITS: &str = "a session that was open before, a script, an 
 impl std::fmt::Display for Origin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Attributed { id } => write!(f, "✓ ATTRIBUTED {id}"),
             Self::LoginInWindow { logins } => {
                 write!(f, "· login in window: {}", logins.join(", "))
             }

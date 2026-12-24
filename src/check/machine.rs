@@ -12,12 +12,12 @@ use crate::registry::{NetPort, Source};
 use crate::series::{self, Interval, Shot, Track};
 use crate::types::{IfName, Mac, utc};
 
-const SPEED: &str = "ap_health.port_speed_renegotiated";
-const PORT_ERRORS: &str = "ap_health.port_errors_or_flaps_climbing";
-const CPU: &str = "ap_health.cpu_elevated_above_baseline";
-const HEAT: &str = "ap_health.device_temperature_elevated";
-const REBOOT: &str = "ap_health.device_reboot_observed";
-const MESH: &str = "ap_health.mesh_backhaul_degraded";
+pub(super) const SPEED: &str = "ap_health.port_speed_renegotiated";
+pub(super) const PORT_ERRORS: &str = "ap_health.port_errors_or_flaps_climbing";
+pub(super) const CPU: &str = "ap_health.cpu_elevated_above_baseline";
+pub(super) const HEAT: &str = "ap_health.device_temperature_elevated";
+pub(super) const REBOOT: &str = "ap_health.device_reboot_observed";
+pub(super) const MESH: &str = "ap_health.mesh_backhaul_degraded";
 const RULES: [&str; 6] = [SPEED, PORT_ERRORS, CPU, HEAT, REBOOT, MESH];
 
 /// A change of speed needs a read before and a read after.

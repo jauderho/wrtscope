@@ -9,19 +9,19 @@ use super::{Report, Severity, window};
 use crate::radio::{Missing, Radio, radios, reply};
 use crate::registry::Source;
 use crate::series::{
-    Airtime, ClientDelta, ClientPoint, Shot, Track, airtime, client_deltas, client_points, hourly,
-    median, percent,
+    Airtime, ClientDelta, ClientPoint, Shot, Sum, Track, airtime, client_deltas, client_points,
+    hourly, median, percent,
 };
 use crate::types::{IfName, Mac};
 
-const AP_RETRY: &str = "capacity.ap_retry_share";
-const RADIO_RETRY: &str = "capacity.radio_tx_retry_sustained";
-const AIRTIME: &str = "capacity.airtime_not_self_sustained";
-const SIGNAL: &str = "coverage.client_signal_sustained";
-const LOW_RATE: &str = "throughput.client_rate_concentrated_low";
-const CLIENT_RETRY: &str = "throughput.client_tx_retry_sustained";
-const ALTERNATE: &str = "roaming.client_alternate_ap_observed";
-const SILENT: &str = "ap_health.radio_silent";
+pub(super) const AP_RETRY: &str = "capacity.ap_retry_share";
+pub(super) const RADIO_RETRY: &str = "capacity.radio_tx_retry_sustained";
+pub(super) const AIRTIME: &str = "capacity.airtime_not_self_sustained";
+pub(super) const SIGNAL: &str = "coverage.client_signal_sustained";
+pub(super) const LOW_RATE: &str = "throughput.client_rate_concentrated_low";
+pub(super) const CLIENT_RETRY: &str = "throughput.client_tx_retry_sustained";
+pub(super) const ALTERNATE: &str = "roaming.client_alternate_ap_observed";
+pub(super) const SILENT: &str = "ap_health.radio_silent";
 const RULES: [&str; 8] = [
     AP_RETRY,
     RADIO_RETRY,
@@ -130,28 +130,6 @@ fn float(n: u64) -> f64 {
 
 fn level(dbm: i64) -> f64 {
     f64::from(i32::try_from(dbm).unwrap_or(i32::MIN))
-}
-
-/// Packets, retries and failures.
-#[derive(Clone, Copy, Default)]
-struct Sum {
-    packets: u64,
-    retries: u64,
-    failed: u64,
-}
-
-impl Sum {
-    fn of<'a>(deltas: impl IntoIterator<Item = &'a ClientDelta>) -> Self {
-        deltas.into_iter().fold(Self::default(), |sum, d| Self {
-            packets: sum.packets.saturating_add(d.tx_packets),
-            retries: sum.retries.saturating_add(d.tx_retries),
-            failed: sum.failed.saturating_add(d.tx_failed),
-        })
-    }
-
-    fn index(self) -> Option<f64> {
-        percent(self.retries, self.packets.saturating_add(self.retries))
-    }
 }
 
 /// The evidence lines that all retry rules share.

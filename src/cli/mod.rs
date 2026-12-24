@@ -5,9 +5,13 @@ mod config;
 mod diff;
 mod doctor;
 mod events;
+mod explain;
 mod history;
 mod inspect;
+mod predict;
+mod prune;
 mod series;
+mod skills;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -22,6 +26,7 @@ use serde_json::Value;
 use wrtscope::check::{self, Report, Severity};
 use wrtscope::events::DeviceLog;
 use wrtscope::inventory::{Inventory, xdg_dir};
+use wrtscope::ledger::Entry;
 use wrtscope::record::Snapshot;
 use wrtscope::store::{SnapshotRef, Store, StoreError};
 use wrtscope::terminal::sanitize;
@@ -133,6 +138,54 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Explain a rule of `check`. Without a rule, list the rule ids
+    Explain {
+        /// A rule id, or a part of it that only one id has
+        rule: Option<String>,
+    },
+    /// Install the skill that tells an agent how to use wrtscope
+    Skills {
+        #[command(subcommand)]
+        command: skills::SkillsCommand,
+    },
+    /// Show the values that a prediction can be about
+    Metrics {
+        /// Show only this device
+        #[arg(long, value_name = "NAME")]
+        device: Option<String>,
+        /// Show only this metric
+        #[arg(long, value_name = "NAME")]
+        metric: Option<String>,
+        /// Start at this time: <n>m, <n>h, <n>d or a UTC date [default: 7d]
+        #[arg(long, value_name = "WHEN")]
+        since: Option<String>,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record what a change will do, before the change
+    Predict(Box<predict::Predict>),
+    /// Settle the recorded predictions, oldest first
+    Grade {
+        /// Show only this prediction
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete old snapshots and log files
+    Prune {
+        /// Keep this much time before the newest snapshot: <n>m, <n>h or <n>d, at least 7d
+        #[arg(long, value_name = "SPAN")]
+        keep: String,
+        /// Delete. Without it, only list the files
+        #[arg(long)]
+        apply: bool,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Check the config, the store and the device logins
     Doctor {
         /// Check only this device
@@ -194,6 +247,15 @@ impl Ctx {
         let list = store.list()?;
         Ok((store, list))
     }
+}
+
+/// The predictions, and whether all lines could be read.
+fn ledger(store: &Store) -> Result<(Vec<Entry>, bool)> {
+    let (entries, unreadable) = store.ledger()?;
+    if unreadable > 0 {
+        warn(&format!("warn: {unreadable} ledger lines cannot be read"));
+    }
+    Ok((entries, unreadable == 0))
 }
 
 /// The log of one device, from the UTC day of `from_ms`. `None` when it was never read.
@@ -340,7 +402,7 @@ fn check_command(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
     report
         .indeterminate
         .extend(damaged.into_iter().map(|reason| check::Indeterminate {
-            rule: "store",
+            rule: check::STORE,
             reason,
         }));
     if as_json {
@@ -406,6 +468,24 @@ fn dispatch(ctx: &Ctx, command: Command, out: &mut String) -> Result<u8> {
             since,
             json,
         } => series::run(ctx, out, table, device.as_deref(), since.as_deref(), json),
+        Command::Explain { rule } => explain::run(out, rule.as_deref()),
+        Command::Skills { command } => skills::run(out, &command),
+        Command::Metrics {
+            device,
+            metric,
+            since,
+            json,
+        } => predict::metrics(
+            ctx,
+            out,
+            device.as_deref(),
+            metric.as_deref(),
+            since.as_deref(),
+            json,
+        ),
+        Command::Predict(args) => predict::predict(ctx, out, &args),
+        Command::Grade { id, json } => predict::grade(ctx, out, id.as_deref(), json),
+        Command::Prune { keep, apply, json } => prune::run(ctx, out, &keep, apply, json),
         Command::Doctor { device } => doctor::run(ctx, out, device.as_deref()),
         Command::Config { command } => config::run(ctx, out, &command),
     }

@@ -8,12 +8,13 @@ use serde::Serialize;
 use serde_json::Value;
 use wrtscope::diff::{Change, WHOLE_PACKAGE, diff, sent_ms};
 use wrtscope::events::{DeviceLog, NO_LOGIN_LIMITS, Origin, origin};
+use wrtscope::ledger::{Entry, attributed};
 use wrtscope::record::Snapshot;
 use wrtscope::store::SnapshotRef;
 use wrtscope::terminal::sanitize;
 use wrtscope::types::{Mac, utc, utc_midnight};
 
-use super::{CLEAN, CONTENT, Ctx, json, logs};
+use super::{CLEAN, CONTENT, Ctx, json, ledger, logs};
 
 pub(super) const DAY_MS: u64 = 86_400_000;
 
@@ -31,23 +32,25 @@ fn absolute(text: &str) -> Option<u64> {
     (utc(ms) == text).then_some(ms + 999)
 }
 
+/// `<n>m`, `<n>h` or `<n>d` in ms.
+pub(super) fn span_ms(text: &str) -> Option<u64> {
+    let unit = match text.chars().last()? {
+        'm' => 60_000,
+        'h' => 3_600_000,
+        'd' => DAY_MS,
+        _ => return None,
+    };
+    let digits = text.get(..text.len() - 1)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(digits.parse::<u64>().ok()?.saturating_mul(unit))
+}
+
 /// The time that `--since WHEN` means. A relative time counts back from `newest`.
 pub(super) fn cutoff(when: &str, newest: u64) -> Result<u64> {
-    let relative = || {
-        let unit = match when.chars().last()? {
-            'm' => 60_000,
-            'h' => 3_600_000,
-            'd' => DAY_MS,
-            _ => return None,
-        };
-        let digits = when.get(..when.len() - 1)?;
-        if !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let count: u64 = digits.parse().ok()?;
-        Some(newest.saturating_sub(count.saturating_mul(unit)))
-    };
-    match relative().or_else(|| absolute(when)) {
+    let relative = span_ms(when).map(|span| newest.saturating_sub(span));
+    match relative.or_else(|| absolute(when)) {
         Some(ms) => Ok(ms),
         None => bail!(
             "cannot read the time {when:?}: use <n>m, <n>h, <n>d, YYYY-MM-DD or \
@@ -145,13 +148,24 @@ pub(super) struct Labeled {
 }
 
 impl Labeled {
-    /// `from` is when the older value was read. `new` has the newer value.
-    pub(super) fn new(change: Change, log: Option<&DeviceLog>, from: u64, new: &Snapshot) -> Self {
+    /// `from` is when the older value was read. `new` has the newer value. `id` is the MAC of
+    /// the device. A prediction that claims the change goes before the log.
+    pub(super) fn new(
+        change: Change,
+        log: Option<&DeviceLog>,
+        predictions: &[Entry],
+        id: Option<&Mac>,
+        from: u64,
+        new: &Snapshot,
+    ) -> Self {
         let to = sent_ms(new, &change).unwrap_or(new.taken_ms);
-        Self {
-            origin: origin(log, from, to),
-            change,
-        }
+        let origin = match attributed(predictions, &change, id, from, to) {
+            Some(entry) => Origin::Attributed {
+                id: entry.id.clone(),
+            },
+            None => origin(log, from, to),
+        };
+        Self { origin, change }
     }
 }
 
@@ -260,12 +274,22 @@ pub(super) fn run(
     } else {
         Vec::new()
     };
+    let predictions = if changed {
+        ledger(&store)?.0
+    } else {
+        Vec::new()
+    };
     let changes: Vec<Labeled> = result
         .changes
         .into_iter()
         .map(|change| {
             let log = logs.iter().find(|l| l.name == change.device);
-            Labeled::new(change, log, old.taken_ms, &new)
+            let id = [&new, &old]
+                .into_iter()
+                .flat_map(|s| &s.devices)
+                .filter(|d| d.name == change.device)
+                .find_map(|d| d.id.clone());
+            Labeled::new(change, log, &predictions, id.as_ref(), old.taken_ms, &new)
         })
         .collect();
     if as_json {

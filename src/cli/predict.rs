@@ -1,0 +1,606 @@
+//! `wrtscope metrics`, `predict` and `grade`. The rules are in the library: this file parses,
+//! loads, calls and prints.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::mem;
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use wrtscope::diff::{WHOLE_PACKAGE, addresses};
+use wrtscope::ledger::{
+    self, Baseline, Claim, ClaimState, Entry, Graded, LEDGER_SCHEMA, Prediction, Verdict,
+};
+use wrtscope::metrics::{Metric, Point, Stat, Values, keep_used, values};
+use wrtscope::record::Snapshot;
+use wrtscope::series::tracks;
+use wrtscope::terminal::sanitize;
+use wrtscope::types::{now_unix_millis, utc};
+
+use super::diff::{DAY_MS, cutoff, span_ms, write_note};
+use super::inspect::write_table;
+use super::series::{load_newest, load_one};
+use super::{CLEAN, CONTENT, Ctx, json, ledger as read_ledger, warn};
+
+/// The time that the baseline and the default of `metrics` cover.
+const BASELINE_MS: u64 = 7 * DAY_MS;
+/// Subjects named when the asked one has no value.
+const NAMED_SUBJECTS: usize = 10;
+/// The longest prediction needs 60 days, at one snapshot each 15 minutes.
+const MAX_SNAPSHOTS: usize = 6000;
+
+fn metric_of(name: &str) -> Result<Metric> {
+    Metric::parse(name).with_context(|| {
+        let names = Metric::ALL.map(Metric::name).join(", ");
+        format!("no metric {name:?}, the metrics are: {names}")
+    })
+}
+
+fn stat_of(name: &str) -> Result<Stat, String> {
+    [Stat::Min, Stat::P10, Stat::Median, Stat::P90, Stat::Max]
+        .into_iter()
+        .find(|s| s.name() == name)
+        .ok_or_else(|| "use min, p10, median, p90 or max".to_string())
+}
+
+#[derive(Serialize)]
+struct Row {
+    metric: Metric,
+    subject: String,
+    values: usize,
+    p10: f64,
+    median: f64,
+    p90: f64,
+    unit: &'static str,
+    last: String,
+}
+
+pub(super) fn metrics(
+    ctx: &Ctx,
+    out: &mut String,
+    device: Option<&str>,
+    metric: Option<&str>,
+    since: Option<&str>,
+    as_json: bool,
+) -> Result<u8> {
+    let wanted = metric.map(metric_of).transpose()?;
+    let (store, list) = ctx.snapshots()?;
+    let Some(newest) = list.last() else {
+        bail!("no snapshot is recorded");
+    };
+    let from = match since {
+        Some(when) => cutoff(when, newest.taken_ms)?,
+        None => newest.taken_ms.saturating_sub(BASELINE_MS),
+    };
+    let mut notes = Vec::new();
+    let snapshots = load_newest(ctx, &store, &list, &mut notes)?;
+    let tracks = tracks(&snapshots);
+    let shown = |subject: &str| {
+        device.is_none_or(|name| {
+            subject
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
+    let mut rows = Vec::new();
+    for metric in Metric::ALL {
+        if wanted.is_some_and(|w| w != metric) {
+            continue;
+        }
+        for (subject, mut points) in values(metric, &tracks) {
+            points.retain(|p| p.at_ms > from);
+            // `None` when no value is left.
+            let (Some(found), Some(last)) = (Baseline::of(&points), points.last()) else {
+                continue;
+            };
+            if shown(&subject) {
+                rows.push(Row {
+                    metric,
+                    subject,
+                    values: found.samples,
+                    p10: found.p10,
+                    median: found.median,
+                    p90: found.p90,
+                    unit: metric.unit(),
+                    last: utc(last.at_ms),
+                });
+            }
+        }
+    }
+    if rows.is_empty() {
+        notes.push("no value is recorded for this choice".to_string());
+    }
+    if as_json {
+        json(out, &serde_json::json!({"rows": rows, "notes": notes}))?;
+    } else {
+        let header = [
+            "METRIC", "SUBJECT", "VALUES", "P10", "MEDIAN", "P90", "UNIT", "LAST",
+        ];
+        let mut lines = vec![header.map(str::to_string).to_vec()];
+        lines.extend(rows.iter().map(|r| {
+            vec![
+                r.metric.name().to_string(),
+                sanitize(&r.subject),
+                r.values.to_string(),
+                format!("{:.1}", r.p10),
+                format!("{:.1}", r.median),
+                format!("{:.1}", r.p90),
+                r.unit.to_string(),
+                r.last.clone(),
+            ]
+        }));
+        write_table(out, &lines)?;
+        for note in &notes {
+            write_note(out, note)?;
+        }
+    }
+    Ok(CLEAN)
+}
+
+#[derive(clap::Args)]
+pub(super) struct Predict {
+    /// What you think, in one sentence
+    #[arg(long, value_name = "TEXT")]
+    hypothesis: String,
+    /// A metric that `wrtscope metrics` shows
+    #[arg(long)]
+    metric: String,
+    /// A subject that `wrtscope metrics` shows
+    #[arg(long)]
+    subject: String,
+    /// min, p10, median, p90 or max
+    #[arg(long, default_value = "median", value_parser = stat_of)]
+    stat: Stat,
+    /// The statistic must be above this
+    #[arg(long, value_name = "X", allow_hyphen_values = true)]
+    above: Option<f64>,
+    /// The statistic must be below this
+    #[arg(long, value_name = "X", allow_hyphen_values = true)]
+    below: Option<f64>,
+    /// Grade this long from now: <n>m, <n>h or <n>d
+    #[arg(long, value_name = "SPAN")]
+    by: String,
+    /// Fewer values than this give INDET
+    #[arg(long, value_name = "N", default_value_t = 8)]
+    min_samples: usize,
+    /// A setting that will change (repeatable)
+    #[arg(long, value_name = "DEVICE:package.section.option")]
+    change: Vec<String>,
+    /// The prediction that this one is a control for
+    #[arg(long, value_name = "ID")]
+    control_of: Option<String>,
+    /// Show the prediction, and record nothing
+    #[arg(long)]
+    dryrun: bool,
+    /// Print the result as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+/// A section key can contain dots. So an address is a section when the part before its last
+/// dot is not one.
+fn is_section(known: &[String], address: &str) -> bool {
+    known.iter().any(|a| a == address)
+        && address
+            .rsplit_once('.')
+            .is_some_and(|(parent, last)| last != WHOLE_PACKAGE && !is_section(known, parent))
+}
+
+/// `DEVICE:package.section.option`. The section must exist. The option can be new.
+fn claim(newest: &Snapshot, text: &str) -> Result<Claim> {
+    let (name, address) = text
+        .split_once(':')
+        .with_context(|| format!("{text:?} is not DEVICE:package.section.option"))?;
+    let device = newest
+        .devices
+        .iter()
+        .find(|d| d.name == name)
+        .with_context(|| format!("no device {name:?} is in the newest snapshot"))?;
+    let known = addresses(device);
+    let fits = address
+        .rsplit_once('.')
+        .is_some_and(|(section, option)| !option.is_empty() && is_section(&known, section));
+    if !fits {
+        bail!("{address:?} is not an option of a section of {name} in the newest snapshot");
+    }
+    Ok(Claim {
+        device: name.to_string(),
+        id: device.id.clone(),
+        address: address.to_string(),
+    })
+}
+
+/// A second line with the same id would be settled twice.
+fn refuse_duplicate(entries: &[Entry], id: &str) -> Result<()> {
+    if entries.iter().any(|e| e.id == id) {
+        bail!("{id} is already in the ledger");
+    }
+    Ok(())
+}
+
+fn print_prediction(out: &mut String, entry: &Entry) -> Result<()> {
+    let p = &entry.prediction;
+    writeln!(out, "id: {}", entry.id)?;
+    writeln!(out, "hypothesis: {}", sanitize(&p.hypothesis))?;
+    writeln!(out, "metric: {}", p.metric.name())?;
+    writeln!(out, "subject: {}", sanitize(&p.subject))?;
+    writeln!(out, "expected: {} {}", p.stat.name(), p.bound())?;
+    writeln!(out, "values needed: {}", p.min_samples)?;
+    writeln!(out, "due: {}", utc(p.deadline_ms))?;
+    if p.claims.is_empty() {
+        writeln!(out, "changes: none")?;
+    }
+    for claim in &p.claims {
+        let text = format!("{}:{}", claim.device, claim.address);
+        writeln!(out, "changes: {}", sanitize(&text))?;
+    }
+    let control = p.control_of.as_deref().unwrap_or("none");
+    writeln!(out, "control of: {}", sanitize(control))?;
+    if let Some(b) = &p.baseline {
+        writeln!(
+            out,
+            "baseline: p10 {:.1}, median {:.1}, p90 {:.1} {} of {} values",
+            b.p10,
+            b.median,
+            b.p90,
+            p.metric.unit(),
+            b.samples
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn predict(ctx: &Ctx, out: &mut String, args: &Predict) -> Result<u8> {
+    let metric = metric_of(&args.metric)?;
+    let span = span_ms(&args.by)
+        .with_context(|| format!("cannot read --by {:?}: use <n>m, <n>h or <n>d", args.by))?;
+    let (store, list) = ctx.snapshots()?;
+    let Some(reference) = list.last() else {
+        bail!("no snapshot is recorded");
+    };
+    // No older one in its place: the claims and the anchor are about this snapshot.
+    let newest = store.load(reference)?;
+    let recorded_ms = now_unix_millis().context("cannot read the clock")?;
+    let mut prediction = Prediction {
+        schema: LEDGER_SCHEMA,
+        collector: wrtscope::collector_id(),
+        recorded_ms,
+        anchor_ms: newest.taken_ms,
+        deadline_ms: recorded_ms.saturating_add(span),
+        hypothesis: args.hypothesis.clone(),
+        metric,
+        subject: args.subject.clone(),
+        stat: args.stat,
+        above: args.above,
+        below: args.below,
+        min_samples: args.min_samples,
+        claims: args
+            .change
+            .iter()
+            .map(|text| claim(&newest, text))
+            .collect::<Result<_>>()?,
+        control_of: args.control_of.clone(),
+        baseline: None,
+    };
+    if let Some(problem) = prediction.problem() {
+        bail!("{problem}");
+    }
+    let (entries, _) = read_ledger(&store)?;
+    if let Some(id) = &args.control_of
+        && !entries.iter().any(|e| e.id == *id && e.intact())
+    {
+        bail!("--control-of: no intact prediction {id:?} is in the ledger");
+    }
+
+    let mut notes = Vec::new();
+    let snapshots = load_newest(ctx, &store, &list, &mut notes)?;
+    let mut found = values(metric, &tracks(&snapshots));
+    let from = newest.taken_ms.saturating_sub(BASELINE_MS);
+    let points = found.remove(&args.subject).unwrap_or_default();
+    let week: Vec<Point> = points.iter().copied().filter(|p| p.at_ms > from).collect();
+    let Some(baseline) = Baseline::of(&week) else {
+        let others: Vec<&str> = found
+            .iter()
+            .filter(|(_, points)| points.iter().any(|p| p.at_ms > from))
+            .map(|(subject, _)| subject.as_str())
+            .take(NAMED_SUBJECTS)
+            .collect();
+        let others = if others.is_empty() {
+            "none".to_string()
+        } else {
+            others.join(", ")
+        };
+        bail!(
+            "{:?} has no {} value in the last 7 days; subjects with values: {others}; \
+             `wrtscope metrics` shows all",
+            args.subject,
+            metric.name()
+        );
+    };
+    prediction.baseline = Some(baseline);
+    let entry = prediction.entry().context("cannot encode the prediction")?;
+    refuse_duplicate(&entries, &entry.id)?;
+
+    let p = &entry.prediction;
+    let holds_now = p
+        .stat
+        .of(week.iter().map(|v| v.value))
+        .is_some_and(|v| p.holds(v));
+    if holds_now {
+        warn("warn: the bound already holds now, so an unchanged network confirms it");
+    }
+    // As `grade` counts: the whole interval must be inside.
+    let start = newest.taken_ms.saturating_sub(span);
+    let usual = points.iter().filter(|v| v.from_ms >= start).count();
+    if usual < p.min_samples {
+        warn(&format!(
+            "warn: the last window of this length has {usual} values, {} are needed",
+            p.min_samples
+        ));
+    }
+
+    if !args.dryrun {
+        store.append_prediction(&entry)?;
+    }
+    if args.json {
+        json(
+            out,
+            &serde_json::json!({"prediction": entry, "recorded": !args.dryrun}),
+        )?;
+    } else {
+        print_prediction(out, &entry)?;
+        if args.dryrun {
+            writeln!(out, "dry run: nothing was recorded")?;
+        } else {
+            writeln!(out, "recorded {}", entry.id)?;
+        }
+    }
+    Ok(CLEAN)
+}
+
+/// The snapshots of one prediction. The next one reuses those that it also needs.
+#[derive(Default)]
+struct Held {
+    indices: Vec<usize>,
+    snapshots: Vec<Snapshot>,
+    damaged: BTreeSet<usize>,
+}
+
+#[derive(Serialize)]
+struct Settled {
+    #[serde(flatten)]
+    entry: Entry,
+    grade: Graded,
+}
+
+fn claim_line(claim: &Claim, state: &ClaimState, pending: bool) -> String {
+    let what = format!("change {}:{}", claim.device, claim.address);
+    match state {
+        ClaimState::Observed { from, to, times } => {
+            let times = if *times > 1 {
+                format!(" ({times} times)")
+            } else {
+                String::new()
+            };
+            format!("{what} was seen between {from} and {to}{times}")
+        }
+        // Before the deadline the change can still be made.
+        ClaimState::NotObserved if pending => format!("{what} was not seen yet"),
+        ClaimState::NotObserved => format!(
+            "{what} was NOT seen: the experiment did not run, so the result says nothing \
+             about the idea"
+        ),
+        ClaimState::Unknown { why } => format!("{what} is not known: {why}"),
+    }
+}
+
+fn print_settled(out: &mut String, settled: &Settled) -> Result<()> {
+    let Settled { entry, grade } = settled;
+    let p = &entry.prediction;
+    let pending = grade.verdict == Verdict::Pending;
+    let head = format!("{} {} {}", grade.verdict.label(), entry.id, p.hypothesis);
+    writeln!(out, "{}", sanitize(&head))?;
+    let mut lines = vec![grade.detail.clone()];
+    if !pending {
+        lines.push(match grade.same_hours_before {
+            Some(value) => format!(
+                "same hours before: {} {value:.1} {}",
+                p.stat.name(),
+                p.metric.unit()
+            ),
+            None => "same hours before: not enough values".to_string(),
+        });
+    }
+    lines.extend(
+        p.claims
+            .iter()
+            .zip(&grade.claims)
+            .map(|(claim, state)| claim_line(claim, state, pending)),
+    );
+    if let Some(id) = &p.control_of {
+        lines.push(format!("control of {id}"));
+    }
+    // The detail of a pending prediction is the due time.
+    if !pending {
+        lines.push(format!("due {}", utc(p.deadline_ms)));
+    }
+    for line in lines {
+        writeln!(out, "  {}", sanitize(&line))?;
+    }
+    Ok(())
+}
+
+pub(super) fn grade(ctx: &Ctx, out: &mut String, id: Option<&str>, as_json: bool) -> Result<u8> {
+    let store = ctx.store()?;
+    let (mut entries, all_read) = match &store {
+        Some(store) => read_ledger(store)?,
+        None => (Vec::new(), true),
+    };
+    if let Some(id) = id {
+        entries.retain(|e| e.id == id);
+        if entries.is_empty() {
+            bail!("no prediction {id:?} is in the ledger");
+        }
+    }
+    entries.sort_by_key(|e| e.prediction.recorded_ms);
+
+    let mut notes = Vec::new();
+    let mut settled = Vec::new();
+    if let Some(store) = store.filter(|_| !entries.is_empty()) {
+        let list = store.list()?;
+        // The same data must give the same result on any day, so this is the clock.
+        let mut now = None;
+        for reference in list.iter().rev() {
+            if let Some(snapshot) = load_one(ctx, &store, reference, &mut notes)? {
+                now = Some(snapshot.taken_ms);
+                break;
+            }
+        }
+        let now = now.context("no snapshot can be read")?;
+        let packages: BTreeSet<String> = entries
+            .iter()
+            .flat_map(|e| &e.prediction.claims)
+            .filter_map(|c| c.address.split('.').next().map(str::to_string))
+            .collect();
+        let packages: BTreeSet<&str> = packages.iter().map(String::as_str).collect();
+        let mut held = Held::default();
+        let mut computed: BTreeMap<(Metric, usize, usize), Values> = BTreeMap::new();
+        for entry in entries {
+            let p = &entry.prediction;
+            let from = p.needs_from_ms();
+            let to = p.deadline_ms.max(p.anchor_ms);
+            let first = list.partition_point(|r| r.taken_ms < from);
+            let end = list.partition_point(|r| r.taken_ms <= to).max(first);
+            let start = first.max(end.saturating_sub(MAX_SNAPSHOTS));
+            if start > first {
+                notes.push(format!(
+                    "{}: only the newest {MAX_SNAPSHOTS} snapshots of its time are read, {} \
+                     older ones are not",
+                    entry.id,
+                    start - first
+                ));
+            }
+            // Those that are not needed are dropped before more are loaded.
+            let mut kept: BTreeMap<usize, Snapshot> = mem::take(&mut held.indices)
+                .into_iter()
+                .zip(mem::take(&mut held.snapshots))
+                .filter(|(index, _)| (start..end).contains(index))
+                .collect();
+            for (index, reference) in list.iter().enumerate().take(end).skip(start) {
+                let snapshot = match kept.remove(&index) {
+                    Some(snapshot) => Some(snapshot),
+                    None if held.damaged.contains(&index) => None,
+                    None => {
+                        let mut loaded = load_one(ctx, &store, reference, &mut notes)?;
+                        if let Some(snapshot) = &mut loaded {
+                            keep_used(snapshot, &packages);
+                        }
+                        loaded
+                    }
+                };
+                match snapshot {
+                    Some(snapshot) => {
+                        held.indices.push(index);
+                        held.snapshots.push(snapshot);
+                    }
+                    None => {
+                        held.damaged.insert(index);
+                    }
+                }
+            }
+            let found = computed
+                .entry((p.metric, start, end))
+                .or_insert_with(|| values(p.metric, &tracks(&held.snapshots)));
+            let mut grade = ledger::grade(&entry, found, now);
+            grade.claims = ledger::claims(p, &held.snapshots);
+            // A result from a part of the time could be wrong.
+            if start > first && list.get(start).is_none_or(|r| r.taken_ms > p.anchor_ms) {
+                if matches!(grade.verdict, Verdict::Confirmed | Verdict::Refuted) {
+                    grade.verdict = Verdict::Indeterminate;
+                    grade.detail = "too many snapshots to read since the prediction".to_string();
+                    grade.value = None;
+                }
+                for state in &mut grade.claims {
+                    if *state == ClaimState::NotObserved {
+                        *state = ClaimState::Unknown {
+                            why: "some snapshots since the prediction were not read".to_string(),
+                        };
+                    }
+                }
+            }
+            if grade.verdict == Verdict::Pending {
+                grade.same_hours_before = None;
+            }
+            settled.push(Settled { entry, grade });
+        }
+    }
+    // The newest snapshot can be damaged and also be in a window.
+    let mut seen = BTreeSet::new();
+    notes.retain(|note| seen.insert(note.clone()));
+
+    if as_json {
+        json(
+            out,
+            &serde_json::json!({"predictions": settled, "notes": notes}),
+        )?;
+    } else if settled.is_empty() {
+        writeln!(out, "no prediction is recorded")?;
+    } else {
+        for one in &settled {
+            print_settled(out, one)?;
+        }
+        let count = |verdict| {
+            settled
+                .iter()
+                .filter(|s| s.grade.verdict == verdict)
+                .count()
+        };
+        writeln!(
+            out,
+            "{} confirmed, {} refuted, {} INDET, {} pending",
+            count(Verdict::Confirmed),
+            count(Verdict::Refuted),
+            count(Verdict::Indeterminate),
+            count(Verdict::Pending)
+        )?;
+        for note in &notes {
+            write_note(out, note)?;
+        }
+    }
+    let bad = settled.iter().any(|s| {
+        let edited = s.entry.prediction.schema <= LEDGER_SCHEMA && !s.entry.intact();
+        s.grade.verdict == Verdict::Refuted || edited
+    });
+    Ok(if bad || !all_read { CONTENT } else { CLEAN })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The clock is part of the id, so the binary cannot be made to write one id twice.
+    #[test]
+    fn one_id_once() {
+        let entry = Prediction {
+            schema: LEDGER_SCHEMA,
+            collector: String::new(),
+            recorded_ms: 1,
+            anchor_ms: 1,
+            deadline_ms: 2,
+            hypothesis: "h".to_string(),
+            metric: Metric::Cpu,
+            subject: "ap-one".to_string(),
+            stat: Stat::Median,
+            above: Some(1.0),
+            below: None,
+            min_samples: 1,
+            claims: Vec::new(),
+            control_of: None,
+            baseline: None,
+        }
+        .entry()
+        .unwrap();
+        assert!(refuse_duplicate(&[], &entry.id).is_ok());
+        assert!(refuse_duplicate(std::slice::from_ref(&entry), &entry.id).is_err());
+    }
+}

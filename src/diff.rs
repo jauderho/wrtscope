@@ -138,6 +138,18 @@ fn read(device: &DeviceSnapshot, source: &Source) -> Side {
     }
 }
 
+/// `Ok` when the package was read, or is absent: both are facts. `package` is a name that a
+/// change has.
+pub fn state(device: &DeviceSnapshot, package: &str) -> Result<(), String> {
+    let Some((_, source)) = packages().find(|(name, _)| name == package) else {
+        return Err(format!("{package} is not collected"));
+    };
+    match read(device, &source) {
+        Side::Unknown(why) => Err(why),
+        _ => Ok(()),
+    }
+}
+
 /// Every configuration address that the device has.
 #[must_use]
 pub fn addresses(device: &DeviceSnapshot) -> Vec<String> {

@@ -13,7 +13,7 @@ use wrtscope::store::{Store, StoreError};
 use wrtscope::types::{Mac, utc};
 
 use super::diff::{DAY_MS, Labeled, Only, cutoff, write_changes, write_limits, write_note};
-use super::{CLEAN, CONTENT, Ctx, json, log_of, warn};
+use super::{CLEAN, CONTENT, Ctx, json, ledger, log_of, warn};
 
 #[derive(Serialize)]
 struct Window {
@@ -75,6 +75,11 @@ fn label(store: &Store, found: Vec<Found>) -> Result<Vec<Window>> {
             }
         }
     }
+    let predictions = if found.iter().any(|f| !f.changes.is_empty()) {
+        ledger(store)?.0
+    } else {
+        Vec::new()
+    };
     Ok(found
         .into_iter()
         .map(
@@ -88,8 +93,9 @@ fn label(store: &Store, found: Vec<Found>) -> Result<Vec<Window>> {
                 changes: changes
                     .into_iter()
                     .map(|(change, id)| {
-                        let log = id.and_then(|id| logs.get(&id)?.as_ref());
-                        Labeled::new(change, log, start, &new)
+                        let id = id.as_ref();
+                        let log = id.and_then(|id| logs.get(id)?.as_ref());
+                        Labeled::new(change, log, &predictions, id, start, &new)
                     })
                     .collect(),
             },

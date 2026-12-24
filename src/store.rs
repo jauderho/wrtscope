@@ -1,6 +1,6 @@
 //! The append-only log on disk:
 //! `<root>/sites/<site>/snapshots/<UTC stamp>-<sha256 prefix>.json.zst` and
-//! `<root>/sites/<site>/collector_runs.jsonl`, and
+//! `<root>/sites/<site>/collector_runs.jsonl`, `<root>/sites/<site>/ledger.jsonl`, and
 //! `<root>/sites/<site>/events/<device MAC>/<UTC day>.jsonl`.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -8,11 +8,13 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::events::{Batch, EVENT_SCHEMA};
+use crate::ledger::Entry;
 use crate::record::{SCHEMA, Snapshot};
 use crate::types::{Mac, Site, utc_date, utc_midnight};
 
@@ -285,6 +287,60 @@ impl Store {
         Ok((batches, unreadable))
     }
 
+    pub fn append_prediction(&self, entry: &Entry) -> Result<(), StoreError> {
+        let _lock = self.lock(true)?;
+        append_line(&self.dir, "ledger.jsonl", entry)
+    }
+
+    /// Oldest first, plus the number of lines that could not be read.
+    pub fn ledger(&self) -> Result<(Vec<Entry>, usize), StoreError> {
+        let _lock = self.lock(false)?;
+        read_lines(&self.dir.join("ledger.jsonl"))
+    }
+
+    /// Files with data from before `before_ms` only. The two newest snapshots, the newest log
+    /// file of each device, and all files with data in one of the `kept` spans stay. The run
+    /// log and the ledger are never in the list.
+    pub fn prunable(
+        &self,
+        before_ms: u64,
+        kept: &[(u64, u64)],
+    ) -> Result<Vec<PathBuf>, StoreError> {
+        let old = |from: u64, to: u64| {
+            to < before_ms && !kept.iter().any(|(start, end)| from <= *end && *start <= to)
+        };
+        let mut snapshots = self.list()?;
+        snapshots.truncate(snapshots.len().saturating_sub(2));
+        let mut out: Vec<PathBuf> = snapshots
+            .into_iter()
+            .filter(|s| old(s.taken_ms, s.taken_ms))
+            .map(|s| s.path)
+            .collect();
+        for dir in event_dirs(&self.dir.join("events"))? {
+            let mut files: Vec<(u64, PathBuf)> = event_files(&dir)?
+                .into_iter()
+                .filter_map(|path| Some((day_of(&path)?, path)))
+                .collect();
+            files.pop();
+            out.extend(
+                files
+                    .into_iter()
+                    .filter(|(start, _)| old(*start, start.saturating_add(DAY_MS - 1)))
+                    .map(|(_, path)| path),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Deletes files that `prunable` gave.
+    pub fn remove(&self, files: &[PathBuf]) -> Result<(), StoreError> {
+        let _lock = self.lock(true)?;
+        for path in files {
+            fs::remove_file(path).map_err(at("delete", path))?;
+        }
+        Ok(())
+    }
+
     fn event_dir(&self, device: &Mac) -> PathBuf {
         self.dir
             .join("events")
@@ -293,23 +349,9 @@ impl Store {
 
     /// Oldest first, plus the number of lines that could not be read (e.g. a torn last line).
     pub fn runs(&self) -> Result<(Vec<RunRecord>, usize), StoreError> {
-        let path = self.dir.join("collector_runs.jsonl");
         // Reading creates nothing, so a missing lock file means there is no writer.
         let _lock = self.lock(false)?;
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(at("read", &path)(e)),
-        };
-        let mut runs = Vec::new();
-        let mut unreadable = 0;
-        for line in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-            match serde_json::from_slice(line) {
-                Ok(run) => runs.push(run),
-                Err(_) => unreadable += 1,
-            }
-        }
-        Ok((runs, unreadable))
+        read_lines(&self.dir.join("collector_runs.jsonl"))
     }
 
     /// Exclusive lock on `<site>/.lock`, held until the file is dropped.
@@ -364,6 +406,53 @@ fn append_line(dir: &Path, name: &str, value: &impl Serialize) -> Result<(), Sto
         sync_dir(dir)?;
     }
     Ok(())
+}
+
+/// The lines of a file, plus the number of those that could not be read. A missing file is
+/// empty.
+fn read_lines<T: DeserializeOwned>(path: &Path) -> Result<(Vec<T>, usize), StoreError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(at("read", path)(e)),
+    };
+    let mut lines = Vec::new();
+    let mut unreadable = 0;
+    for line in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        match serde_json::from_slice(line) {
+            Ok(value) => lines.push(value),
+            Err(_) => unreadable += 1,
+        }
+    }
+    Ok((lines, unreadable))
+}
+
+/// The directory of each device in `events`.
+fn event_dirs(events: &Path) -> Result<Vec<PathBuf>, StoreError> {
+    let entries = match fs::read_dir(events) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(at("list", events)(e)),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(at("list", events))?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|n| Mac::parse(n).is_ok())
+            && entry.file_type().map_err(at("list", events))?.is_dir()
+        {
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Start of the UTC day of an event file.
+fn day_of(path: &Path) -> Option<u64> {
+    let day = path.file_stem()?.to_str()?;
+    let part = |from: usize, to: usize| -> Option<u64> { day.get(from..to)?.parse().ok() };
+    utc_midnight(part(0, 4)?, part(4, 6)?, part(6, 8)?)
 }
 
 /// The event files in `dir`, oldest first. Files with other names are ignored.

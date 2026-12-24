@@ -4,11 +4,12 @@ use anyhow::{Result, bail};
 use clap::ValueEnum;
 use serde_json::{Map, Value};
 use wrtscope::ports::switch_ports;
+use wrtscope::record::Snapshot;
 use wrtscope::series::{
     Interval, Track, airtime, client_deltas, cpu_percent, percent, port_deltas, temperatures,
     tracks,
 };
-use wrtscope::store::StoreError;
+use wrtscope::store::{SnapshotRef, Store, StoreError};
 use wrtscope::terminal::sanitize;
 use wrtscope::types::utc;
 
@@ -17,7 +18,7 @@ use super::inspect::write_table;
 use super::{CLEAN, Ctx, json, warn};
 
 /// Each snapshot stays in memory while the tables are made.
-const MAX_SNAPSHOTS: usize = 1000;
+pub(super) const MAX_SNAPSHOTS: usize = 1000;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(super) enum Table {
@@ -149,6 +150,51 @@ fn track_rows(table: Table, track: &Track) -> Vec<(u64, Cells)> {
     rows
 }
 
+/// `None` for a damaged snapshot, with a warning and a note.
+pub(super) fn load_one(
+    ctx: &Ctx,
+    store: &Store,
+    reference: &SnapshotRef,
+    notes: &mut Vec<String>,
+) -> Result<Option<Snapshot>> {
+    ctx.step(&format!("loading {}", reference.path.display()));
+    match store.load(reference) {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(error @ StoreError::Damaged { .. }) => {
+            warn(&format!("warn: {error}"));
+            notes.push(format!(
+                "the snapshot at {} is damaged and was not read",
+                utc(reference.taken_ms)
+            ));
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The readable snapshots among the newest of `list`, oldest first. An error if there is none.
+pub(super) fn load_newest(
+    ctx: &Ctx,
+    store: &Store,
+    list: &[SnapshotRef],
+    notes: &mut Vec<String>,
+) -> Result<Vec<Snapshot>> {
+    let older = list.len().saturating_sub(MAX_SNAPSHOTS);
+    if older > 0 {
+        notes.push(format!(
+            "only the newest {MAX_SNAPSHOTS} snapshots are read, {older} older ones are not"
+        ));
+    }
+    let mut snapshots = Vec::new();
+    for reference in list.iter().skip(older) {
+        snapshots.extend(load_one(ctx, store, reference, notes)?);
+    }
+    if snapshots.is_empty() {
+        bail!("no snapshot can be read");
+    }
+    Ok(snapshots)
+}
+
 pub(super) fn run(
     ctx: &Ctx,
     out: &mut String,
@@ -166,31 +212,8 @@ pub(super) fn run(
         .transpose()?;
 
     let mut notes = Vec::new();
-    let older = list.len().saturating_sub(MAX_SNAPSHOTS);
-    if older > 0 {
-        notes.push(format!(
-            "only the newest {MAX_SNAPSHOTS} snapshots are read, {older} older ones are not"
-        ));
-    }
-    let mut snapshots = Vec::new();
     // Snapshots before `--since` are read too: the first difference needs one.
-    for reference in list.iter().skip(older) {
-        ctx.step(&format!("loading {}", reference.path.display()));
-        match store.load(reference) {
-            Ok(snapshot) => snapshots.push(snapshot),
-            Err(error @ StoreError::Damaged { .. }) => {
-                warn(&format!("warn: {error}"));
-                notes.push(format!(
-                    "the snapshot at {} is damaged and was not read",
-                    utc(reference.taken_ms)
-                ));
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    if snapshots.is_empty() {
-        bail!("no snapshot can be read");
-    }
+    let snapshots = load_newest(ctx, &store, &list, &mut notes)?;
     let mut tracks = tracks(&snapshots);
     if let Some(name) = device {
         tracks.retain(|t| t.name == name);
