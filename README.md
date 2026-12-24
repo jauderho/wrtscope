@@ -6,7 +6,8 @@ and when. It reads each device through the ubus API and stores what it reads.
 **Status: early.** wrtscope records devices, shows configuration changes, and checks the
 configuration, the measurements and the device logs over time. You can record what you expect
 from a change, and wrtscope tests it afterwards. The thresholds are not calibrated yet. There
-is no release yet. Changes to devices are planned; see [docs/OPENWRT.md](docs/OPENWRT.md).
+is no release yet. wrtscope can also set the channel of a radio, after your approval. That was
+never used on a real device yet; see [docs/OPENWRT.md](docs/OPENWRT.md#phase-6-improve).
 
 ## Build
 
@@ -55,6 +56,24 @@ wrtscope grade                  # after the deadline
 
 `CONFIRMED` means that the value was within the bound. It does not prove the cause.
 
+## Let wrtscope make the change
+
+This is off for every device. To permit it, install the separate login from
+`wrtscope config acl --apply`, set `changes = "ask"` for the device, and set your own limit for
+the airtime that others use under `[improve]`.
+
+```sh
+wrtscope collect --neighbors --device ap-office   # a scan disturbs clients for some seconds
+wrtscope propose                # the change that the evidence supports, or why there is none
+wrtscope apply <ID> --dryrun    # the calls, without sending them
+wrtscope apply <ID>             # shows the change, and asks you to type the id
+wrtscope changes                # what was changed, and how it ended
+wrtscope undo <CHANGE>
+```
+
+The device restores its old config by itself unless wrtscope confirms the change, and wrtscope
+confirms it only when the radio is on air again on the new channel.
+
 ## Use it with an agent
 
 `wrtscope skills install ~/.claude/skills` writes a skill that tells an agent how to diagnose
@@ -68,6 +87,7 @@ Data is kept per site in `~/.local/share/wrtscope/sites/<site>/` by default:
 - `events/<device MAC>/<day>.jsonl`: new entries of the system log
 - `collector_runs.jsonl`: one line for each collection run
 - `ledger.jsonl`: predictions. Lines are added and never changed
+- `changes.jsonl`: changes that wrtscope made, and how each one ended
 
 The fingerprint key is `fingerprint.key`, in the data directory.
 

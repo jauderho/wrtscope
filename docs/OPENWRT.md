@@ -6,8 +6,9 @@ changes that the evidence supports**. The first two parts are modelled on [unisc
 
 Status: **Phases [1](#phase-1-record) (record), [2](#phase-2-configuration) (configuration),
 [3](#phase-3-measurement) (measurement), [4](#phase-4-events) (events) and
-[5](#phase-5-experiment-and-release) (experiment) are built, but there is no release yet.
-All later phases are plans.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
+[5](#phase-5-experiment-and-release) (experiment) are built, but there is no release yet. Of
+phase [6](#phase-6-improve) (improve), one action is built, and it was never used on a real
+device. Phase 7 is a plan.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
 [packages that fill the gaps](#packages-that-fill-the-gaps) are listed after it, then
 [how changes are made](#improving-the-network).
 
@@ -480,7 +481,7 @@ concluded from the lack of write events.
 
 A finding alone is not a reason to change anything. A change goes through this loop:
 
-1. **Propose** (offline). A finding with enough evidence is matched to one action. The
+1. **Propose** (offline). A measured problem with enough evidence is matched to one action. The
    proposal states the evidence, the exact option with old and new value, who is
    disconnected and for how long, the expected effect as a number, and how to undo it.
 2. **Approve.** A person approves that exact proposal. If the device changed since the
@@ -527,8 +528,10 @@ out or weaken security.
   terminal, `apply` shows the exact change and asks. Elsewhere it needs `--approve` with the
   hash of the proposal.
 - **Production is the default assumption.** Each proposal names the clients that lose their
-  connection. `apply --at` sets a quiet time.
+  connection. `apply --at`, to set a quiet time, is planned.
 - **`INDET` never leads to a change.** Neither does a threshold that is still graded Assumed.
+  So `propose` stays silent until the owner sets a limit of their own under `[improve]` in the
+  config. That makes it a decision of the owner, and not a guess of wrtscope.
 - **A setting that only looks wrong is not enough.** Many config findings are Info, such as
   an `auto` channel. They support a change only together with a measured problem, such as
   high airtime, retries or weak signal.
@@ -552,8 +555,19 @@ device restores the old files by itself, even if it lost its network (Sourced:
 3. **One at a time.** rpcd refuses a second rollback while one is pending, including one
    started in LuCI. `apply` then stops.
 4. **`confirm` needs the same session.** The session must outlive the timer.
-5. **A radio may need more time than the timer.** On DFS channels, the radio listens for radar
+5. **Another apply can remove it.** When anyone applies without rollback in the window, as LuCI
+   does with "apply unchecked", rpcd deletes the saved files before it looks at anything else.
+   The timer then restores nothing, and the new config stays (Measured on 25.12.7).
+6. **After a rollback, the same session shows the new value.** rpcd stages the value again in the
+   session that applied it, and `uci.get` merges it (Sourced). `apply` calls `uci.revert` before
+   it reads the config again.
+7. **A radio may need more time than the timer.** On DFS channels, the radio listens for radar
    for 60 seconds or longer before it transmits. The timeout must include this.
+
+So `apply` never trusts an answer of rpcd. It reads which config is in effect, and calls the
+change open when that is neither the old nor the confirmed new one. An open change blocks all
+others. `uci.rollback` restores the files at once, so a failed check does not wait for the timer
+(Measured).
 
 `undo` is a new change with the recorded old values. It works after the window has closed,
 and it goes through approval and health checks as well.
@@ -579,6 +593,7 @@ Other differences:
 | `propose` | New, offline. Turns findings into proposals, or says why there is none |
 | `apply <id>` | New. Makes one approved change. `--dryrun` prints the calls and makes none |
 | `undo <id>` | New. Restores the values from before a change |
+| `changes` | New. Lists the changes and how each ended. `--resolve` reads the device to settle an open one. `--clear` permits changes again after a rollback |
 | `doctor --device` | Checks reachability and TLS. **Fails if the read-only login can write**, by asking `session.access` about write permissions. Lists what the write login may change, if there is one |
 | `inspect wlans`, `ports`, `radios` | Add a device column |
 
@@ -725,6 +740,26 @@ prediction that nothing moves on one radio was recorded, and `grade` settled it 
 snapshots of a real access point (Measured).
 
 ### Phase 6: improve
+
+**One action is built: a fixed channel.** The other actions of the catalog are plans. It was
+tested with the real rpcd and uhttpd of OpenWrt 25.12.7 in a container, with a made-up radio
+that follows the config. The failures tested there: the radio does not come up, `apply` is
+killed in the window, someone applies without rollback, and the config was edited, also by a
+change that waits for its own confirmation. A network cut and a restart of rpcd were tested on a
+fake device only, and a power cut not at all. Still open:
+
+- **No real radio was changed.** How long each driver needs to be on air again is not known. This
+  needs a test device (step 5 of [Phase 0](#phase-0-capture-real-devices)).
+- `propose` needs a scan of the last 24 hours, from `collect --neighbors`. No scan was made on a
+  real device. A scan sees other networks as the access point hears them, not as clients do.
+- It proposes only channels without radar checks. At 160 MHz, and at 6 GHz, there are none.
+- It trusts the `restricted` mark of `iwinfo.freqlist`. Some access points gave marks and flags
+  there that make no sense (Measured), so a good channel can be left out.
+- The numbers behind it are Assumed: 12 intervals of evidence, and 10 points as harm to another
+  radio. The -82 dBm for a network that counts is the preamble detection level of 802.11.
+- After a change, the main prediction and one for each of our other radios on the band are graded
+  after 24 hours. `grade` shows the result. The undo is a decision of a person.
+- `apply` checks the other devices too, so it needs the read-only password of all of them.
 
 `propose`, `apply`, `undo`, the write login and the action catalog. Start with one action, the
 fixed channel, and add the others one by one.
