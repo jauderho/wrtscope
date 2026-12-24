@@ -16,7 +16,8 @@ mod t {
     const CLIENT_RETRY: &str = "throughput.client_tx_retry_sustained";
     const ALTERNATE: &str = "roaming.client_alternate_ap_observed";
     const SILENT: &str = "ap_health.radio_silent";
-    const RULES: [&str; 8] = [
+    const BUSY: &str = "capacity.radio_busy_sustained";
+    const RULES: [&str; 9] = [
         AP_RETRY,
         RADIO_RETRY,
         AIRTIME,
@@ -25,6 +26,7 @@ mod t {
         CLIENT_RETRY,
         ALTERNATE,
         SILENT,
+        BUSY,
     ];
 
     const QUARTER_MS: u64 = 900_000;
@@ -923,6 +925,46 @@ mod t {
     }
 
     #[test]
+    fn the_hearing_map_can_spell_one_mac_in_two_ways() {
+        let lower = "02:00:00:00:00:ab";
+        let upper = lower.to_uppercase();
+        // Both entries count, so the stronger AP wins, whichever spelling comes first.
+        for (first, second) in [(lower, upper.as_str()), (upper.as_str(), lower)] {
+            let mut all = snapshots(&[
+                ap("ap-one", 3, |_, r| r.signal = -80),
+                ap("ap-two", 3, |_, r| r.client = false),
+                ap("ap-three", 3, |_, r| r.client = false),
+            ]);
+            for snapshot in &mut all {
+                let d = &mut snapshot.devices[0];
+                d.responses[ASSOC]["results"][0]["mac"] = json!(upper);
+                d.responses[HEARING] = json!({"net-a": {
+                    first: {bssid(1): {"signal": -70}},
+                    second: {bssid(2): {"signal": -60}},
+                }});
+            }
+            let report = run(&all, &[], &[]);
+            fires(
+                &report,
+                ALTERNATE,
+                Severity::Info,
+                &["ap-three hears", "at ap-three -60.0 dBm"],
+            );
+            for snapshot in &mut all {
+                let map = &mut snapshot.devices[0].responses[HEARING]["net-a"];
+                map[first] = json!({bssid(2): {"signal": -60}});
+                map[second] = json!({bssid(1): {"signal": -70}});
+            }
+            fires(
+                &run(&all, &[], &[]),
+                ALTERNATE,
+                Severity::Info,
+                &["ap-three hears"],
+            );
+        }
+    }
+
+    #[test]
     fn client_alternate_ap_bssids() {
         let pair = |count: u64, heard: Value| {
             snapshots(&[
@@ -1001,6 +1043,441 @@ mod t {
         }
         let report = run(&all, &[], &[]);
         assert_eq!(reasons(&report, ALTERNATE).len(), 2, "{report:#?}");
+    }
+
+    /// Survey and client airtime in ms of 900000 active.
+    fn load(busy: u64, tx: u64, own: Option<u64>) -> impl Fn(u64, &mut Read) {
+        move |_, r| {
+            r.busy = busy;
+            r.tx = tx;
+            r.own = own;
+        }
+    }
+
+    #[test]
+    fn radio_busy_with_own_traffic() {
+        let report = one_ap(7, load(630_000, 600_000, Some(27_000)));
+        fires(
+            &report,
+            BUSY,
+            Severity::Warn,
+            &[
+                "ap-one radio0: the channel is almost full",
+                "median busy 70.0% of 6 intervals at 2437 MHz, 20 MHz wide, threshold 70.0%",
+                "median own tx 66.7%, median from our clients 3.0%, median others 0.3%",
+                "median clients on this radio: 1.0",
+                "sample window: ",
+                "many clients, slow clients, many SSIDs, neighbor networks",
+            ],
+        );
+        let [finding] = of(&report, BUSY)[..] else {
+            panic!("{report:#?}");
+        };
+        assert_eq!(
+            finding.falsifier(),
+            "Later intervals on this channel with a median below 70% disprove this."
+        );
+        assert!(!finding.evidence().iter().any(|e| e.contains("upper bound")));
+        assert!(!finding.evidence().iter().any(|e| e.contains("main cause")));
+        quiet(&report, AIRTIME);
+        quiet(&one_ap(7, load(629_910, 600_000, Some(27_000))), BUSY);
+        // The median decides: two full intervals of six do not.
+        let report = one_ap(7, |n, r| r.busy = if n > 4 { 900_000 } else { 90_000 });
+        quiet(&report, BUSY);
+        unknown(
+            &one_ap(6, load(630_000, 600_000, Some(27_000))),
+            BUSY,
+            "ap-one radio0: 5 usable intervals, 6 are needed",
+        );
+    }
+
+    #[test]
+    fn radio_busy_with_others() {
+        let main_cause = "capacity.airtime_not_self_sustained has the main cause";
+        // Others hold 40.0%: the other rule warns, and this one steps back.
+        let report = one_ap(7, load(630_000, 225_000, Some(45_000)));
+        fires(&report, AIRTIME, Severity::Warn, &["40.0%"]);
+        fires(&report, BUSY, Severity::Info, &[main_cause, "others 40.0%"]);
+        // Just below: the other rule is quiet, and this one warns.
+        let report = one_ap(7, load(630_000, 225_090, Some(45_000)));
+        quiet(&report, AIRTIME);
+        fires(&report, BUSY, Severity::Warn, &["median others 40.0%"]);
+        // An upper bound can be our own traffic.
+        let report = one_ap(7, load(630_000, 45_000, None));
+        fires(&report, AIRTIME, Severity::Info, &["upper bound"]);
+        fires(
+            &report,
+            BUSY,
+            Severity::Warn,
+            &["from our clients not reported by the driver, median others 65.0% (upper bound)"],
+        );
+    }
+
+    #[test]
+    fn radio_busy_judges_the_newest_channel_only() {
+        let moved = |n: u64, r: &mut Read| {
+            r.busy = 700_000;
+            if n >= 4 {
+                r.frequency = 2462;
+            }
+        };
+        unknown(&one_ap(10, moved), BUSY, "5 usable intervals");
+        fires(
+            &one_ap(11, moved),
+            BUSY,
+            Severity::Info,
+            &["of 6 intervals at 2462 MHz"],
+        );
+    }
+
+    fn mac(client: u64) -> String {
+        format!("02:00:00:02:{:02x}:{:02x}", client / 256, client % 256)
+    }
+
+    /// One client of a crowd. `retries` is per interval of 1000 packets.
+    #[derive(Clone, Copy)]
+    struct Station {
+        signal: i64,
+        rate: u64,
+        retries: u64,
+        /// The signal at which the second AP hears it.
+        other: Option<i64>,
+        /// Associated in the reads before this one.
+        until: u64,
+    }
+
+    const FINE: Station = Station {
+        signal: -55,
+        rate: 300_000,
+        retries: 10,
+        other: None,
+        until: u64::MAX,
+    };
+
+    /// Replaces the clients of one device, and their entries in its hearing map.
+    fn crowd(all: &mut [Snapshot], index: usize, stations: &[Station]) {
+        for (n, snapshot) in all.iter_mut().enumerate() {
+            let n = n as u64;
+            let d = &mut snapshot.devices[index];
+            let rows: Vec<Value> = (0..)
+                .zip(stations)
+                .filter(|(_, s)| n < s.until)
+                .map(|(i, s)| {
+                    json!({"mac": mac(i), "signal": s.signal, "inactive": 10,
+                        "connected_time": 5_000 + n * 900, "rx": {"rate": s.rate},
+                        "tx": {"packets": n * 1000, "retries": n * s.retries, "failed": 0}})
+                })
+                .collect();
+            d.responses[ASSOC] = json!({ "results": rows });
+            let heard: Map<String, Value> = (0..)
+                .zip(stations)
+                .filter_map(|(i, s)| {
+                    let aps: Map<String, Value> = [(bssid(1), json!({ "signal": s.other? }))]
+                        .into_iter()
+                        .collect();
+                    Some((mac(i).to_uppercase(), Value::Object(aps)))
+                })
+                .collect();
+            d.responses[HEARING] = json!({ "net-a": heard });
+        }
+    }
+
+    /// Two APs in 13 reads. The second AP has no client unless it is given some.
+    fn crowded(first: &[Station], second: &[Station]) -> Report {
+        let mut all = snapshots(&[ap("ap-one", 13, |_, _| {}), ap("ap-two", 13, |_, _| {})]);
+        crowd(&mut all, 0, first);
+        crowd(&mut all, 1, second);
+        run(&all, &[], &[])
+    }
+
+    fn mix(affected: &[Station], fine: usize) -> Vec<Station> {
+        [affected.to_vec(), vec![FINE; fine]].concat()
+    }
+
+    struct Case {
+        rule: &'static str,
+        severity: Severity,
+        /// An affected client.
+        bad: Station,
+        summary: &'static str,
+        falsifier_part: &'static str,
+    }
+
+    const CASES: [Case; 4] = [
+        Case {
+            rule: SIGNAL,
+            severity: Severity::Warn,
+            bad: Station {
+                signal: -80,
+                ..FINE
+            },
+            summary: "ap-one: the signal of 6 clients stays weak",
+            falsifier_part: "-72 dBm",
+        },
+        Case {
+            rule: LOW_RATE,
+            severity: Severity::Info,
+            bad: Station { rate: 1000, ..FINE },
+            summary: "ap-one: the rate from 6 clients stays low",
+            falsifier_part: "6000 kbit/s",
+        },
+        Case {
+            rule: CLIENT_RETRY,
+            severity: Severity::Info,
+            bad: Station {
+                retries: 1000,
+                ..FINE
+            },
+            summary: "ap-one: many transmissions to 6 clients are retried",
+            falsifier_part: "below 20%",
+        },
+        Case {
+            rule: ALTERNATE,
+            severity: Severity::Info,
+            bad: Station {
+                signal: -80,
+                other: Some(-60),
+                ..FINE
+            },
+            summary: "ap-one: other APs hear 6 clients better",
+            falsifier_part: "6 dB better",
+        },
+    ];
+
+    #[test]
+    fn more_than_five_clients_give_one_finding() {
+        for case in CASES {
+            let report = crowded(&[case.bad; 5], &[]);
+            let found = of(&report, case.rule);
+            assert_eq!(found.len(), 5, "{report:#?}");
+            for (i, finding) in (0..).zip(&found) {
+                let start = format!("ap-one {}: ", mac(i));
+                assert!(finding.summary().starts_with(&start), "{finding:?}");
+            }
+            let report = crowded(&[case.bad; 6], &[]);
+            fires(
+                &report,
+                case.rule,
+                case.severity,
+                &[
+                    case.summary,
+                    "threshold",
+                    "and 1 more",
+                    " window: ",
+                    "possible causes: ",
+                ],
+            );
+            let finding = of(&report, case.rule)[0];
+            assert!(
+                finding.falsifier().contains(case.falsifier_part),
+                "{finding:?}"
+            );
+            let text = finding.evidence().join("\n");
+            assert!((0..5).all(|i| text.contains(&mac(i))), "{text}");
+            assert!(!text.contains(&mac(5)), "{text}");
+        }
+    }
+
+    #[test]
+    fn many_clients_without_inactive_time_give_one_indet() {
+        let mut all = snapshots(&[ap("ap-one", 13, |_, _| {})]);
+        crowd(&mut all, 0, &[Station { rate: 1000, ..FINE }; 40]);
+        for snapshot in &mut all {
+            let rows = snapshot.devices[0].responses[ASSOC]["results"].as_array_mut();
+            for row in rows.unwrap() {
+                row.as_object_mut().unwrap().remove("inactive");
+            }
+        }
+        let report = run(&all, &[], &[]);
+        let lines = report.indeterminate.iter().filter(|i| i.rule == LOW_RATE);
+        assert_eq!(lines.count(), 1);
+        unknown(&report, LOW_RATE, "for 40 clients");
+    }
+
+    /// The MACs of the worst clients, in the order of their lines.
+    fn named(report: &Report, rule: &str) -> Vec<String> {
+        let [finding] = of(report, rule)[..] else {
+            panic!("{rule}: {report:#?}");
+        };
+        finding
+            .evidence()
+            .iter()
+            .filter(|e| e.starts_with("02:"))
+            .map(|e| e[..17].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_worst_clients_come_first_and_ties_go_by_mac() {
+        // Badness by client: 1, 3, 0, 3, 2, 1, 4, 0.
+        let order = [6, 1, 3, 4, 0].map(mac);
+        let badness = [1, 3, 0, 3, 2, 1, 4, 0];
+        let of_each = |station: fn(i64) -> Station| badness.map(station);
+        let signal = of_each(|b| Station {
+            signal: -73 - b,
+            ..FINE
+        });
+        assert_eq!(named(&crowded(&signal, &[]), SIGNAL), order);
+        let retry = of_each(|b| Station {
+            retries: 300 + 100 * b.unsigned_abs(),
+            ..FINE
+        });
+        assert_eq!(named(&crowded(&retry, &[]), CLIENT_RETRY), order);
+        let heard = of_each(|b| Station {
+            signal: -80,
+            other: Some(-70 + b),
+            ..FINE
+        });
+        let report = crowded(&heard, &[]);
+        assert_eq!(named(&report, ALTERNATE), order);
+        fires(
+            &report,
+            ALTERNATE,
+            Severity::Info,
+            &["ap-two hears it 14.0 dB better"],
+        );
+
+        // The share of low rate: slow from the first read, or with one to two fast reads.
+        let mut all = snapshots(&[ap("ap-one", 13, |_, _| {})]);
+        crowd(&mut all, 0, &[Station { rate: 1000, ..FINE }; 8]);
+        for (client, fast) in badness.map(|b| 4 - b).into_iter().enumerate() {
+            // One or two of 13 samples are fast, so each client stays at 80% or more.
+            let fast = usize::try_from(fast.min(2)).unwrap();
+            for snapshot in all.iter_mut().take(fast) {
+                snapshot.devices[0].responses[ASSOC]["results"][client]["rx"]["rate"] =
+                    json!(54_000);
+            }
+        }
+        let report = run(&all, &[], &[]);
+        // Fast samples by client: 2, 1, 2, 1, 2, 2, 0, 2.
+        assert_eq!(named(&report, LOW_RATE), [6, 1, 3, 0, 2].map(mac));
+        fires(
+            &report,
+            LOW_RATE,
+            Severity::Info,
+            &["13 of 13 samples", "11 of 13 samples"],
+        );
+    }
+
+    #[test]
+    fn half_of_the_clients_points_at_the_ap() {
+        let half = "half or more of the clients: look at the AP, its place and its channel";
+        for case in CASES {
+            let report = crowded(&mix(&[case.bad; 6], 6), &[]);
+            let found = of(&report, case.rule);
+            let text = found[0].evidence().join("\n");
+            if case.rule == ALTERNATE {
+                assert!(text.starts_with("6 clients\n"), "{text}");
+                assert!(!text.contains("half or more"), "{text}");
+                continue;
+            }
+            assert!(
+                text.starts_with("6 of 12 clients with enough data\n"),
+                "{text}"
+            );
+            assert!(text.contains(half), "{text}");
+            // A client with few samples does not count.
+            let short = Station { until: 3, ..FINE };
+            let report = crowded(&mix(&[case.bad; 6], 7), &[]);
+            let text = of(&report, case.rule)[0].evidence().join("\n");
+            assert!(
+                text.starts_with("6 of 13 clients with enough data\n"),
+                "{text}"
+            );
+            assert!(!text.contains("half or more"), "{text}");
+            let report = crowded(&mix(&[case.bad; 6], 0), &[]);
+            let text = of(&report, case.rule)[0].evidence().join("\n");
+            assert!(text.starts_with("6 of 6 clients"), "{text}");
+            assert!(text.contains(half), "{text}");
+            let report = crowded(&[[case.bad; 6].to_vec(), vec![short; 9]].concat(), &[]);
+            let text = of(&report, case.rule)[0].evidence().join("\n");
+            assert!(text.starts_with("6 of 6 clients"), "{text}");
+        }
+    }
+
+    #[test]
+    fn each_device_has_its_own_group() {
+        for case in CASES.into_iter().take(3) {
+            let report = crowded(&[case.bad; 3], &[case.bad; 3]);
+            assert_eq!(of(&report, case.rule).len(), 6, "{report:#?}");
+            let report = crowded(&[case.bad; 6], &[case.bad; 2]);
+            let found = of(&report, case.rule);
+            assert_eq!(found.len(), 3, "{report:#?}");
+            assert_eq!(found[0].summary(), case.summary);
+            assert!(found[1].summary().starts_with("ap-two 02:"), "{report:#?}");
+        }
+    }
+
+    #[test]
+    fn radio_busy_counts_the_clients_of_the_reads() {
+        let counted = |stations: &[Station], unread: &[usize]| {
+            let mut all = snapshots(&[ap("ap-one", 7, load(700_000, 600_000, Some(27_000)))]);
+            crowd(&mut all, 0, stations);
+            for n in unread {
+                all[*n].devices[0].records.retain(|r| r.source != ASSOC);
+                all[*n].devices[0].responses.remove(ASSOC);
+            }
+            let report = run(&all, &[], &[]);
+            let [finding] = of(&report, BUSY)[..] else {
+                panic!("{report:#?}");
+            };
+            finding.evidence().join("\n")
+        };
+        let leaving = |until| Station { until, ..FINE };
+        // Reads 1 to 6 end an interval. Read 0 does not.
+        let text = counted(
+            &[leaving(2), leaving(3), leaving(4), leaving(5), leaving(6)],
+            &[],
+        );
+        assert!(text.contains("median clients on this radio: 2.5"), "{text}");
+        // Reads without a client count as 0.
+        let text = counted(&[leaving(3); 4], &[]);
+        assert!(text.contains("median clients on this radio: 0.0"), "{text}");
+        // A list that was not read is not 0.
+        let text = counted(&[FINE; 4], &[1, 2, 3, 4]);
+        assert!(text.contains("median clients on this radio: 4.0"), "{text}");
+        let text = counted(&[FINE; 4], &[1, 2, 3, 4, 5, 6]);
+        assert!(
+            text.contains("median clients on this radio: not known"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_dense_site_gives_few_findings() {
+        let names = ["ap-one", "ap-two", "ap-three", "ap-four"];
+        let aps = names.map(|name| ap(name, 30, load(700_000, 400_000, Some(100_000))));
+        let mut all = snapshots(&aps);
+        let stations: Vec<Station> = (0..150)
+            .map(|i| match i % 5 {
+                0 => Station {
+                    signal: -80,
+                    other: Some(-60),
+                    ..FINE
+                },
+                1 => Station { rate: 1000, ..FINE },
+                2 => Station {
+                    retries: 500,
+                    ..FINE
+                },
+                _ => FINE,
+            })
+            .collect();
+        for index in 0..names.len() {
+            crowd(&mut all, index, &stations);
+        }
+        let report = run(&all, &[], &[]);
+        for rule in [SIGNAL, LOW_RATE, CLIENT_RETRY, BUSY] {
+            assert_eq!(of(&report, rule).len(), names.len(), "{report:#?}");
+        }
+        // ap-two is the AP that hears the others, so it has no better one.
+        assert_eq!(of(&report, ALTERNATE).len(), names.len() - 1, "{report:#?}");
+        assert!(report.findings.len() < 40, "{}", report.findings.len());
+        for finding in &report.findings {
+            let text = format!("{}\n{}", finding.summary(), finding.evidence().join("\n"));
+            let clients = text.matches("02:00:00:02:").count();
+            assert!(clients <= 5, "{text}");
+        }
     }
 
     #[test]

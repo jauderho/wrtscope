@@ -408,11 +408,12 @@ Rule ids stay the same, so uniscope's explainers and habits carry over.
 | 34 | `ap_health.vap_anomalies_persistent` | Drop | Reads UniFi's private anomaly scores. The conditions behind them are measured directly by rules 17 to 23 | - |
 | 35 | `ap_health.mesh_backhaul_degraded` | Adapt | 802.11s peers and client-mode uplinks: signal minus noise against 20 dB, plus link flaps. Where noise is `INDET` (trap 2), only the flaps count. Wired-to-wireless fallback needs `uplink_port`. Hop count comes later | 3 |
 
-One rule is new and is not one of the 36:
+Two rules are new and are not among the 36:
 
 | Rule | OpenWrt input | Phase |
 |---|---|---|
 | `ap_health.radio_silent` | hostapd says `ENABLED`, but the survey transmit time is below 0.05% of the active time in each of the two newest intervals (trap 9). `INDET` when the driver never counted transmit time | 3 |
+| `capacity.radio_busy_sustained` | Survey deltas: the median busy time is 70% or more, not calibrated. Our own traffic counts too. Info when others alone already make rule 19 a Warn | 3 |
 
 ### WAN (1)
 

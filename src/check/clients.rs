@@ -1,5 +1,5 @@
 //! Rules 17 to 19 and 21 to 24: airtime, and how clients are served over time.
-//! Also our own rule for a radio that sends nothing.
+//! Also our own rules for a full channel and for a radio that sends nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,8 +9,8 @@ use super::{Report, Severity, window};
 use crate::radio::{Missing, Radio, radios, reply};
 use crate::registry::Source;
 use crate::series::{
-    Airtime, ClientDelta, ClientPoint, Shot, Sum, Track, airtime, client_deltas, client_points,
-    hourly, median, percent,
+    Airtime, ClientDelta, ClientPoint, Shot, Sum, Track, airtime, client_counts, client_deltas,
+    client_points, hourly, median, percent,
 };
 use crate::types::{IfName, Mac};
 
@@ -22,7 +22,8 @@ pub(super) const LOW_RATE: &str = "throughput.client_rate_concentrated_low";
 pub(super) const CLIENT_RETRY: &str = "throughput.client_tx_retry_sustained";
 pub(super) const ALTERNATE: &str = "roaming.client_alternate_ap_observed";
 pub(super) const SILENT: &str = "ap_health.radio_silent";
-const RULES: [&str; 8] = [
+pub(super) const RADIO_BUSY: &str = "capacity.radio_busy_sustained";
+const RULES: [&str; 9] = [
     AP_RETRY,
     RADIO_RETRY,
     AIRTIME,
@@ -31,6 +32,7 @@ const RULES: [&str; 8] = [
     CLIENT_RETRY,
     ALTERNATE,
     SILENT,
+    RADIO_BUSY,
 ];
 
 /// An hour with fewer packets has an index that a few retries decide.
@@ -48,6 +50,11 @@ const RADIO_RETRY_PERCENT: f64 = 10.0;
 const AIR_INTERVALS: usize = 6;
 /// Other users hold this much of the air: our own clients notice it.
 pub(super) const NOT_SELF_PERCENT: f64 = 40.0;
+/// Not calibrated. At this level the waiting time of each frame grows fast.
+const BUSY_PERCENT: f64 = 70.0;
+/// Up to this number, each affected client of a device has its own finding. Above it, the
+/// device has one finding that names this many.
+const NAMED_CLIENTS: usize = 5;
 /// One sample says nothing about an hour.
 const HOUR_SAMPLES: usize = 2;
 const SIGNAL_HOURS: usize = 3;
@@ -335,6 +342,10 @@ fn air(report: &mut Report, device: &History, track: &Track) {
     let name = device.name;
     let counts = groups.iter().map(|(r, s)| (r.as_str(), s.len())).collect();
     short_radios(report, AIRTIME, name, &counts, AIR_INTERVALS);
+    short_radios(report, RADIO_BUSY, name, &counts, AIR_INTERVALS);
+    for (radio, samples) in &groups {
+        busy(report, device, track, radio, samples);
+    }
     for (radio, samples) in &groups {
         let Some(found) = not_self(samples) else {
             continue;
@@ -382,6 +393,93 @@ fn air(report: &mut Report, device: &History, track: &Track) {
             "Later intervals on this channel with a median below 40% disprove this.",
         );
     }
+}
+
+/// Median number of clients of `radio` in the reads that end a sample. A read with a client
+/// list that was not read is left out.
+fn clients_on(device: &History, track: &Track, radio: &str, samples: &[Airtime]) -> Option<f64> {
+    let ends: BTreeSet<u64> = samples.iter().map(|s| s.at_ms).collect();
+    let mut reads: BTreeMap<usize, u32> = track
+        .shots
+        .iter()
+        .enumerate()
+        .filter(|(_, shot)| {
+            ends.contains(&shot.at_ms) && client_counts(shot.device).iter().any(|(r, _)| r == radio)
+        })
+        .map(|(read, _)| (read, 0))
+        .collect();
+    for (read, point) in &device.points {
+        if point.radio == radio
+            && let Some(count) = reads.get_mut(read)
+        {
+            *count = count.saturating_add(1);
+        }
+    }
+    median(reads.into_values().map(f64::from))
+}
+
+/// The channel is full, no matter who fills it.
+fn busy(report: &mut Report, device: &History, track: &Track, radio: &str, samples: &[Airtime]) {
+    let Some(newest) = samples.last().filter(|_| samples.len() >= AIR_INTERVALS) else {
+        return;
+    };
+    let of = |value: &dyn Fn(&Airtime) -> Option<f64>| median(samples.iter().filter_map(value));
+    let Some(middle) = of(&Airtime::busy_percent).filter(|m| *m >= BUSY_PERCENT) else {
+        return;
+    };
+    let (Some(tx), Some(others)) = (
+        of(&|s| percent(s.tx, s.active)),
+        of(&Airtime::not_self_percent),
+    ) else {
+        return;
+    };
+    let upper_bound = samples.iter().any(|s| s.own_rx.is_none());
+    let rx = of(&|s| percent(s.own_rx?, s.active))
+        .filter(|_| !upper_bound)
+        .map_or_else(
+            || "not reported by the driver".to_string(),
+            |p| format!("{p:.1}%"),
+        );
+    let bound = if upper_bound { " (upper bound)" } else { "" };
+    let width = newest
+        .width
+        .map_or_else(|| "?".to_string(), |w| w.to_string());
+    let clients = clients_on(device, track, radio, samples)
+        .map_or_else(|| "not known".to_string(), |n| format!("{n:.1}"));
+    let mut evidence = vec![
+        format!(
+            "median busy {middle:.1}% of {} intervals at {} MHz, {width} MHz wide, threshold \
+             {BUSY_PERCENT:.1}%",
+            samples.len(),
+            newest.frequency
+        ),
+        format!(
+            "split: median own tx {tx:.1}%, median from our clients {rx}, median others \
+             {others:.1}%{bound}"
+        ),
+        format!("median clients on this radio: {clients}"),
+        window("sample", samples.iter().map(|s| s.at_ms)),
+    ];
+    // Then the rule about others is a Warn, and this one adds only that the channel is full.
+    let severity =
+        if not_self(samples).is_some_and(|n| n.median >= NOT_SELF_PERCENT && !n.upper_bound) {
+            evidence.push(format!(
+                "{AIRTIME} has the main cause: others alone use much of the air time on this radio"
+            ));
+            Severity::Info
+        } else {
+            Severity::Warn
+        };
+    evidence.push(
+        "possible causes: many clients, slow clients, many SSIDs, neighbor networks".to_string(),
+    );
+    report.find(
+        RADIO_BUSY,
+        severity,
+        format!("{} {radio}: the channel is almost full", device.name),
+        evidence,
+        "Later intervals on this channel with a median below 70% disprove this.",
+    );
 }
 
 /// hostapd says ENABLED, but the newest intervals have almost no transmit time.
@@ -468,9 +566,99 @@ fn by_client<'a>(device: &'a History) -> BTreeMap<&'a Mac, Vec<&'a ClientPoint>>
     clients
 }
 
+/// One client that a per-client rule reports.
+struct Affected<'a> {
+    mac: &'a Mac,
+    /// The larger, the worse.
+    badness: f64,
+    /// Its key value, for its line in the finding of all.
+    value: String,
+    times: Vec<u64>,
+    /// The finding for this client alone.
+    summary: String,
+    evidence: Vec<String>,
+}
+
+/// What the one finding of many clients says.
+struct Group {
+    rule: &'static str,
+    severity: Severity,
+    falsifier: &'static str,
+    summary: String,
+    /// The clients with enough data to be judged, when that is a useful number.
+    judged: Option<usize>,
+    threshold: String,
+    /// What the times are: "hour" or "sample".
+    times: &'static str,
+    notes: Vec<String>,
+}
+
+/// One finding for each client, or one for all when they are too many to read.
+fn per_client(report: &mut Report, group: Group, mut affected: Vec<Affected>) {
+    let count = affected.len();
+    if count <= NAMED_CLIENTS {
+        for one in affected {
+            report.find(
+                group.rule,
+                group.severity,
+                one.summary,
+                one.evidence,
+                group.falsifier,
+            );
+        }
+        return;
+    }
+    affected.sort_by(|a, b| {
+        b.badness
+            .total_cmp(&a.badness)
+            .then_with(|| a.mac.cmp(b.mac))
+    });
+    let times = || affected.iter().flat_map(|a| a.times.iter().copied());
+    let mut evidence = vec![
+        match group.judged {
+            Some(judged) => format!("{count} of {judged} clients with enough data"),
+            None => format!("{count} clients"),
+        },
+        group.threshold,
+    ];
+    evidence.extend(
+        affected
+            .iter()
+            .take(NAMED_CLIENTS)
+            .map(|a| format!("{}: {}", a.mac, a.value)),
+    );
+    evidence.push(format!("and {} more", count - NAMED_CLIENTS));
+    evidence.push(window(
+        group.times,
+        times().min().into_iter().chain(times().max()),
+    ));
+    if group
+        .judged
+        .is_some_and(|judged| count.saturating_mul(2) >= judged)
+    {
+        evidence.push(
+            "half or more of the clients: look at the AP, its place and its channel before the \
+             clients"
+                .to_string(),
+        );
+    }
+    evidence.extend(group.notes);
+    report.find(
+        group.rule,
+        group.severity,
+        group.summary,
+        evidence,
+        group.falsifier,
+    );
+}
+
 fn signal(report: &mut Report, device: &History) {
     let name = device.name;
     let mut best = 0;
+    let mut judged = 0;
+    let mut affected = Vec::new();
+    let heard_by = "this is how the AP hears the client, not how the client hears the AP";
+    let causes = "possible causes: distance, walls, the antenna or transmit power of the client";
     for (mac, points) in by_client(device) {
         let samples = points
             .iter()
@@ -490,28 +678,50 @@ fn signal(report: &mut Report, device: &History) {
         let Some(middle) = median(hours.iter().map(|h| h.1)) else {
             continue;
         };
+        judged += 1;
         if middle > level(WEAK_DBM) {
             continue;
         }
-        report.find(
-            SIGNAL,
-            Severity::Warn,
-            format!("{name} {mac}: the signal of this client stays weak"),
-            vec![
+        let times: Vec<u64> = hours
+            .iter()
+            .map(|h| h.0.saturating_mul(3_600_000))
+            .collect();
+        affected.push(Affected {
+            mac,
+            badness: -middle,
+            value: format!("median {middle:.1} dBm"),
+            summary: format!("{name} {mac}: the signal of this client stays weak"),
+            evidence: vec![
                 format!(
                     "median of the hourly medians {middle:.1} dBm, {} samples in {} settled UTC \
                      hours, threshold {WEAK_DBM} dBm or less",
                     hours.iter().map(|h| h.2).sum::<usize>(),
                     hours.len()
                 ),
-                window("hour", hours.iter().map(|h| h.0.saturating_mul(3_600_000))),
-                "this is how the AP hears the client, not how the client hears the AP".to_string(),
-                "possible causes: distance, walls, the antenna or transmit power of the client"
-                    .to_string(),
+                window("hour", times.iter().copied()),
+                heard_by.to_string(),
+                causes.to_string(),
             ],
-            "Later hours with a median signal above -72 dBm disprove this.",
-        );
+            times,
+        });
     }
+    let group = Group {
+        rule: SIGNAL,
+        severity: Severity::Warn,
+        falsifier: "Later hours with a median signal above -72 dBm disprove this.",
+        summary: format!(
+            "{name}: the signal of {} clients stays weak",
+            affected.len()
+        ),
+        judged: Some(judged),
+        threshold: format!(
+            "threshold: median of the hourly medians {WEAK_DBM} dBm or less, in {SIGNAL_HOURS} \
+             settled UTC hours or more"
+        ),
+        times: "hour",
+        notes: vec![heard_by.to_string(), causes.to_string()],
+    };
+    per_client(report, group, affected);
     if best < SIGNAL_HOURS {
         report.unknown(
             SIGNAL,
@@ -531,6 +741,12 @@ fn inactive<'a>(points: impl IntoIterator<Item = &'a &'a ClientPoint>) -> Option
 fn low_rate(report: &mut Report, device: &History) {
     let name = device.name;
     let mut best = 0;
+    let mut judged = 0;
+    let mut no_idle = 0;
+    let mut affected = Vec::new();
+    let idle_note = "the last frame of an idle client is often a management or power-save frame \
+                     at the lowest rate";
+    let causes = "possible causes: weak signal, interference, an old client";
     for (mac, mut points) in by_client(device) {
         points.retain(|p| p.rx_rate_kbps.is_some());
         let total = points.len();
@@ -543,37 +759,56 @@ fn low_rate(report: &mut Report, device: &History) {
             .filter(|p| p.rx_rate_kbps.is_some_and(|r| r <= LOW_KBPS))
             .count();
         if low.saturating_mul(100) < total.saturating_mul(LOW_SHARE_PERCENT) {
+            judged += 1;
             continue;
         }
         let Some(idle) = inactive(&points) else {
-            report.unknown(
-                LOW_RATE,
-                format!("{name} {mac}: the inactive time is not reported"),
-            );
+            no_idle += 1;
             continue;
         };
+        judged += 1;
         if idle >= IDLE_MS {
             continue;
         }
-        report.find(
-            LOW_RATE,
-            Severity::Info,
-            format!("{name} {mac}: the rate from this client stays low"),
-            vec![
-                format!(
-                    "{low} of {total} samples are at {LOW_KBPS} kbit/s or less, threshold \
-                     {LOW_SHARE_PERCENT}%"
-                ),
+        let share = format!("{low} of {total} samples");
+        affected.push(Affected {
+            mac,
+            badness: float(low as u64) / float(total as u64),
+            value: format!("{share} at {LOW_KBPS} kbit/s or less"),
+            times: points.iter().map(|p| p.at_ms).collect(),
+            summary: format!("{name} {mac}: the rate from this client stays low"),
+            evidence: vec![
+                format!("{share} are at {LOW_KBPS} kbit/s or less, threshold {LOW_SHARE_PERCENT}%"),
                 format!("median inactive time {:.1} s", idle / 1000.0),
                 window("sample", points.iter().map(|p| p.at_ms)),
-                "the last frame of an idle client is often a management or power-save frame at \
-                 the lowest rate"
-                    .to_string(),
-                "possible causes: weak signal, interference, an old client".to_string(),
+                idle_note.to_string(),
+                causes.to_string(),
             ],
-            "Later samples with more than 20% above 6000 kbit/s disprove this.",
+        });
+    }
+    if no_idle > 0 {
+        report.unknown(
+            LOW_RATE,
+            format!(
+                "{name}: for {no_idle} clients with a low rate the inactive time is not reported"
+            ),
         );
     }
+    let group = Group {
+        rule: LOW_RATE,
+        severity: Severity::Info,
+        falsifier: "Later samples with more than 20% above 6000 kbit/s disprove this.",
+        summary: format!("{name}: the rate from {} clients stays low", affected.len()),
+        judged: Some(judged),
+        threshold: format!(
+            "threshold: {LOW_SHARE_PERCENT}% of {RATE_SAMPLES} samples or more at {LOW_KBPS} \
+             kbit/s or less, median inactive time below {:.0} s",
+            IDLE_MS / 1000.0
+        ),
+        times: "sample",
+        notes: vec![idle_note.to_string(), causes.to_string()],
+    };
+    per_client(report, group, affected);
     if best < RATE_SAMPLES {
         report.unknown(
             LOW_RATE,
@@ -602,6 +837,11 @@ fn client_retry(report: &mut Report, device: &History) {
         );
         return;
     }
+    let mut judged = 0;
+    let mut affected = Vec::new();
+    let mut all_sums = Vec::new();
+    let causes = "possible causes: weak signal, interference, power save of the client, or how \
+                  the driver counts";
     for (mac, deltas) in clients {
         if deltas.len() < CLIENT_INTERVALS {
             continue;
@@ -610,6 +850,7 @@ fn client_retry(report: &mut Report, device: &History) {
         let Some(middle) = median(sums.iter().filter_map(|s| s.index())) else {
             continue;
         };
+        judged += 1;
         if middle < CLIENT_RETRY_PERCENT {
             continue;
         }
@@ -630,19 +871,36 @@ fn client_retry(report: &mut Report, device: &History) {
             format!("median signal {signal}, median inactive time {idle}"),
         ];
         evidence.extend(retry_notes(&sums));
-        evidence.push(
-            "possible causes: weak signal, interference, power save of the client, or how the \
-             driver counts"
-                .to_string(),
-        );
-        report.find(
-            CLIENT_RETRY,
-            Severity::Info,
-            format!("{name} {mac}: many transmissions to this client are retried"),
+        evidence.push(causes.to_string());
+        all_sums.extend(sums);
+        affected.push(Affected {
+            mac,
+            badness: middle,
+            value: format!("median retry index {middle:.1}%"),
+            times: deltas.iter().map(|d| d.at_ms).collect(),
+            summary: format!("{name} {mac}: many transmissions to this client are retried"),
             evidence,
-            "Later intervals with a median index below 20% disprove this.",
-        );
+        });
     }
+    let mut notes = retry_notes(&all_sums);
+    notes.push(causes.to_string());
+    let group = Group {
+        rule: CLIENT_RETRY,
+        severity: Severity::Info,
+        falsifier: "Later intervals with a median index below 20% disprove this.",
+        summary: format!(
+            "{name}: many transmissions to {} clients are retried",
+            affected.len()
+        ),
+        judged: Some(judged),
+        threshold: format!(
+            "threshold: median retry index {CLIENT_RETRY_PERCENT:.1}% or more in \
+             {CLIENT_INTERVALS} intervals or more with {CLIENT_PACKETS} packets"
+        ),
+        times: "sample",
+        notes,
+    };
+    per_client(report, group, affected);
 }
 
 /// The device of each BSSID. `None` when two devices report the same one.
@@ -682,24 +940,38 @@ fn ssids(shot: &Shot) -> BTreeMap<IfName, String> {
         .collect()
 }
 
+/// The hearing map of one SSID by client. A map can spell one MAC in upper and lower case.
+type ByClient<'a> = BTreeMap<Mac, Vec<&'a serde_json::Map<String, Value>>>;
+
+fn by_mac<'a>(map: &'a serde_json::Map<String, Value>, ssid: &str) -> ByClient<'a> {
+    let mut clients = ByClient::new();
+    for (mac, aps) in map
+        .get(ssid)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if let (Ok(mac), Some(aps)) = (Mac::parse(mac), aps.as_object()) {
+            clients.entry(mac).or_default().push(aps);
+        }
+    }
+    clients
+}
+
 /// The strongest signal at which each other device heard this client on the SSID that it uses.
 /// The client cannot roam to another SSID, and another SSID is often another band.
 fn heard(
-    map: &serde_json::Map<String, Value>,
-    ssid: &str,
+    map: &ByClient,
     client: &Mac,
     own: usize,
     owners: &BTreeMap<Mac, Option<usize>>,
 ) -> BTreeMap<usize, i64> {
     let mut best: BTreeMap<usize, i64> = BTreeMap::new();
     let entries = map
-        .get(ssid)
-        .and_then(Value::as_object)
+        .get(client)
         .into_iter()
         .flatten()
-        .filter(|(mac, _)| Mac::parse(mac).is_ok_and(|m| m == *client))
-        .filter_map(|(_, aps)| aps.as_object())
-        .flatten();
+        .flat_map(|aps| aps.iter());
     for (bssid, body) in entries {
         let owner = Mac::parse(bssid)
             .ok()
@@ -796,6 +1068,7 @@ fn alternate(report: &mut Report, devices: &[(usize, History)], tracks: &[Track]
             );
             continue;
         }
+        let mut indexed: BTreeMap<(usize, &str), ByClient> = BTreeMap::new();
         let mut seen: BTreeMap<(&Mac, usize), Pairs> = BTreeMap::new();
         for (read, point) in &device.points {
             let (Some(Some(map)), Some(own)) = (maps.get(*read), point.signal_dbm) else {
@@ -807,7 +1080,10 @@ fn alternate(report: &mut Report, devices: &[(usize, History)], tracks: &[Track]
             if own > WEAK_DBM {
                 continue;
             }
-            for (other, signal) in heard(map, ssid, &point.mac, *index, &owners) {
+            let by_client = indexed
+                .entry((*read, ssid.as_str()))
+                .or_insert_with(|| by_mac(map, ssid));
+            for (other, signal) in heard(by_client, &point.mac, *index, &owners) {
                 if signal >= own.saturating_add(BETTER_DB) {
                     seen.entry((&point.mac, other))
                         .or_default()
@@ -829,40 +1105,64 @@ fn alternate(report: &mut Report, devices: &[(usize, History)], tracks: &[Track]
                 best.insert(mac, (difference, other, pairs));
             }
         }
-        for (mac, (_, other, pairs)) in best {
-            let Some(other) = tracks.get(other).map(|t| t.name) else {
-                continue;
-            };
-            let own = median(pairs.iter().map(|p| level(p.1)));
-            let there = median(pairs.iter().map(|p| level(p.2)));
-            let (Some(own), Some(there)) = (own, there) else {
-                continue;
-            };
-            report.find(
-                ALTERNATE,
-                Severity::Info,
-                format!("{name} {mac}: {other} hears this client better"),
-                vec![
-                    format!(
-                        "median signal at {name} {own:.1} dBm, at {other} {there:.1} dBm, in {} \
-                         reads",
-                        pairs.len()
-                    ),
-                    format!(
-                        "threshold: {WEAK_DBM} dBm or less here, {BETTER_DB} dB or more better \
-                         there, {ALTERNATE_READS} reads"
-                    ),
-                    window("sample", pairs.iter().map(|p| p.0)),
-                    "the hearing map can hold old values, and shows how APs hear the client, \
-                     not the reverse"
-                        .to_string(),
-                    "possible causes: the client keeps its AP, or the client moved".to_string(),
-                ],
-                "Later reads in which the other AP does not hear the client 6 dB better disprove \
-                 this.",
-            );
-        }
+        alternate_findings(report, name, tracks, best);
     }
+}
+
+/// For each client the other AP with the largest median difference, and the signal pairs.
+fn alternate_findings(
+    report: &mut Report,
+    name: &str,
+    tracks: &[Track],
+    best: BTreeMap<&Mac, (f64, usize, Pairs)>,
+) {
+    let threshold = format!(
+        "threshold: {WEAK_DBM} dBm or less here, {BETTER_DB} dB or more better there, \
+         {ALTERNATE_READS} reads"
+    );
+    let old_note = "the hearing map can hold old values, and shows how APs hear the client, not \
+                    the reverse";
+    let causes = "possible causes: the client keeps its AP, or the client moved";
+    let mut affected = Vec::new();
+    for (mac, (difference, other, pairs)) in best {
+        let Some(other) = tracks.get(other).map(|t| t.name) else {
+            continue;
+        };
+        let own = median(pairs.iter().map(|p| level(p.1)));
+        let there = median(pairs.iter().map(|p| level(p.2)));
+        let (Some(own), Some(there)) = (own, there) else {
+            continue;
+        };
+        affected.push(Affected {
+            mac,
+            badness: difference,
+            value: format!("{other} hears it {difference:.1} dB better"),
+            times: pairs.iter().map(|p| p.0).collect(),
+            summary: format!("{name} {mac}: {other} hears this client better"),
+            evidence: vec![
+                format!(
+                    "median signal at {name} {own:.1} dBm, at {other} {there:.1} dBm, in {} reads",
+                    pairs.len()
+                ),
+                threshold.clone(),
+                window("sample", pairs.iter().map(|p| p.0)),
+                old_note.to_string(),
+                causes.to_string(),
+            ],
+        });
+    }
+    let group = Group {
+        rule: ALTERNATE,
+        severity: Severity::Info,
+        falsifier: "Later reads in which the other AP does not hear the client 6 dB better \
+                    disprove this.",
+        summary: format!("{name}: other APs hear {} clients better", affected.len()),
+        judged: None,
+        threshold,
+        times: "sample",
+        notes: vec![old_note.to_string(), causes.to_string()],
+    };
+    per_client(report, group, affected);
 }
 
 pub(super) fn run(report: &mut Report, tracks: &[Track]) {

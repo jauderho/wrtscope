@@ -300,6 +300,19 @@ Words used below:
 - A person can: move to another channel, after a look at what the other channel carries.
 - Wrong if: later intervals on this channel have a median below 40%.
 
+## capacity.radio_busy_sustained
+
+- Looks at: survey differences of each radio on its newest frequency and width. Busy time,
+  and its split: own transmit time, receive time from own clients, others.
+- Info: the median busy time of 6 or more intervals is 70% or more, and others alone make
+  `capacity.airtime_not_self_sustained` a Warn on this radio. That rule has the main cause.
+- Warn: the median busy time is 70% or more in all other cases.
+- INDET: fewer than 6 usable intervals, or the radios are not known.
+- Causes: many clients, slow clients, many SSIDs, neighbor networks.
+- Next: `wrtscope series airtime`, `wrtscope series clients`, `wrtscope inspect clients`.
+- A person can: compare the split and the number of clients before any change.
+- Wrong if: later intervals on this channel have a median below 70%.
+
 ## ap_health.radio_silent
 
 - Looks at: radios that hostapd runs in the newest read, and their transmit time in the two
@@ -325,6 +338,7 @@ Words used below:
 - A person can: move the AP or the client, or use another AP. More AP power does not make
   the client louder.
 - Wrong if: later hours have a median above -72 dBm.
+- More than 5 clients of one device give one finding, which names the 5 worst.
 
 ## throughput.client_rate_concentrated_low
 
@@ -338,6 +352,7 @@ Words used below:
 - Next: `wrtscope inspect clients`, `wrtscope series clients`.
 - A person can: compare with the signal of the client before any change.
 - Wrong if: later samples have more than 20% above 6000 kbit/s.
+- More than 5 clients of one device give one finding, which names the 5 worst.
 
 ## throughput.client_tx_retry_sustained
 
@@ -349,6 +364,7 @@ Words used below:
 - Next: `wrtscope series clients`, `wrtscope inspect clients`.
 - A person can: check the signal and the position of this client first.
 - Wrong if: later intervals have a median index below 20%.
+- More than 5 clients of one device give one finding, which names the 5 worst.
 
 ## roaming.client_alternate_ap_observed
 
@@ -362,6 +378,7 @@ Words used below:
 - Next: `wrtscope events --since 1d`, `wrtscope inspect clients`.
 - A person can: compare the two places. Steering changes are a person's choice.
 - Wrong if: later reads do not show the other AP 6 dB better.
+- More than 5 clients of one device give one finding, which names the 5 worst.
 
 ## ap_health.port_speed_renegotiated
 

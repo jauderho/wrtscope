@@ -42,7 +42,7 @@ const MIN_FAILURES: usize = 2;
 
 /// Every rule id that `check` can report. A new rule needs a line here and a section in
 /// `skills/wrtscope/references/rules.md`.
-pub const RULES: [&str; 37] = [
+pub const RULES: [&str; 38] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -66,6 +66,7 @@ pub const RULES: [&str; 37] = [
     clients::RADIO_RETRY,
     clients::AIRTIME,
     clients::SILENT,
+    clients::RADIO_BUSY,
     clients::SIGNAL,
     clients::LOW_RATE,
     clients::CLIENT_RETRY,
