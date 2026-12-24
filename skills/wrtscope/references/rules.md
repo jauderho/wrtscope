@@ -588,6 +588,21 @@ Words used below:
 - A person can: set the country of the place where the site is now, on each radio.
 - Wrong if: all enabled radios have the same country code, not `00`.
 
+## governance.wireless_config_not_applied
+
+- Looks at: `uci.wireless` against the config that netifd runs, for each radio and its networks,
+  newest snapshot. Networks pair by section name, then by content. Not compared: options that
+  netifd sets itself, and options on one side only, except the main ones with `mac80211`.
+- Info: a radio or a network runs, but is not saved. A service can add it.
+- Warn: an option differs, a saved network does not run, or a network or radio that is saved as
+  disabled runs. Values are shown only for channel, width, country and power.
+- INDET: `uci.wireless` or the running config is missing, or the radio starts or stops.
+- Causes: a commit without a reload, or an uncommitted change from a shell that runs now and is
+  lost at a restart.
+- Next: `wrtscope history`, then `uci changes wireless` on the device.
+- A person can: reload Wi-Fi, which disconnects clients for some seconds, or restore the config.
+- Wrong if: a later snapshot has equal saved and running config.
+
 ## governance.clock_wrong
 
 - Looks at: the clock of each device against the clock of the collector, newest snapshot. The

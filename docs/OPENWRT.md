@@ -422,6 +422,7 @@ These rules are new and are not among the 36:
 | `governance.country_differs` | UCI `country` of the enabled radios of all devices | 3 |
 | `governance.clock_wrong` | `system.info` `localtime` against the collector clock, without the time zone | 3 |
 | `capacity.uplink_shares_radio` | A radio with a client or mesh interface and an AP on air | 3 |
+| `governance.wireless_config_not_applied` | `uci.wireless` against the `config` that `network.wireless.status` shows: netifd reports the config that it loaded last (Sourced). Options that netifd drops or sets itself are left out | 2 |
 | `capacity.client_load_uneven` | Survey deltas and client lists: one radio is 70% busy with 10 clients or more, another AP with a common SSID is below 40% with a third of them or fewer. Scans leave out APs that do not hear each other. Not calibrated | 3 |
 | `capacity.wide_channel_in_crowded_air` | A radio of 40 MHz or more with 40% or more air time of others, and a scan in which a narrower block with the primary channel has half of the transmitters or fewer | 3 |
 | `ap_health.memory_or_storage_low` | `system.info`: memory, root and tmp below 10% available, or available memory that falls to zero in less than 14 days | 3 |
@@ -763,8 +764,8 @@ fake device only, and a power cut not at all. Still open:
 
 - **No real radio was changed.** How long each driver needs to be on air again is not known. This
   needs a test device (step 5 of [Phase 0](#phase-0-capture-real-devices)).
-- `propose` needs a scan of the last 24 hours, from `collect --neighbors`. No scan was made on a
-  real device. A scan sees other networks as the access point hears them, not as clients do.
+- `propose` needs a scan of the last 24 hours, from `collect --neighbors`. A scan sees other
+  networks as the access point hears them, not as clients do.
 - It proposes only channels without radar checks. At 160 MHz, and at 6 GHz, there are none.
 - It trusts the `restricted` mark of `iwinfo.freqlist`. Some access points gave marks and flags
   there that make no sense (Measured), so a good channel can be left out.
@@ -828,6 +829,7 @@ was measured.
 | Large house | One AP has a different password, network or 802.11r setting for the same SSID | `roaming.ssid_settings_differ` |
 | Many clients | One AP is full and another has room | `capacity.client_load_uneven` |
 | Stable | `check` prints the same findings each day | `check --new` shows only what is different from 24 hours before |
+| Stable | Saved Wi-Fi config that does not run is a surprise at the next restart | `governance.wireless_config_not_applied` |
 | Stable | A device runs for months, and its memory or storage fills slowly | `ap_health.memory_or_storage_low` |
 | Unstable uplink | High latency and loss are usual there | `wan.health_degraded` compares with the usual values of this uplink. A value above the fixed limits stays visible as Info |
 | Unstable uplink | One of two uplinks is down | Info when another uplink carries the traffic |
@@ -860,7 +862,7 @@ Measured on a made-up site with 12 APs, 1800 clients and 100 snapshots: `check` 
 - Unattended changes. See [Open decisions](#open-decisions).
 - A daemon, dashboards or alerts. Prometheus and `collectd` already do this on OpenWrt.
 - Supporting UniFi. Use uniscope.
-- A rule for config that is committed but not applied. It is a good candidate for later.
+- Committed but not applied config outside Wi-Fi. netifd does not show the other options it loaded.
 
 ## Risks
 

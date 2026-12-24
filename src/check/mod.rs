@@ -1,5 +1,6 @@
 //! Deterministic rules over recorded data. No I/O and no clock.
 
+mod applied;
 mod capacity;
 mod clients;
 mod compare;
@@ -47,7 +48,7 @@ const MIN_FAILURES: usize = 2;
 
 /// Every rule id that `check` can report. A new rule needs a line here and a section in
 /// `skills/wrtscope/references/rules.md`.
-pub const RULES: [&str; 45] = [
+pub const RULES: [&str; 46] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -92,6 +93,7 @@ pub const RULES: [&str; 45] = [
     site::COUNTRY,
     site::CLOCK,
     site::SHARED_UPLINK,
+    applied::NOT_APPLIED,
     STORE,
 ];
 
@@ -353,7 +355,7 @@ impl Report {
 }
 
 /// The rules that judge radios. A device with unknown radios is INDET in each.
-const RADIO_RULES: [&str; 16] = [
+const RADIO_RULES: [&str; 17] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -368,11 +370,12 @@ const RADIO_RULES: [&str; 16] = [
     site::SSID_DIFFERS,
     site::COUNTRY,
     site::SHARED_UPLINK,
+    applied::NOT_APPLIED,
     load::UNEVEN,
     load::WIDE,
 ];
 /// The rules that judge the newest snapshot only, and the radio rules that need its radios.
-const SNAPSHOT_RULES: [&str; 22] = [
+const SNAPSHOT_RULES: [&str; 23] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -395,6 +398,7 @@ const SNAPSHOT_RULES: [&str; 22] = [
     site::COUNTRY,
     site::CLOCK,
     site::SHARED_UPLINK,
+    applied::NOT_APPLIED,
 ];
 
 /// One device of the newest snapshot, with its radios or why they are unknown.
@@ -465,6 +469,7 @@ fn snapshot_rules(
     health::run(report, &nodes);
     poe::run(report, &nodes);
     site::run(report, &nodes);
+    applied::run(report, &nodes);
 }
 
 /// Runs all rules. `snapshots` and `runs` are oldest first. `logs` has the devices of the
