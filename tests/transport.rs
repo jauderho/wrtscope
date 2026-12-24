@@ -646,6 +646,66 @@ fn a_scan_outlasts_the_configured_limit() {
     assert!(matches!(info.record.outcome, FetchOutcome::Failed { .. }));
 }
 
+/// The connection breaks for the first `breaks` requests with this method.
+fn breaking(method: &'static str, breaks: usize) -> Mock {
+    let left = AtomicUsize::new(breaks);
+    serve(
+        None,
+        Arc::new(move |r| {
+            let hit = r["params"][2] == method;
+            let less = |n: usize| n.checked_sub(1);
+            if hit
+                && left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, less)
+                    .is_ok()
+            {
+                return Action::Raw(Vec::new());
+            }
+            match r["params"][2].as_str() {
+                Some("login") => login_ok(json!({})),
+                _ => result(json!([0, {}])),
+            }
+        }),
+    )
+}
+
+#[test]
+fn a_read_is_sent_once_more_when_the_connection_breaks() {
+    let read = |mock: &Mock, source: Source| {
+        let session = Session::connect(&access(&mock.url, TlsPolicy::Verify)).unwrap();
+        session.fetch(&source).record.outcome
+    };
+    let once = breaking("board", 1);
+    assert_eq!(read(&once, Source::SystemBoard), FetchOutcome::Ok);
+    assert_eq!(once.seen.count("board"), 2);
+    let always = breaking("board", 9);
+    let outcome = read(&always, Source::SystemBoard);
+    assert!(matches!(outcome, FetchOutcome::Failed { .. }));
+    assert_eq!(always.seen.count("board"), 2);
+    let login = breaking("login", 1);
+    assert_eq!(read(&login, Source::SystemBoard), FetchOutcome::Ok);
+    assert_eq!(login.seen.count("login"), 2);
+}
+
+#[test]
+fn a_scan_a_ping_and_a_late_answer_are_not_sent_again() {
+    let ifname = IfName::parse("w0").unwrap();
+    let ping = Source::Ping("192.0.2.1".parse().unwrap());
+    for (method, source) in [("scan", Source::IwinfoScan(ifname)), ("exec", ping)] {
+        let mock = breaking(method, 1);
+        let session = Session::connect(&access(&mock.url, TlsPolicy::Verify)).unwrap();
+        let outcome = session.fetch(&source).record.outcome;
+        assert!(matches!(outcome, FetchOutcome::Failed { .. }), "{method}");
+        assert_eq!(mock.seen.count(method), 1);
+    }
+    let mock = serve(None, device(|| Action::Hang));
+    let mut short = access(&mock.url, TlsPolicy::Verify);
+    short.timeout = Duration::from_millis(300);
+    let session = Session::connect(&short).unwrap();
+    session.fetch(&Source::SystemBoard);
+    assert_eq!(mock.seen.count("board"), 1);
+}
+
 #[test]
 fn a_refused_scan_gives_one_warning_and_a_normal_collect_sends_none() {
     let refuse = Arc::new(AtomicBool::new(false));

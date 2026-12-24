@@ -39,6 +39,8 @@ const DROP_TIMEOUT: Duration = Duration::from_secs(2);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Five pings without a reply take some seconds.
 const PING_TIMEOUT: Duration = Duration::from_secs(20);
+/// The pause before a read is sent again after the connection broke.
+const AGAIN: Duration = Duration::from_millis(500);
 const PIN_MISMATCH: &str = "pin mismatch, device certificate SHA-256 is ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,10 +179,10 @@ impl Session {
             "timeout": SESSION_SECONDS,
         });
         let reply = client
-            .call(NO_SESSION, "session", "login", &args, client.timeout)
+            .read(NO_SESSION, "session", "login", &args, client.timeout)
             .map_err(|e| match e {
                 CallError::Certificate(why) => ConnectError::Certificate(why),
-                CallError::Other(why) => ConnectError::Unreachable(why),
+                CallError::Broken(why) | CallError::Other(why) => ConnectError::Unreachable(why),
             })?;
         let data = match reply {
             Reply::Data(data) => data,
@@ -252,13 +254,16 @@ impl Fetcher for Session {
         let started = Instant::now();
         let call = source.call();
         let sid = self.sid.as_deref().unwrap_or(NO_SESSION);
-        let (outcome, body) = match self.client.call(
-            sid,
-            &call.object,
-            call.method,
-            &call.args,
-            request_timeout(source, self.client.timeout),
-        ) {
+        let timeout = request_timeout(source, self.client.timeout);
+        let (object, client) = (&call.object, &self.client);
+        let reply = match source {
+            // Each one disturbs a radio or sends packets, so it is never sent twice.
+            Source::IwinfoScan(_) | Source::Ping(_) => {
+                client.call(sid, object, call.method, &call.args, timeout)
+            }
+            _ => client.read(sid, object, call.method, &call.args, timeout),
+        };
+        let (outcome, body) = match reply {
             Ok(Reply::Data(data)) => (FetchOutcome::Ok, Some(data)),
             Ok(Reply::Status(3..=5) | Reply::RpcError(-32000)) => (FetchOutcome::Absent, None),
             Ok(Reply::Status(6) | Reply::RpcError(-32002)) => (FetchOutcome::Denied, None),
@@ -266,7 +271,7 @@ impl Fetcher for Session {
             Ok(Reply::Status(code)) => failed(format!("ubus status {code}")),
             Ok(Reply::RpcError(code)) => failed(format!("JSON-RPC error {code}")),
             Err(CallError::Certificate(why)) => failed(format!("certificate not accepted: {why}")),
-            Err(CallError::Other(why)) => failed(why),
+            Err(CallError::Broken(why) | CallError::Other(why)) => failed(why),
         };
         Fetched {
             record: FetchRecord {
@@ -311,7 +316,7 @@ impl Writer for WriteSession {
             Ok(Reply::Status(6) | Reply::RpcError(-32002)) => Err(WriteError::Refused),
             Ok(Reply::Status(code)) => Err(WriteError::Failed(format!("ubus status {code}"))),
             Ok(Reply::RpcError(code)) => Err(WriteError::Failed(format!("JSON-RPC error {code}"))),
-            Err(CallError::Certificate(why) | CallError::Other(why)) => {
+            Err(CallError::Certificate(why) | CallError::Broken(why) | CallError::Other(why)) => {
                 Err(WriteError::Failed(why))
             }
         }
@@ -333,6 +338,8 @@ enum Reply {
 /// Why there is no such reply. The text is ours and never quotes the device.
 enum CallError {
     Certificate(String),
+    /// The connection broke or was not made. Not a timeout.
+    Broken(String),
     Other(String),
 }
 
@@ -384,6 +391,25 @@ impl Client {
             timeout: access.timeout,
             next_id: AtomicU64::new(1),
         })
+    }
+
+    /// A request that changes nothing. It is sent once more when the connection breaks, as on
+    /// a link that moves. After a timeout it is not: that would double the wait for a dead device.
+    fn read(
+        &self,
+        sid: &str,
+        object: &str,
+        method: &str,
+        args: &Value,
+        timeout: Duration,
+    ) -> Result<Reply, CallError> {
+        match self.call(sid, object, method, args, timeout) {
+            Err(CallError::Broken(_)) => {
+                std::thread::sleep(AGAIN);
+                self.call(sid, object, method, args, timeout)
+            }
+            reply => reply,
+        }
     }
 
     /// One request, no retry.
@@ -491,14 +517,16 @@ fn describe(error: &ureq::Error) -> CallError {
             _ => CallError::Other("TLS error".into()),
         };
     }
-    CallError::Other(match error {
-        ureq::Error::Timeout(_) => "timed out".into(),
-        ureq::Error::HostNotFound => "host not found".into(),
-        ureq::Error::Io(e) if e.kind() == io::ErrorKind::TimedOut => "timed out".into(),
-        ureq::Error::Io(e) => format!("network error: {}", e.kind()),
-        ureq::Error::ConnectionFailed => "connection failed".into(),
-        _ => "HTTP protocol error".into(),
-    })
+    match error {
+        ureq::Error::Timeout(_) => CallError::Other("timed out".into()),
+        ureq::Error::HostNotFound => CallError::Other("host not found".into()),
+        ureq::Error::Io(e) if e.kind() == io::ErrorKind::TimedOut => {
+            CallError::Other("timed out".into())
+        }
+        ureq::Error::Io(e) => CallError::Broken(format!("network error: {}", e.kind())),
+        ureq::Error::ConnectionFailed => CallError::Broken("connection failed".into()),
+        _ => CallError::Other("HTTP protocol error".into()),
+    }
 }
 
 /// Functions a read-only login may hold, as `(object, function)`.
