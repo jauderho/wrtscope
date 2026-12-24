@@ -5,10 +5,10 @@ changes that the evidence supports**. The first two parts are modelled on [unisc
 (`bf5a9ff`, MIT), which never writes to the network. The third part is new.
 
 Status: **Phases [1](#phase-1-record) (record), [2](#phase-2-configuration) (configuration),
-[3](#phase-3-measurement) (measurement), [4](#phase-4-events) (events) and
-[5](#phase-5-experiment-and-release) (experiment) are built, but there is no release yet. Of
-phase [6](#phase-6-improve) (improve), one action is built, and it was never used on a real
-device. Phase 7 is a plan.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
+[3](#phase-3-measurement) (measurement), [4](#phase-4-events) (events),
+[5](#phase-5-experiment-and-release) (experiment) and [7](#phase-7-optional-sources) (optional
+sources) are built, but there is no release yet. Of phase [6](#phase-6-improve) (improve), one
+action is built, and it was never used on a real device.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
 [packages that fill the gaps](#packages-that-fill-the-gaps) are listed after it, then
 [how changes are made](#improving-the-network).
 
@@ -277,8 +277,9 @@ Everything here is read through ubus. "Base" means a normal image with LuCI.
 | WAN tracking | `mwan3.status` | State of each WAN interface, such as `online` or `offline` | Optional: `mwan3` (Sourced for 23.05, 24.10 and the main branch) |
 | WAN latency | `file.exec` of one exact `ping` command | Round-trip time and loss | Opt-in |
 
-`file.exec` ACLs can match the full command line (Sourced), so the ACL permits that one
-`ping` and nothing else.
+`file.exec` ACLs can match the full command line, so the ACL permits that one `ping` and nothing
+else. In a container with 25.12.7, another address, more options, `/bin/sh` and `/bin/cat` were
+all refused (Measured).
 
 ### Traps in this data
 
@@ -771,10 +772,32 @@ production device changed, with its owner's approval.
 
 ### Phase 7: optional sources
 
-Neighbor scan (16), roam signal from `usteer` or beacon reports (26), PoE (28), and the WAN
-ping (36).
-→ verify: each is `INDET`, with a reason that names what to install, when its source is
-missing.
+**Built.** Neighbor scan (16), roam signal (26), PoE (28), and the WAN ping (36). When its source
+is missing, each is `INDET` with a reason that names what to run, set or install.
+
+| Rule | Turned on by | Tested on |
+|---|---|---|
+| 16 | `collect --neighbors`, and an ACL from `config acl --neighbors` | Built data. No real scan was made |
+| 26 | Nothing. It reads lines that DAWN or `usteer` cause in the log | Recorded logs of real APs with DAWN. `usteer` lines are Sourced |
+| 28 | Nothing. It reads the `poe` object when `realtek-poe` is installed | A made-up `poe` object in a container. Replies are Sourced |
+| 36 | `ping = "<IPv4>"` for the router, and an ACL from `config acl --ping <IPv4>` | OpenWrt 25.12.7 in a container. No real router |
+
+Limits:
+
+- Rule 16 is a Warn only when the airtime of others is also measured at 40% or more. It never
+  names a better channel. `propose` does that. Radios with a client or mesh interface are not
+  scanned.
+- Rule 26 needs three roams of one client with a signal before and after, each within 30 seconds.
+  DAWN asks a client about every 20 seconds, but only some clients answer (Measured). Its
+  thresholds are not calibrated, so it is always Info.
+- The signal in a beacon report is how the client hears the AP. The signal in a `usteer` line is
+  how the AP hears the client. They are never mixed.
+- `pse` in the port status gives port faults but no power budget.
+- The ping is five packets for each snapshot, from the router to one IPv4 address. The target can
+  drop or delay pings, so a finding is about that path only. `mwan3` systems ping through the
+  default route only.
+- A read-only login with the ping can execute that one command. `doctor` and `collect` report any
+  other command as a write.
 
 ## Not in scope
 

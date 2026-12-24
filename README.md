@@ -74,6 +74,18 @@ wrtscope undo <CHANGE>
 The device restores its old config by itself unless wrtscope confirms the change, and wrtscope
 confirms it only when the radio is on air again on the new channel.
 
+## Optional sources
+
+These are off until you turn them on. Without them, `check` says what it could not judge.
+
+- Other networks: `wrtscope collect --neighbors`. Each radio leaves its channel for some seconds.
+- Latency and loss of the internet connection: set `ping = "<IPv4>"` for the device with the role
+  `router`. It then sends five pings to that address for each snapshot.
+
+Both need more permissions. `wrtscope config acl --neighbors --ping <IPv4>` prints the ACL. It
+permits that one ping command and no other. PoE power (`realtek-poe`) and the signal at a roam
+(DAWN or `usteer`) are read when the device has them.
+
 ## Use it with an agent
 
 `wrtscope skills install ~/.claude/skills` writes a skill that tells an agent how to diagnose
