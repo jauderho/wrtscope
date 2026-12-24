@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 use crate::action::{Channel, RadioName, channel_of};
 use crate::ledger::Baseline;
 use crate::metrics::Point;
-use crate::neighbors::{Neighbor, meets, neighbor, own_bssids, scan};
+use crate::neighbors::{
+    HEARD_DBM, Hearing, hearing, meets, neighbor, own_bssids, scan, transmitters,
+};
 use crate::radio::{Band, Radio, radios, reply};
 use crate::record::{DeviceSnapshot, Snapshot};
 use crate::registry::{Source, UciPackage};
@@ -25,9 +27,6 @@ pub use crate::neighbors::MAX_SCAN_AGE_MS;
 /// Fewer intervals on the present channel are not enough evidence. Three hours at one each 15
 /// minutes.
 pub const MIN_INTERVALS: usize = 12;
-/// From this level an 802.11 radio must wait for a 20 MHz frame (IEEE 802.11, preamble
-/// detection). A weaker network does not take airtime from us in this way.
-const HEARD_DBM: i64 = -82;
 /// How long the effect is measured.
 pub const GRADE_HOURS: u64 = 24;
 
@@ -201,29 +200,57 @@ fn permitted(device: &DeviceSnapshot, name: &IfName) -> Option<Vec<u64>> {
     )
 }
 
-/// Frequencies of our other radios on air, by name. `Err` when one is not known.
-fn own_spans(
-    all: &BTreeMap<String, Result<Vec<Radio>, String>>,
-    device: &str,
-    radio: &Radio,
-) -> Result<Vec<(String, Span)>, String> {
+/// A frequency range of another radio of ours.
+struct Own {
+    subject: String,
+    span: Span,
+    /// It is on another device, and neither of the two radios hears the other.
+    apart: bool,
+}
+
+/// Our other radios on air. `Err` when the frequencies of one are not known.
+fn own_radios(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Vec<Own>, String> {
     let mut out = Vec::new();
-    for (name, radios) in all {
+    for (name, radios) in &input.all {
         let radios = radios.as_ref().map_err(|why| format!("{name}: {why}"))?;
         for other in radios.iter().filter(|r| !r.disabled) {
-            if name == device && other.name == radio.name {
+            if *name == device.name && other.name == radio.name {
                 continue;
             }
             let subject = format!("{name}/{}", other.name);
             if other.operating.band.is_none() || other.operating.spans.is_empty() {
                 return Err(format!("the frequencies of {subject} are not known"));
             }
-            if other.operating.band == radio.operating.band {
-                out.extend(other.operating.spans.iter().map(|s| (subject.clone(), *s)));
+            if other.operating.band != radio.operating.band {
+                continue;
             }
+            let apart = input
+                .newest
+                .devices
+                .iter()
+                .find(|d| d.name == *name)
+                .is_some_and(|d| {
+                    hearing(input.snapshots, (device, radio), (d, other)) == Hearing::Apart
+                });
+            out.extend(other.operating.spans.iter().map(|span| Own {
+                subject: subject.clone(),
+                span: *span,
+                apart,
+            }));
         }
     }
     Ok(out)
+}
+
+/// What a range of frequencies has on it.
+struct Load {
+    /// Our radios that can be in range.
+    ours: usize,
+    /// Our radios that are out of range, by name.
+    apart: BTreeSet<String>,
+    /// Transmitters of others.
+    others: usize,
+    strongest: Option<i64>,
 }
 
 struct Input<'a> {
@@ -295,12 +322,12 @@ fn one(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Proposal
     let (scanned_ms, rows) = scan(input.snapshots, device, &names)
         .filter(|(at, _)| input.newest.taken_ms.saturating_sub(*at) <= MAX_SCAN_AGE_MS)
         .ok_or("no scan of the last 24 hours is recorded: ask the owner, then run `wrtscope collect --neighbors`")?;
-    let heard: Vec<Neighbor> = rows
-        .iter()
-        .filter_map(neighbor)
-        .filter(|(mac, n)| !input.own.contains(mac) && n.signal >= HEARD_DBM)
-        .map(|(_, n)| n)
-        .collect();
+    let mut heard = transmitters(
+        rows.iter()
+            .filter_map(neighbor)
+            .filter(|(mac, _)| !input.own.contains(mac)),
+    );
+    heard.retain(|t| t.signal >= HEARD_DBM);
     if rows.iter().filter_map(neighbor).count() != rows.len() {
         return say("a row of the scan cannot be read");
     }
@@ -314,18 +341,26 @@ fn one(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Proposal
         .iter()
         .find_map(|n| permitted(device, n))
         .ok_or("the list of permitted channels is not known")?;
-    let own = own_spans(&input.all, &device.name, radio)?;
+    let own = own_radios(input, device, radio)?;
 
     let load = |place: (u64, u64)| {
-        let ours = own.iter().filter(|(_, s)| meets(*s, place)).count();
+        let (apart, near): (Vec<&Own>, Vec<&Own>) = own
+            .iter()
+            .filter(|o| meets(o.span, place))
+            .partition(|o| o.apart);
         let others: Vec<i64> = heard
             .iter()
-            .filter(|n| meets(n.span, place))
-            .map(|n| n.signal)
+            .filter(|t| meets(t.span, place))
+            .map(|t| t.signal)
             .collect();
-        (ours, others.len(), others.iter().max().copied())
+        Load {
+            ours: near.len(),
+            apart: apart.into_iter().map(|o| o.subject.clone()).collect(),
+            others: others.len(),
+            strongest: others.into_iter().max(),
+        }
     };
-    let (ours, others, strongest) = load(*used);
+    let present = load(*used);
     let best = candidates(band, width)
         .iter()
         .filter_map(|channel| Some((*channel, span(band, *channel, width)?)))
@@ -336,12 +371,16 @@ fn one(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Proposal
             parts.all(|mhz| permitted.contains(&mhz))
         })
         .map(|(channel, place)| (channel, load(place)))
-        .filter(|(_, (o, _, _))| *o == 0)
-        .min_by_key(|(channel, (_, n, level))| (*n, level.unwrap_or(i64::MIN), *channel));
-    let Some((channel, (_, fewer, level))) = best.filter(|(_, (_, n, _))| *n < ours + others)
-    else {
+        .filter(|(_, l)| l.ours == 0 && l.others < present.ours + present.others)
+        // A channel with none of our radios comes first.
+        .min_by_key(|(channel, l)| {
+            let level = l.strongest.unwrap_or(i64::MIN);
+            (!l.apart.is_empty(), l.others, level, *channel)
+        });
+    let Some((channel, found)) = best else {
         return say(
-            "no permitted channel without radar checks has fewer networks and none of ours",
+            "no permitted channel without radar checks has fewer transmitters and none of ours \
+             that can be in range",
         );
     };
 
@@ -356,12 +395,24 @@ fn one(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Proposal
             baseline.median, baseline.samples, baseline.p10, baseline.p90, input.limit
         ),
         format!(
-            "on the present channel: {others} networks of others{} and {ours} of our radios",
-            loud(strongest)
+            "on the present channel: {} transmitters of others{} and {} of our radios",
+            present.others,
+            loud(present.strongest),
+            present.ours
         ),
         format!(
-            "on channel {channel}: {fewer} networks of others{} and none of our radios",
-            loud(level)
+            "on channel {channel}: {} transmitters of others{} and {}",
+            found.others,
+            loud(found.strongest),
+            if found.apart.is_empty() {
+                "none of our radios".to_string()
+            } else {
+                format!(
+                    "none of our radios that can be in range; the channel is also used by our AP \
+                     {}, out of range: the two do not hear each other",
+                    Vec::from_iter(found.apart).join(", ")
+                )
+            }
         ),
         format!(
             "scan of {}, networks at {HEARD_DBM} dBm or more, as this AP hears them",

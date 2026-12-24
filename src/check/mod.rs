@@ -430,7 +430,7 @@ fn snapshot_rules(
         }
     }
     governance::run(report, &nodes, logs);
-    capacity::run(report, &nodes, tracks);
+    capacity::run(report, &nodes, tracks, recent);
     neighbors::run(report, &nodes, tracks, recent);
     coverage::run(report, &nodes);
     health::run(report, &nodes);

@@ -16,10 +16,12 @@ mod t {
     const HOSTAPD: &str = "hostapd.get_status:w0";
     const INFO: &str = "iwinfo.info:w0";
     const SCAN: &str = "iwinfo.scan:w0";
+    const FREQLIST: &str = "iwinfo.freqlist:w0";
     const STATUS: &str = "network.wireless.status";
 
     fn mac(number: u64) -> String {
-        format!("02:00:00:00:00:{number:02x}")
+        // Octets 2 to 5 differ, so two numbers are never one transmitter.
+        format!("02:00:00:{number:02x}:00:{number:02x}")
     }
 
     fn put(device: &mut DeviceSnapshot, source: &str, body: Value) {
@@ -74,6 +76,11 @@ mod t {
             "iwinfo.survey:w0",
             json!({"results": [{"mhz": 5180, "active_time": 1 + n * 900_000,
                 "busy_time": 1 + n * (busy + 1), "tx_time": 0}]}),
+        );
+        put(
+            d,
+            FREQLIST,
+            json!({"results": [{"mhz": 2412}, {"mhz": 5180}]}),
         );
         put(
             d,
@@ -171,9 +178,9 @@ mod t {
         assert_eq!(
             finding.evidence(),
             [
-                "1 networks of others on these frequencies, the strongest at -60 dBm, threshold \
-                 -72 dBm or more",
-                "02:00:00:00:00:31: -60 dBm, 5170-5190 MHz",
+                "1 transmitters of others with 1 networks on these frequencies, the strongest at \
+                 -60 dBm, threshold -72 dBm or more",
+                "02:00:00:31:00:31: -60 dBm, 5170-5190 MHz",
                 "scan of 2026-01-10T12:00:00Z: it shows levels and not load",
                 "airtime is not measured on this channel",
             ]
@@ -187,7 +194,7 @@ mod t {
             [(0x31, -70), (0x32, -50), (0x33, -65), (0x34, -55)].map(|(n, s)| row(n, 5180, s));
         let report = check(&one(rows.to_vec()));
         let finding = only(&report);
-        assert!(finding.evidence()[0].starts_with("4 networks"));
+        assert!(finding.evidence()[0].starts_with("4 transmitters of others with 4 networks"));
         assert!(finding.evidence()[0].contains("strongest at -50 dBm"));
         let named: Vec<&str> = finding.evidence()[1..4].iter().map(|e| &e[..17]).collect();
         assert_eq!(named, [mac(0x32), mac(0x34), mac(0x33)]);
@@ -407,5 +414,290 @@ mod t {
         site[0].devices[0].connect_error = Some("refused".to_string());
         assert!(unknown(&check(&site))[0].starts_with("ap-1: "));
         assert_eq!(unknown(&check(&[])), ["no snapshot is recorded"]);
+    }
+
+    // --- Networks of one transmitter ---
+
+    fn at(bssid: &str, mhz: u64, signal: i64) -> Value {
+        json!({"bssid": bssid, "mhz": mhz, "signal": signal})
+    }
+
+    /// The evidence of the finding, without the lines about the scan and the airtime.
+    fn transmitters(rows: Vec<Value>) -> Vec<String> {
+        let report = check(&one(rows));
+        let evidence = only(&report).evidence();
+        evidence[..evidence.len() - 2].to_vec()
+    }
+
+    fn count(rows: Vec<Value>) -> String {
+        transmitters(rows)[0]
+            .split(" on these")
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    const BASE: &str = "02:aa:bb:cc:dd:01";
+
+    #[test]
+    fn one_transmitter_sends_several_networks() {
+        let rows = vec![
+            at(BASE, 5180, -44),
+            // The first octet differs.
+            at("06:aa:bb:cc:dd:01", 5180, -43),
+            // The last octet differs.
+            at("02:aa:bb:cc:dd:02", 5180, -45),
+        ];
+        let text = transmitters(rows.clone());
+        assert_eq!(
+            text,
+            [
+                "1 transmitters of others with 3 networks on these frequencies, the strongest \
+                 at -43 dBm, threshold -72 dBm or more",
+                "06:aa:bb:cc:dd:01: -43 dBm, 5170-5190 MHz, 3 networks",
+            ]
+        );
+        let mut reversed = rows;
+        reversed.reverse();
+        assert_eq!(transmitters(reversed), text);
+        // Equal signals: the lowest address names it.
+        let tie = vec![at("06:aa:bb:cc:dd:01", 5180, -50), at(BASE, 5180, -50)];
+        assert!(transmitters(tie)[1].starts_with(BASE));
+    }
+
+    #[test]
+    fn another_address_frequency_or_level_is_another_transmitter() {
+        let two = "2 transmitters of others with 2 networks";
+        let same = "1 transmitters of others with 2 networks";
+        for other in [
+            "02:ab:bb:cc:dd:01",
+            "02:aa:bc:cc:dd:01",
+            "02:aa:bb:cd:dd:01",
+            "02:aa:bb:cc:de:01",
+        ] {
+            assert_eq!(
+                count(vec![at(BASE, 5180, -50), at(other, 5180, -50)]),
+                two,
+                "{other}"
+            );
+        }
+        let sibling = "06:aa:bb:cc:dd:01";
+        assert_eq!(
+            count(vec![at(BASE, 5180, -50), at(sibling, 5200, -50)]),
+            two
+        );
+        assert_eq!(
+            count(vec![at(BASE, 5180, -50), at(sibling, 5180, -56)]),
+            same
+        );
+        assert_eq!(
+            count(vec![at(BASE, 5180, -50), at(sibling, 5180, -57)]),
+            two
+        );
+        // The gap is to the next signal, not to the strongest one.
+        let chain = |last| {
+            count(vec![
+                at(BASE, 5180, -40),
+                at(sibling, 5180, -46),
+                at("02:aa:bb:cc:dd:02", 5180, last),
+            ])
+        };
+        assert_eq!(chain(-52), "1 transmitters of others with 3 networks");
+        assert_eq!(chain(-53), "2 transmitters of others with 3 networks");
+    }
+
+    #[test]
+    fn threshold_and_overlap_are_for_the_transmitter() {
+        // The weak network belongs to a strong transmitter.
+        let both = vec![at(BASE, 5180, -72), at("06:aa:bb:cc:dd:01", 5180, -76)];
+        assert_eq!(count(both), "1 transmitters of others with 2 networks");
+        // 5150-5170 MHz only touches ours. A second network of it is 40 MHz wide.
+        let mut wide = at("06:aa:bb:cc:dd:01", 5160, -64);
+        wide["ht_operation"] = json!({"secondary_channel_offset": "above"});
+        assert_eq!(
+            transmitters(vec![at(BASE, 5160, -60), wide])[1],
+            "02:aa:bb:cc:dd:01: -60 dBm, 5150-5190 MHz, 2 networks"
+        );
+    }
+
+    #[test]
+    fn an_apartment_with_40_networks_of_12_transmitters() {
+        let rows: Vec<Value> = (0..40_u64)
+            .map(|i| {
+                let (unit, network) = (i % 12, i / 12);
+                let bssid = format!("02:00:00:00:{unit:02x}:{network:02x}");
+                at(&bssid, 5180, -40 - i64::try_from(unit).unwrap())
+            })
+            .collect();
+        let text = transmitters(rows);
+        assert!(
+            text[0].starts_with(
+                "12 transmitters of others with 40 networks on these frequencies, the \
+                 strongest at -40 dBm"
+            ),
+            "{text:?}"
+        );
+        assert_eq!(text.len(), 4);
+        assert_eq!(
+            text[1],
+            "02:00:00:00:00:00: -40 dBm, 5170-5190 MHz, 4 networks"
+        );
+    }
+
+    // --- How well our own radios hear each other ---
+
+    const SITE: &str = "capacity.own_site_channel_overlap";
+    const UNKNOWN: &str = "how well they hear each other is not known: no scan of both";
+
+    fn put_scan(site: &mut [Snapshot], at: usize, device: usize, rows: Vec<Value>) {
+        put(
+            &mut site[at].devices[device],
+            SCAN,
+            json!({ "results": rows }),
+        );
+    }
+
+    /// The scan of AP `number`: one network of others, and the other AP at `level`.
+    fn hears(number: u64, level: Option<i64>) -> Vec<Value> {
+        let other = 3 - number;
+        let mut rows = vec![row(0x31, 5180, -90)];
+        rows.extend(level.map(|l| row(0x10 + other, 5180, l)));
+        rows
+    }
+
+    /// Two APs on one channel with a scan of each.
+    fn two(first: Option<i64>, second: Option<i64>) -> Vec<Snapshot> {
+        let mut site = site_of(2, 1, 0);
+        put_scan(&mut site, 0, 0, hears(1, first));
+        put_scan(&mut site, 0, 1, hears(2, second));
+        site
+    }
+
+    /// The last evidence line about the two APs, or `None` without a finding.
+    fn overlap(site: &[Snapshot]) -> Option<String> {
+        let report = check(site);
+        let found: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule() == SITE)
+            .collect();
+        assert!(found.len() <= 1, "{found:?}");
+        found.first().map(|f| f.evidence().last().unwrap().clone())
+    }
+
+    fn level(dbm: i64) -> Option<String> {
+        Some(format!("one hears the other at {dbm} dBm"))
+    }
+
+    #[test]
+    fn own_radios_that_hear_each_other() {
+        assert_eq!(overlap(&two(Some(-60), Some(-65))), level(-60));
+        assert_eq!(overlap(&two(Some(-65), Some(-60))), level(-60));
+        // One direction is enough to be heard.
+        assert_eq!(overlap(&two(Some(-75), None)), level(-75));
+        assert_eq!(overlap(&two(None, Some(-75))), level(-75));
+        assert_eq!(overlap(&two(Some(-82), Some(-82))), level(-82));
+        assert_eq!(overlap(&two(Some(-83), Some(-82))), level(-82));
+    }
+
+    #[test]
+    fn own_radios_apart() {
+        for (first, second) in [
+            (None, None),
+            (Some(-83), Some(-83)),
+            (Some(-83), None),
+            (None, Some(-83)),
+        ] {
+            assert_eq!(overlap(&two(first, second)), None, "{first:?} {second:?}");
+        }
+    }
+
+    /// Measured contention is stronger evidence than a scan.
+    #[test]
+    fn apart_radios_with_measured_contention_stay_a_finding() {
+        let mut site = site_of(2, 13, 60 * PERCENT);
+        put_scan(&mut site, 12, 0, hears(1, None));
+        put_scan(&mut site, 12, 1, hears(2, None));
+        assert_eq!(
+            overlap(&site),
+            Some("neither hears the other, but the airtime shows contention".to_string())
+        );
+        let report = check(&site);
+        let finding = report.findings.iter().find(|f| f.rule() == SITE).unwrap();
+        assert_eq!(finding.severity(), Severity::Warn);
+    }
+
+    #[test]
+    fn hearing_is_unknown_without_a_full_proof() {
+        let unknown = Some(UNKNOWN.to_string());
+        for missing in [0, 1] {
+            let mut site = two(None, None);
+            site[0].devices[missing].responses.remove(SCAN);
+            assert_eq!(overlap(&site), unknown);
+            let mut site = two(None, None);
+            put_scan(&mut site, 0, missing, Vec::new());
+            assert_eq!(overlap(&site), unknown);
+            // A row that cannot be read can be the other AP.
+            let mut site = two(None, None);
+            let mut rows = hears(1, None);
+            rows.push(json!({"bssid": mac(0x39), "mhz": 5180}));
+            put_scan(&mut site, 0, missing, rows);
+            assert_eq!(overlap(&site), unknown);
+            let mut site = two(None, None);
+            put(
+                &mut site[0].devices[missing],
+                INFO,
+                json!({"htmode": "HE80", "center_chan1": 42}),
+            );
+            assert_eq!(overlap(&site), unknown);
+        }
+        // This radio cannot be on the channel of the other one, or that is not known.
+        for list in [json!({"results": [{"mhz": 5745}]}), json!({})] {
+            let mut site = two(None, None);
+            put(&mut site[0].devices[0], FREQLIST, list);
+            assert_eq!(overlap(&site), unknown);
+        }
+        // A weak level in one direction with no scan in the other is not Apart.
+        let mut site = two(Some(-83), None);
+        site[0].devices[1].responses.remove(SCAN);
+        assert_eq!(overlap(&site), level(-83));
+    }
+
+    #[test]
+    fn a_scan_of_own_radios_is_used_for_24_hours() {
+        let mut site = site_of(2, 2, 0);
+        put_scan(&mut site, 0, 0, hears(1, None));
+        put_scan(&mut site, 0, 1, hears(2, None));
+        site[1].taken_ms = T0 + DAY;
+        assert_eq!(overlap(&site), None);
+        site[1].taken_ms += 1;
+        assert_eq!(overlap(&site), Some(UNKNOWN.to_string()));
+    }
+
+    #[test]
+    fn a_scan_from_before_a_channel_change_does_not_count() {
+        let moved = |first: Option<i64>| {
+            let mut site = site_of(2, 2, 0);
+            put_scan(&mut site, 0, 0, hears(1, first));
+            put_scan(&mut site, 0, 1, hears(2, None));
+            // The second AP was on channel 149 when the first one scanned.
+            put(&mut site[0].devices[1], HOSTAPD, hostapd(5745));
+            put(&mut site[0].devices[1], INFO, info(2, 155));
+            overlap(&site)
+        };
+        assert_eq!(moved(None), Some(UNKNOWN.to_string()));
+        assert_eq!(moved(Some(-60)), Some(UNKNOWN.to_string()));
+        // It was off air, or it is not in the snapshot of the scan.
+        let mut site = site_of(2, 2, 0);
+        put_scan(&mut site, 0, 0, hears(1, None));
+        put_scan(&mut site, 1, 1, hears(2, None));
+        put(
+            &mut site[0].devices[1],
+            HOSTAPD,
+            json!({"status": "DISABLED", "freq": 5180, "channel": 36}),
+        );
+        assert_eq!(overlap(&site), Some(UNKNOWN.to_string()));
+        site[0].devices.truncate(1);
+        assert_eq!(overlap(&site), Some(UNKNOWN.to_string()));
     }
 }

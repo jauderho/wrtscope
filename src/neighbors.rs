@@ -1,16 +1,23 @@
 //! Scan rows: the networks that a radio hears. Shared by `propose` and `check`. No I/O.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_json::Value;
 
-use crate::radio::{Band, radios, reply};
+use crate::radio::{Air, Band, Radio, radios, reply};
 use crate::record::{DeviceSnapshot, Snapshot};
 use crate::registry::Source;
 use crate::types::{IfName, Mac};
 
 /// Neighbors move. An older scan is not used.
 pub const MAX_SCAN_AGE_MS: u64 = 24 * 3_600_000;
+
+/// From this level an 802.11 radio must wait for a 20 MHz frame (IEEE 802.11, preamble
+/// detection). A weaker network does not take airtime from us in this way.
+pub(crate) const HEARD_DBM: i64 = -82;
+
+/// The signals of the networks of one transmitter differ by no more than this.
+const TRANSMITTER_GAP_DB: i64 = 6;
 
 /// Whether two frequency ranges overlap. Touching edges is not an overlap.
 pub(crate) fn meets(a: (u64, u64), b: (u64, u64)) -> bool {
@@ -19,6 +26,8 @@ pub(crate) fn meets(a: (u64, u64), b: (u64, u64)) -> bool {
 
 /// A network that a scan heard.
 pub(crate) struct Neighbor {
+    /// Primary frequency.
+    pub mhz: u64,
     pub span: (u64, u64),
     pub signal: i64,
 }
@@ -57,7 +66,55 @@ pub(crate) fn neighbor(row: &Value) -> Option<(Mac, Neighbor)> {
         _ => (mhz - 10, mhz + 10),
     };
     let span = wide.map_or(narrow, |w| (w.0.min(narrow.0), w.1.max(narrow.1)));
-    Some((mac, Neighbor { span, signal }))
+    Some((mac, Neighbor { mhz, span, signal }))
+}
+
+/// One radio of others that sends one or more networks. This is an estimate from the
+/// addresses.
+pub(crate) struct Transmitter {
+    /// The BSSID of its strongest network.
+    pub bssid: Mac,
+    pub signal: i64,
+    pub networks: usize,
+    pub span: (u64, u64),
+}
+
+/// The networks with the same primary frequency and the same octets 2 to 5 are of one
+/// transmitter, unless there is a gap in their signals.
+pub(crate) fn transmitters(rows: impl IntoIterator<Item = (Mac, Neighbor)>) -> Vec<Transmitter> {
+    let mut groups: BTreeMap<(u64, String), Vec<(Mac, Neighbor)>> = BTreeMap::new();
+    for (mac, n) in rows {
+        let middle = mac.as_str().chars().skip(3).take(11).collect();
+        groups.entry((n.mhz, middle)).or_default().push((mac, n));
+    }
+    let mut out = Vec::new();
+    for mut group in groups.into_values() {
+        group.sort_by(|a, b| (b.1.signal, &a.0).cmp(&(a.1.signal, &b.0)));
+        let near = |a: &(Mac, Neighbor), b: &(Mac, Neighbor)| {
+            a.1.signal.saturating_sub(b.1.signal) <= TRANSMITTER_GAP_DB
+        };
+        for unit in group.chunk_by(near) {
+            let Some((bssid, strongest)) = unit.first() else {
+                continue;
+            };
+            let span = unit.iter().fold(strongest.span, |all, (_, n)| {
+                (all.0.min(n.span.0), all.1.max(n.span.1))
+            });
+            out.push(Transmitter {
+                bssid: bssid.clone(),
+                signal: strongest.signal,
+                networks: unit.iter().map(|(m, _)| m).collect::<BTreeSet<_>>().len(),
+                span,
+            });
+        }
+    }
+    out
+}
+
+/// Whether two snapshots of a device are of the same one.
+fn same_device(a: &DeviceSnapshot, b: &DeviceSnapshot) -> bool {
+    // Without a MAC address, only the name tells the devices apart.
+    a.id == b.id && (a.id.is_some() || a.name == b.name)
 }
 
 /// The newest scan by one of the interfaces of a radio, and its time.
@@ -66,17 +123,122 @@ pub(crate) fn scan<'a>(
     device: &DeviceSnapshot,
     names: &[IfName],
 ) -> Option<(u64, &'a Vec<Value>)> {
+    scan_in(snapshots, device, names).map(|(snapshot, rows)| (snapshot.taken_ms, rows))
+}
+
+/// As `scan`, with the whole snapshot of the scan.
+fn scan_in<'a>(
+    snapshots: &'a [Snapshot],
+    device: &DeviceSnapshot,
+    names: &[IfName],
+) -> Option<(&'a Snapshot, &'a Vec<Value>)> {
     snapshots.iter().rev().find_map(|snapshot| {
-        // Without a MAC address, only the name tells the devices apart.
-        let then = snapshot
-            .devices
-            .iter()
-            .find(|d| d.id == device.id && (device.id.is_some() || d.name == device.name))?;
+        let then = snapshot.devices.iter().find(|d| same_device(d, device))?;
         names.iter().find_map(|name| {
             let body = reply(then, &Source::IwinfoScan(name.clone())).ok()?;
-            Some((snapshot.taken_ms, body.get("results")?.as_array()?))
+            Some((snapshot, body.get("results")?.as_array()?))
         })
     })
+}
+
+/// How well two of our own radios hear each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hearing {
+    /// The strongest level in either direction.
+    Heard(i64),
+    /// Each has a scan, and neither hears the other at `HEARD_DBM` or more.
+    Apart,
+    Unknown,
+}
+
+/// The BSSIDs of the AP interfaces that can be on air, and whether all of them are known.
+fn ap_bssids(device: &DeviceSnapshot, radio: &Radio) -> (HashSet<Mac>, bool) {
+    let found: Vec<Option<Mac>> = radio
+        .ifaces
+        .iter()
+        .filter(|i| i.mode == "ap" && matches!(i.air, Air::On | Air::Unknown(_)))
+        .map(|i| i.ifname.as_ref().and_then(|name| bssid(device, name)))
+        .collect();
+    let complete = !found.is_empty() && found.iter().all(Option::is_some);
+    (found.into_iter().flatten().collect(), complete)
+}
+
+/// What one radio heard of another.
+struct Direction {
+    level: Option<i64>,
+    /// The scan can show that the other radio is not heard.
+    proof: bool,
+}
+
+/// `None` when there is no scan that counts.
+fn direction(
+    snapshots: &[Snapshot],
+    (device, radio): (&DeviceSnapshot, &Radio),
+    (other_device, other): (&DeviceSnapshot, &Radio),
+) -> Option<Direction> {
+    let names: Vec<IfName> = radio
+        .ifaces
+        .iter()
+        .filter_map(|i| i.ifname.clone())
+        .collect();
+    let (then, rows) = scan_in(snapshots, device, &names)?;
+    let newest = snapshots.last()?.taken_ms;
+    if rows.is_empty() || newest.saturating_sub(then.taken_ms) > MAX_SCAN_AGE_MS {
+        return None;
+    }
+    // The channel of the other radio when the scan was made.
+    let before = then
+        .devices
+        .iter()
+        .find(|d| same_device(d, other_device))
+        .and_then(|d| radios(d).ok()?.into_iter().find(|r| r.name == other.name))
+        .filter(Radio::on_air)
+        .and_then(|r| r.operating.channel);
+    let now = other.operating.channel?;
+    if before.is_some_and(|channel| channel != now) {
+        return None;
+    }
+    let (bssids, complete) = ap_bssids(other_device, other);
+    let heard: Vec<(Mac, Neighbor)> = rows.iter().filter_map(neighbor).collect();
+    // Some devices have two 5 GHz radios, and each one reaches only a part of the band.
+    let reaches = names.iter().any(|name| {
+        let list = reply(device, &Source::IwinfoFreqlist(name.clone())).ok();
+        list.and_then(|v| v.get("results")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row.get("mhz")?.as_u64())
+            .any(|mhz| {
+                let spans = &other.operating.spans;
+                spans.iter().any(|(low, high)| (*low..*high).contains(&mhz))
+            })
+    });
+    // A row that cannot be read can be the other radio.
+    let proof = complete && reaches && before.is_some() && heard.len() == rows.len();
+    let level = heard
+        .iter()
+        .filter(|(mac, _)| bssids.contains(mac))
+        .map(|(_, n)| n.signal)
+        .max();
+    Some(Direction { level, proof })
+}
+
+/// Two radios of one device are never `Apart`.
+pub(crate) fn hearing(
+    snapshots: &[Snapshot],
+    a: (&DeviceSnapshot, &Radio),
+    b: (&DeviceSnapshot, &Radio),
+) -> Hearing {
+    if same_device(a.0, b.0) {
+        return Hearing::Unknown;
+    }
+    let both = [direction(snapshots, a, b), direction(snapshots, b, a)];
+    let level = both.iter().flatten().filter_map(|d| d.level).max();
+    let proven = both.iter().all(|d| d.as_ref().is_some_and(|d| d.proof));
+    match level {
+        _ if proven && level.is_none_or(|l| l < HEARD_DBM) => Hearing::Apart,
+        Some(level) => Hearing::Heard(level),
+        None => Hearing::Unknown,
+    }
 }
 
 /// The BSSID of one interface, when `iwinfo.info` gives it.

@@ -3,7 +3,9 @@
 use super::clients::{NOT_SELF_PERCENT, NotSelf, radio_not_self};
 use super::governance::{air_unknown, band};
 use super::{Node, Report, Severity};
+use crate::neighbors::{Hearing, hearing};
 use crate::radio::{Band, Radio};
+use crate::record::Snapshot;
 use crate::series::Track;
 
 pub(super) const OVERLAP: &str = "capacity.own_site_channel_overlap";
@@ -62,7 +64,7 @@ pub(super) fn air_line(device: &str, radio: &Radio, found: &NotSelf) -> String {
     )
 }
 
-pub(super) fn run(report: &mut Report, nodes: &[Node], tracks: &[Track]) {
+pub(super) fn run(report: &mut Report, nodes: &[Node], tracks: &[Track], recent: &[Snapshot]) {
     let mut on_air: Vec<(usize, &str, &Radio)> = Vec::new();
     for (index, node) in nodes.iter().enumerate() {
         for radio in node.active() {
@@ -133,6 +135,22 @@ pub(super) fn run(report: &mut Report, nodes: &[Node], tracks: &[Track]) {
                 _ => evidence.push(
                     "airtime is not measured yet, so this shows the plan and not contention"
                         .to_string(),
+                ),
+            }
+            match hearing(
+                recent,
+                (nodes[*index].device, radio),
+                (nodes[*other_index].device, other),
+            ) {
+                Hearing::Heard(level) => {
+                    evidence.push(format!("one hears the other at {level} dBm"));
+                }
+                // Only measured contention is stronger evidence than the two scans.
+                Hearing::Apart if severity == Severity::Warn => evidence
+                    .push("neither hears the other, but the airtime shows contention".to_string()),
+                Hearing::Apart => continue,
+                Hearing::Unknown => evidence.push(
+                    "how well they hear each other is not known: no scan of both".to_string(),
                 ),
             }
             if radio.operating.band == Some(Band::G2) && with_2g.len() > NO_REUSE_APS {

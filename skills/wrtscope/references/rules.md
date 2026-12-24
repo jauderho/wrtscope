@@ -200,6 +200,10 @@ Words used below:
 - Looks at: pairs of radios on air on different devices, newest snapshot: same band and
   frequency ranges that overlap. Radios with a client or mesh interface are left out.
 - Info: the ranges overlap. This shows the plan, not contention.
+- Hearing: a scan of one radio can list the other. The evidence gives the strongest level in
+  either direction, or says that it is not known. There is no finding when both have a scan of
+  the last 24 hours and neither hears the other at -82 dBm or more, unless the air time of both
+  is at the Warn level.
 - Warn: both radios measured a median of 40% or more air time used by others in 6 or more
   intervals on this channel. An upper bound does not count.
 - INDET: the on-air state or the occupied frequencies of a radio are not known.
@@ -211,9 +215,12 @@ Words used below:
 
 ## capacity.neighbor_cci_strong
 
-- Looks at: the newest scan of each radio, 24 hours old at most, newest snapshot. A network of
-  others counts from -72 dBm when its frequencies overlap ours.
-- Info: one or more strong networks of others. Also the most when an own BSSID is not known.
+- Looks at: the newest scan of each radio, 24 hours old at most, newest snapshot. Networks are
+  grouped into transmitters. A transmitter of others counts from -72 dBm when its frequencies
+  overlap ours.
+- Grouping: an estimate from the addresses. Networks with the same primary frequency, the same
+  octets 2 to 5 of the BSSID, and signals no more than 6 dB apart are one transmitter.
+- Info: one or more strong transmitters of others. Also the most when an own BSSID is not known.
 - Warn: also a measured median of 40% or more air time used by others on this channel. An upper
   bound does not count.
 - INDET: no scan, an empty scan, a row that cannot be read, a radio with a client or mesh

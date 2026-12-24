@@ -310,6 +310,7 @@ WARN capacity.own_site_channel_overlap: ap-one radio0: the channel overlaps ap-t
   ap-one radio0: median air time used by others 44.0% in 12 intervals
   ap-two radio0: median air time used by others 44.0% in 12 intervals
   threshold for both: 40.0%
+  how well they hear each other is not known: no scan of both
   falsifier: Frequency ranges of these two radios that do not overlap disprove this.
 INFO coverage.classification: ap-one: 1 config packages are not watched
   not collected: dropbear

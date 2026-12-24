@@ -6,7 +6,9 @@ use super::capacity::{air_line, measured};
 use super::clients::NOT_SELF_PERCENT;
 use super::governance::air_unknown;
 use super::{Node, Report, Severity};
-use crate::neighbors::{MAX_SCAN_AGE_MS, Neighbor, bssid, meets, neighbor, own_bssids, scan};
+use crate::neighbors::{
+    MAX_SCAN_AGE_MS, Neighbor, bssid, meets, neighbor, own_bssids, scan, transmitters,
+};
 use crate::radio::{Air, Radio};
 use crate::record::Snapshot;
 use crate::series::Track;
@@ -16,7 +18,7 @@ pub(super) const STRONG: &str = "capacity.neighbor_cci_strong";
 
 /// From this level a network of others counts as strong. Also the weak end of a good link.
 const STRONG_DBM: i64 = -72;
-/// Networks that the evidence names.
+/// Transmitters that the evidence names.
 const NAMED: usize = 3;
 
 /// An own AP interface that can be on air has no known BSSID.
@@ -61,27 +63,38 @@ struct Site<'a> {
     scanned_ms: u64,
 }
 
-fn judge(report: &mut Report, site: &Site, device: &str, radio: &Radio, heard: &[(Mac, Neighbor)]) {
-    let mut strong: Vec<&(Mac, Neighbor)> = heard
-        .iter()
-        .filter(|(mac, n)| {
-            !site.own.contains(mac)
-                && n.signal >= STRONG_DBM
-                && radio.operating.spans.iter().any(|s| meets(*s, n.span))
-        })
-        .collect();
-    strong.sort_by(|a, b| (b.1.signal, &a.0).cmp(&(a.1.signal, &b.0)));
-    let Some(loudest) = strong.first().map(|(_, n)| n.signal) else {
+fn judge(
+    report: &mut Report,
+    site: &Site,
+    device: &str,
+    radio: &Radio,
+    heard: Vec<(Mac, Neighbor)>,
+) {
+    let mut strong = transmitters(heard.into_iter().filter(|(mac, _)| !site.own.contains(mac)));
+    strong.retain(|t| {
+        t.signal >= STRONG_DBM && radio.operating.spans.iter().any(|s| meets(*s, t.span))
+    });
+    strong.sort_by(|a, b| (b.signal, &a.bssid).cmp(&(a.signal, &b.bssid)));
+    let Some(loudest) = strong.first().map(|t| t.signal) else {
         return;
     };
+    let networks: usize = strong.iter().map(|t| t.networks).sum();
     let mut evidence = vec![format!(
-        "{} networks of others on these frequencies, the strongest at {loudest} dBm, \
-         threshold {STRONG_DBM} dBm or more",
+        "{} transmitters of others with {networks} networks on these frequencies, the strongest \
+         at {loudest} dBm, threshold {STRONG_DBM} dBm or more",
         strong.len()
     )];
-    evidence.extend(strong.iter().take(NAMED).map(|(mac, n)| {
-        let (low, high) = n.span;
-        format!("{}: {} dBm, {low}-{high} MHz", mac.as_str(), n.signal)
+    evidence.extend(strong.iter().take(NAMED).map(|t| {
+        let (low, high) = t.span;
+        let more = match t.networks {
+            1 => String::new(),
+            n => format!(", {n} networks"),
+        };
+        format!(
+            "{}: {} dBm, {low}-{high} MHz{more}",
+            t.bssid.as_str(),
+            t.signal
+        )
     }));
     evidence.push(format!(
         "scan of {}: it shows levels and not load",
@@ -156,7 +169,7 @@ pub(super) fn run(report: &mut Report, nodes: &[Node], tracks: &[Track], recent:
                 report.unknown(STRONG, format!("{at}: a row of the scan cannot be read"));
             }
             site.scanned_ms = scanned_ms;
-            judge(report, &site, device, radio, &heard);
+            judge(report, &site, device, radio, heard);
         }
         if !unscanned.is_empty() {
             report.unknown(

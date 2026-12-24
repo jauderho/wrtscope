@@ -57,7 +57,8 @@ mod t {
     };
 
     fn mac(number: u64) -> String {
-        format!("02:00:00:00:00:{number:02x}")
+        // Octets 2 to 5 differ, so two numbers are never one transmitter.
+        format!("02:00:00:{number:02x}:00:{number:02x}")
     }
 
     fn read(ap: &Ap, start: u64, n: u64) -> DeviceSnapshot {
@@ -201,8 +202,8 @@ mod t {
         let text = p.evidence.join("\n");
         for part in [
             "60.0% of the airtime (median of 12 intervals",
-            "present channel: 2 networks of others, the strongest at -60 dBm and 0 of our",
-            "channel 149: 1 networks of others, the strongest at -80 dBm and none",
+            "present channel: 2 transmitters of others, the strongest at -60 dBm and 0 of our",
+            "channel 149: 1 transmitters of others, the strongest at -80 dBm and none",
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
@@ -386,6 +387,205 @@ mod t {
         );
         // 3 and 8 touch 6. 8 touches 11 too, so 11 has one and 6 has two.
         assert_eq!(propose(&all, LIMIT).proposals[0].to, Channel::Fixed(11));
+    }
+
+    // --- Networks of one transmitter ---
+
+    #[test]
+    fn the_networks_of_one_transmitter_count_once() {
+        let row = |bssid: &str, channel: u64, signal: i64| json!({"bssid": bssid, "mhz": 5000 + 5 * channel, "signal": signal});
+        let one_unit = [
+            row("02:aa:bb:cc:dd:01", 36, -60),
+            row("06:aa:bb:cc:dd:01", 36, -61),
+            row("02:aa:bb:cc:dd:02", 36, -62),
+        ];
+        let two_units = [heard(0x31, 149, -60), heard(0x32, 149, -60)];
+        let mut all = site(&[ONE], T0);
+        scan(
+            &mut all,
+            one_unit.iter().chain(&two_units).cloned().collect(),
+        );
+        let why = reason(&propose(&all, LIMIT), "ap-one/radio0");
+        assert!(why.contains("has fewer"), "{why}");
+    }
+
+    // --- Our own APs that do not hear each other ---
+
+    /// ap-one and five more APs of a large house, 40 MHz wide.
+    fn house(channels: [u64; 5]) -> Vec<Snapshot> {
+        let at = |name, number, channel| Ap {
+            name,
+            number,
+            mhz: 5000 + 5 * channel,
+            channel,
+            center: channel + 2,
+            htmode: "HE40",
+            others: 10,
+            client_airtime: true,
+        };
+        let one = Ap {
+            center: 38,
+            htmode: "HE40",
+            ..ONE
+        };
+        let names = ["ap-two", "ap-three", "ap-four", "ap-five", "ap-six"];
+        let mut aps = vec![one];
+        aps.extend(
+            names
+                .iter()
+                .zip(2..)
+                .zip(channels)
+                .map(|((name, number), channel)| at(name, number, channel)),
+        );
+        let mut all = site(&aps, T0);
+        scan(&mut all, two_on_36_and_one_on_157());
+        // Each other AP hears a network, and not ap-one.
+        for device in &mut all[0].devices[1..] {
+            put(
+                device,
+                "iwinfo.scan:w0",
+                json!({"results": [heard(0x39, 36, -90)]}),
+            );
+        }
+        all
+    }
+
+    fn two_on_36_and_one_on_157() -> Vec<Value> {
+        vec![
+            heard(0x31, 36, -60),
+            heard(0x32, 36, -70),
+            heard(0x33, 157, -70),
+        ]
+    }
+
+    #[test]
+    fn a_channel_of_own_aps_out_of_range_can_be_proposed() {
+        let found = propose(&house([44, 44, 149, 149, 157]), LIMIT);
+        let p = &found.proposals[0];
+        assert_eq!(p.to, Channel::Fixed(44), "{found:?}");
+        let text = p.evidence.join("\n");
+        for part in [
+            "and 0 of our radios",
+            "channel 44: 0 transmitters of others",
+            "also used by our AP ap-three/radio0, ap-two/radio0, out of range: the two do not \
+             hear each other",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_channel_without_own_aps_is_preferred() {
+        // 157 has a network of others. 44 and 149 have only our APs, out of range.
+        let found = propose(&house([44, 44, 149, 149, 149]), LIMIT);
+        let p = &found.proposals[0];
+        assert_eq!(p.to, Channel::Fixed(157), "{found:?}");
+        assert!(p.evidence.join("\n").contains("none of our radios"));
+    }
+
+    #[test]
+    fn an_own_ap_that_may_be_in_range_refuses_its_channel() {
+        let channels = [44, 44, 149, 149, 157];
+        // No scan of ap-three, ap-five and ap-six: one AP on each candidate is not known.
+        let mut all = house(channels);
+        for device in [2, 4, 5] {
+            all[0].devices[device].responses.remove("iwinfo.scan:w0");
+        }
+        let why = reason(&propose(&all, LIMIT), "ap-one/radio0");
+        assert!(why.contains("none of ours"), "{why}");
+        // One direction is enough: each of them hears ap-one.
+        let mut all = house(channels);
+        for device in [2, 4, 5] {
+            put(
+                &mut all[0].devices[device],
+                "iwinfo.scan:w0",
+                json!({"results": [heard(0x11, 36, -75)]}),
+            );
+        }
+        let why = reason(&propose(&all, LIMIT), "ap-one/radio0");
+        assert!(why.contains("none of ours"), "{why}");
+    }
+
+    #[test]
+    fn an_own_ap_out_of_range_on_the_present_channel_does_not_count() {
+        // One network of others on 36 and one on 149, and our second AP on 36.
+        let near = Ap {
+            mhz: 5180,
+            channel: 36,
+            center: 42,
+            ..TWO
+        };
+        let mut all = site(&[ONE, near], T0);
+        let rows = vec![heard(0x31, 36, -60), heard(0x33, 149, -80)];
+        scan(&mut all, rows.clone());
+        // Its scan is not known, so it counts and 149 is better.
+        assert_eq!(propose(&all, LIMIT).proposals[0].to, Channel::Fixed(149));
+        put(
+            &mut all[0].devices[1],
+            "iwinfo.scan:w0",
+            json!({"results": rows}),
+        );
+        let why = reason(&propose(&all, LIMIT), "ap-one/radio0");
+        assert!(why.contains("has fewer"), "{why}");
+    }
+
+    /// The mesh interface keeps the channel, but the AP that could be heard is down.
+    #[test]
+    fn an_own_ap_that_was_off_air_at_the_scan_is_not_out_of_range() {
+        let near = Ap {
+            mhz: 5180,
+            channel: 36,
+            center: 42,
+            ..TWO
+        };
+        let mut all = site(&[ONE, near], T0);
+        let rows = vec![heard(0x31, 36, -60), heard(0x33, 149, -80)];
+        scan(&mut all, rows.clone());
+        put(
+            &mut all[0].devices[1],
+            "iwinfo.scan:w0",
+            json!({"results": rows}),
+        );
+        for snapshot in &mut all {
+            let d = &mut snapshot.devices[1];
+            d.responses["network.wireless.status"]["radio0"]["interfaces"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"ifname": "w1", "config": {"mode": "mesh"}}));
+            put(
+                d,
+                "iwinfo.info:w1",
+                json!({"htmode": "HE80", "center_chan1": 42, "channel": 36, "frequency": 5180}),
+            );
+        }
+        assert!(propose(&all, LIMIT).proposals.is_empty());
+        all[0].devices[1].responses["hostapd.get_status:w0"]["status"] = json!("DISABLED");
+        assert_eq!(propose(&all, LIMIT).proposals[0].to, Channel::Fixed(149));
+    }
+
+    #[test]
+    fn a_radio_of_the_same_device_is_never_out_of_range() {
+        let mut all = site(&[ONE], T0);
+        for (n, snapshot) in all.iter_mut().enumerate() {
+            let d = &mut snapshot.devices[0];
+            d.responses["network.wireless.status"]["radio1"] =
+                json!({"interfaces": [{"ifname": "w1", "config": {"mode": "ap"}}]});
+            put(
+                d,
+                "hostapd.get_status:w1",
+                json!({"status": "ENABLED", "freq": 5745, "channel": 149}),
+            );
+            put(
+                d,
+                "iwinfo.info:w1",
+                json!({"htmode": "HE80", "center_chan1": 155, "bssid": mac(0x41)}),
+            );
+            if n == 0 {
+                put(d, "iwinfo.scan:w1", json!({"results": rows()}));
+            }
+        }
+        let why = reason(&propose(&all, LIMIT), "ap-one/radio0");
+        assert!(why.contains("none of ours"), "{why}");
     }
 
     // --- The commands ---

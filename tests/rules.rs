@@ -918,6 +918,7 @@ mod t {
                 "ap-two radio1",
                 "5170-5250",
                 "airtime is not measured",
+                "how well they hear each other is not known: no scan of both",
             ],
         );
         // Center 58 starts at 5250: the edges touch.
