@@ -4,8 +4,9 @@ wrtscope records the state of OpenWrt devices over time, so you can see what cha
 and when. It reads each device through the ubus API and stores what it reads.
 
 **Status: early.** wrtscope records devices, shows configuration changes, and checks the
-configuration, the measurements and the device logs over time. The thresholds are not
-calibrated yet. Changes to devices are planned; see [docs/OPENWRT.md](docs/OPENWRT.md).
+configuration, the measurements and the device logs over time. You can record what you expect
+from a change, and wrtscope tests it afterwards. The thresholds are not calibrated yet. There
+is no release yet. Changes to devices are planned; see [docs/OPENWRT.md](docs/OPENWRT.md).
 
 ## Build
 
@@ -30,6 +31,9 @@ wrtscope history                # show every recorded configuration change
 wrtscope events                 # logins, roams, radar, lost links and gaps in the logs
 wrtscope inspect radios         # also: devices, wlans, clients, ports
 wrtscope series airtime         # also: clients, cpu, temperature, ports
+wrtscope explain                # list the rules; with a rule id, explain that rule
+wrtscope metrics                # what a prediction can be about, with its usual values
+wrtscope prune --keep 90d       # list old data; with --apply, delete it
 wrtscope doctor                 # check the setup and collection health
 ```
 
@@ -38,6 +42,24 @@ Install the ACL on each device yourself. Collection only reads.
 Exit codes: `0` nothing to report, `1` changes or a warning, `2` could not run. An `INDET`
 line in `check` means that the data cannot decide, not that all is well.
 
+## Test a change
+
+Record the prediction first, then make the change yourself:
+
+```sh
+wrtscope predict --hypothesis "a free channel lowers the airtime of others" \
+  --metric airtime.not_self --subject ap-office/radio0 --below 30 --by 24h \
+  --change ap-office:wireless.radio0.channel
+wrtscope grade                  # after the deadline
+```
+
+`CONFIRMED` means that the value was within the bound. It does not prove the cause.
+
+## Use it with an agent
+
+`wrtscope skills install ~/.claude/skills` writes a skill that tells an agent how to diagnose
+a network with wrtscope. The skill is in [skills/wrtscope](skills/wrtscope/SKILL.md).
+
 ## What is stored, and where
 
 Data is kept per site in `~/.local/share/wrtscope/sites/<site>/` by default:
@@ -45,6 +67,7 @@ Data is kept per site in `~/.local/share/wrtscope/sites/<site>/` by default:
 - `snapshots/*.json.zst`: compressed snapshots
 - `events/<device MAC>/<day>.jsonl`: new entries of the system log
 - `collector_runs.jsonl`: one line for each collection run
+- `ledger.jsonl`: predictions. Lines are added and never changed
 
 The fingerprint key is `fingerprint.key`, in the data directory.
 

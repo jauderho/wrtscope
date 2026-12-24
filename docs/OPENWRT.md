@@ -5,7 +5,9 @@ changes that the evidence supports**. The first two parts are modelled on [unisc
 (`bf5a9ff`, MIT), which never writes to the network. The third part is new.
 
 Status: **Phases [1](#phase-1-record) (record), [2](#phase-2-configuration) (configuration),
-[3](#phase-3-measurement) (measurement) and [4](#phase-4-events) (events) are built. All later phases are plans.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
+[3](#phase-3-measurement) (measurement), [4](#phase-4-events) (events) and
+[5](#phase-5-experiment-and-release) (experiment) are built, but there is no release yet.
+All later phases are plans.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
 [packages that fill the gaps](#packages-that-fill-the-gaps) are listed after it, then
 [how changes are made](#improving-the-network).
 
@@ -569,7 +571,11 @@ Other differences:
 | `series` | Tables of airtime, client counters, CPU, temperature and port counters for each interval |
 | `events` | New. Lists logins, roams, radar, lost links and gaps from the recorded logs, and how complete each log is |
 | `config acl` | New. Prints the rpcd login and ACL, generated from the registry so the two cannot disagree. `--apply` prints the separate write login |
-| `config audit-helper` | New. Prints the optional audit script for review |
+| `metrics` | New. Lists what `predict` can use: each metric, and its subjects in the recorded data |
+| `predict` | Adds a line to the ledger. It needs a bound, a deadline and a snapshot that is not older than 30 minutes |
+| `grade` | Settles each prediction with the recorded data only. It never writes the result to the ledger |
+| `explain <rule>` | New. Prints the page about one rule: what it means, what else can cause it, and what disproves it |
+| `config audit-helper` | New, not built. Prints the optional audit script for review |
 | `propose` | New, offline. Turns findings into proposals, or says why there is none |
 | `apply <id>` | New. Makes one approved change. `--dryrun` prints the calls and makes none |
 | `undo <id>` | New. Restores the values from before a change |
@@ -671,12 +677,10 @@ Over HTTPS with the read-only login it was tested in a container. Limits:
 - The order of events on two devices is known only to two seconds. Two connections closer
   together than that are not used for roams.
 - A roam is not built across a gap, or when the client was away for more than one minute.
-- `✓ ATTRIBUTED` needs the ledger of Phase 5.
 - A direct ubus login, as wrtscope itself uses, leaves no line in the log (Sourced). The text
   that comes with `⚠ NO LOGIN SEEN` says so.
 - While wrtscope collects through the temporary SSH bridge, each run is itself a login. Every
   change then has the label `· login in window`.
-- Files of events are never deleted.
 - Rules 12, 25 and 36 use the log of the last seven days. When one of them finds nothing and
   the log is complete for less than 90% of the last 24 hours, the result is `INDET`.
 - Rule 36 judges only a device with the role `router`. Its WAN interfaces are those that had a
@@ -689,6 +693,24 @@ across one.
 
 ### Phase 5: experiment and release
 
+**Built, not released.** Limits:
+
+- `CONFIRMED` means that the statistic was within the bound. It does not prove that the change
+  was the cause. The same hours of the days before are shown next to it, but they do not
+  decide the result. To see what happens without a change, record a control prediction.
+- Only values whose whole interval is after the prediction count. A value that starts before
+  it and ends after it does not.
+- The id of a prediction is a hash of its content, so an edited line is found. A line that was
+  deleted is not found.
+- A change in the minutes between the newest snapshot and the prediction can still be claimed.
+- A prediction with a deadline more than 30 days away is refused.
+- `grade` reads at most 6000 snapshots for one prediction, which is 60 days at one each 15
+  minutes. When it cannot read all snapshots since the prediction, the result is `INDET`.
+- The release workflow has not run yet, because it runs only on GitHub. `tools/package.sh`, which makes the
+  archives, was tested for macOS and Linux on arm64.
+- The archives are signed with a GitHub attestation. The macOS binary has no Apple Developer
+  ID signature, so macOS can refuse to start a downloaded copy until it is allowed.
+
 **Release blocker:** early development reads a device through SSH as `root`, with
 `tools/dev_ssh_bridge.py`. Before a release, delete the bridge and its test. Each test device must
 use the dedicated read-only login from `wrtscope config acl` over HTTPS, and `wrtscope doctor`
@@ -696,7 +718,11 @@ must report that the login cannot write.
 
 `predict`, `grade`, `prune`, the agent skill with an explainer for each rule, generated
 transcripts, and signed release builds for macOS and Linux.
-→ verify: a full collect, predict, change, collect, grade cycle on a real device.
+The release workflow stops while the bridge is in the repository.
+→ verify: a full collect, predict, change, collect, grade cycle on a real device. **Not done:**
+it changes a device, and there is no test device yet. The cycle was run without a change: a
+prediction that nothing moves on one radio was recorded, and `grade` settled it from later
+snapshots of a real access point (Measured).
 
 ### Phase 6: improve
 
