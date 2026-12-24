@@ -1,0 +1,620 @@
+//! Rules 29 to 33 and 35: ports, load, temperature, restarts and wireless uplinks over time.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use super::health::link_speed;
+use super::{Report, Severity, window};
+use crate::ports::switch_ports;
+use crate::radio::{self, Missing, reply};
+use crate::registry::{NetPort, Source};
+use crate::series::{self, Interval, Shot, Track};
+use crate::types::{IfName, Mac, utc};
+
+const SPEED: &str = "ap_health.port_speed_renegotiated";
+const PORT_ERRORS: &str = "ap_health.port_errors_or_flaps_climbing";
+const CPU: &str = "ap_health.cpu_elevated_above_baseline";
+const HEAT: &str = "ap_health.device_temperature_elevated";
+const REBOOT: &str = "ap_health.device_reboot_observed";
+const MESH: &str = "ap_health.mesh_backhaul_degraded";
+const RULES: [&str; 6] = [SPEED, PORT_ERRORS, CPU, HEAT, REBOOT, MESH];
+
+/// A change of speed needs a read before and a read after.
+const SPEED_READS: usize = 2;
+/// Errors in this many intervals are not one event, such as a cable that was plugged in.
+const ERROR_INTERVALS: usize = 2;
+/// This many errors are too many also in one interval.
+const ERROR_SUM: u64 = 10;
+/// Down and up count separately, so this is two losses of the link.
+const LINK_CHANGES: u64 = 4;
+/// The newest samples that are compared with the earlier ones: 45 minutes, so that one short
+/// burst does not move their median.
+const RECENT: usize = 3;
+/// `RECENT` samples and at least 9 earlier ones, so that the baseline is three times as long.
+const BASELINE_SAMPLES: usize = 12;
+/// A rise of the CPU load by this many points is more than the normal change of an AP.
+const CPU_RISE: f64 = 25.0;
+/// Common processors of APs are specified up to about this temperature.
+const CPU_HOT: f64 = 85.0;
+/// Close to that limit, so worth a look.
+const CPU_WARM: f64 = 75.0;
+/// A rise by this much is more than the daily change of a room.
+const HEAT_RISE: f64 = 15.0;
+/// Two restarts in the window are not one planned upgrade.
+const REPEATED_REBOOTS: usize = 2;
+/// How many restarts the evidence lists.
+const LISTED_REBOOTS: usize = 5;
+/// 90 minutes of reads, so that one moment of fading does not decide.
+const MESH_SAMPLES: usize = 6;
+/// Below this SNR a link cannot use the faster rates.
+const MIN_SNR_DB: f64 = 20.0;
+/// Rounding of the differences of two decimals must not move a boundary.
+const EPSILON: f64 = 1e-9;
+
+pub(super) fn run(report: &mut Report, tracks: &[Track]) {
+    if tracks.is_empty() {
+        for rule in RULES {
+            report.unknown(rule, "no snapshot is recorded".to_string());
+        }
+    }
+    for track in tracks {
+        if track.shots.is_empty() {
+            for rule in RULES {
+                report.unknown(rule, format!("{}: no good read is recorded", track.name));
+            }
+            continue;
+        }
+        port_speed(report, track);
+        port_errors(report, track);
+        cpu(report, track);
+        temperature(report, track);
+        reboot(report, track);
+        mesh(report, track);
+    }
+}
+
+fn reads(times: &[u64]) -> String {
+    window("read", times.iter().copied())
+}
+
+fn span(intervals: &[Interval]) -> String {
+    let start = intervals.first().map(|i| i.from.at_ms);
+    let end = intervals.last().map(|i| i.to.at_ms);
+    window("interval", start.into_iter().chain(end))
+}
+
+/// Why a source could not be read, from the newest read that says so.
+fn why(shots: &[Shot], source: &Source) -> Option<String> {
+    shots
+        .iter()
+        .rev()
+        .find_map(|shot| match reply(shot.device, source) {
+            Err(Missing::Unknown(why)) => Some(why),
+            Err(Missing::Absent) => Some(format!("{} is absent", source.name())),
+            Ok(_) => None,
+        })
+}
+
+/// Speed in Mbit/s of each port with a link. `None` when the speed is not reported.
+fn linked(shot: &Shot) -> Vec<(String, Option<u64>)> {
+    let wired = series::wired_ports(shot.device)
+        .into_iter()
+        .filter(|(_, body)| body.get("carrier").and_then(Value::as_bool) == Some(true))
+        .map(|(port, body)| {
+            let speed = body.get("speed").and_then(Value::as_str);
+            (port.to_string(), speed.and_then(link_speed))
+        });
+    let switched = switch_ports(shot.device)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, row)| row.get("link").and_then(Value::as_bool) == Some(true))
+        .map(|(port, row)| {
+            let speed = row.get("speed").and_then(Value::as_u64);
+            (format!("switch port {port}"), speed.filter(|s| *s > 0))
+        });
+    wired.chain(switched).collect()
+}
+
+fn port_speed(report: &mut Report, track: &Track) {
+    let name = track.name;
+    let status = Source::DeviceStatus;
+    let good = track
+        .shots
+        .iter()
+        .filter(|s| reply(s.device, &status).is_ok())
+        .count();
+    if good < SPEED_READS {
+        let mut reason = format!("{name}: {good} usable reads, {SPEED_READS} are needed");
+        if let Some(why) = why(&track.shots, &status) {
+            reason = format!("{reason}: {why}");
+        }
+        report.unknown(SPEED, reason);
+        return;
+    }
+    let switch: Vec<_> = track.shots.iter().map(|s| switch_ports(s.device)).collect();
+    if switch.iter().filter(|r| r.is_ok()).count() < SPEED_READS
+        && let Some(Missing::Unknown(why)) = switch
+            .into_iter()
+            .rev()
+            .filter_map(Result::err)
+            .find(|e| *e != Missing::Absent)
+    {
+        report.unknown(SPEED, format!("{name}: {why}"));
+    }
+
+    let mut ports: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+    for shot in &track.shots {
+        for (port, speed) in linked(shot) {
+            let seen = ports.entry(port).or_default();
+            if let Some(speed) = speed {
+                seen.push((shot.at_ms, speed));
+            }
+        }
+    }
+    for (port, seen) in ports {
+        if seen.len() < SPEED_READS {
+            report.unknown(
+                SPEED,
+                format!(
+                    "{name} {port}: {} reads with a link speed, {SPEED_READS} are needed",
+                    seen.len()
+                ),
+            );
+            continue;
+        }
+        let latest = seen.windows(2).rev().find_map(|pair| match pair {
+            [old, new] if old.1 != new.1 => Some((*old, *new)),
+            _ => None,
+        });
+        let Some(((old_ms, old), (new_ms, new))) = latest.filter(|(old, new)| new.1 < old.1) else {
+            continue;
+        };
+        let times: Vec<u64> = seen.iter().map(|(at, _)| *at).collect();
+        report.find(
+            SPEED,
+            Severity::Info,
+            format!("{name} {port}: the link speed went down"),
+            vec![
+                format!(
+                    "{old} Mbit/s at {}, {new} Mbit/s at {}",
+                    utc(old_ms),
+                    utc(new_ms)
+                ),
+                format!("{} reads with a link speed", seen.len()),
+                reads(&times),
+                "threshold: the latest change of speed is downward".to_string(),
+                "another or a power-saving peer gives the same result as a bad cable or connector"
+                    .to_string(),
+            ],
+            &format!(
+                "A later read of this port at {old} Mbit/s or more disproves a lasting fault."
+            ),
+        );
+    }
+}
+
+/// One counter of a port over the window.
+#[derive(Default)]
+struct Tally<'a> {
+    /// Intervals in which the counter was read.
+    read: usize,
+    increases: usize,
+    sum: u64,
+    largest: Option<(u64, Interval<'a>)>,
+}
+
+impl<'a> Tally<'a> {
+    fn add(&mut self, value: Option<u64>, interval: Interval<'a>) {
+        let Some(value) = value else {
+            return;
+        };
+        self.read += 1;
+        if value == 0 {
+            return;
+        }
+        self.increases += 1;
+        self.sum = self.sum.saturating_add(value);
+        if self.largest.is_none_or(|(most, _)| value > most) {
+            self.largest = Some((value, interval));
+        }
+    }
+
+    fn line(&self, what: &str, threshold: &str) -> String {
+        let largest = self.largest.map_or_else(String::new, |(most, i)| {
+            format!(
+                ", the most ({most}) from {} to {}",
+                utc(i.from.at_ms),
+                utc(i.to.at_ms)
+            )
+        });
+        format!(
+            "{} {what} in {} of {} intervals{largest}; threshold: {threshold}",
+            self.sum, self.increases, self.read
+        )
+    }
+}
+
+fn port_errors(report: &mut Report, track: &Track) {
+    let name = track.name;
+    let switch: Vec<_> = track.shots.iter().map(|s| switch_ports(s.device)).collect();
+    if switch.iter().any(Result::is_ok) {
+        report.unknown(
+            PORT_ERRORS,
+            format!(
+                "{name}: error counters and link changes of the switch ports are not available"
+            ),
+        );
+    } else if !switch.contains(&Err(Missing::Absent))
+        && let Some(why) = why(&track.shots, &Source::SwitchPorts)
+    {
+        report.unknown(PORT_ERRORS, format!("{name}: {why}"));
+    }
+
+    let status = Source::DeviceStatus;
+    let usable: Vec<Interval> = track
+        .intervals()
+        .filter(|i| {
+            !i.rebooted
+                && reply(i.from.device, &status).is_ok()
+                && reply(i.to.device, &status).is_ok()
+        })
+        .collect();
+    if usable.is_empty() {
+        let mut reason = format!("{name}: 0 usable intervals, 1 are needed");
+        if let Some(why) = why(&track.shots, &status) {
+            reason = format!("{reason}: {why}");
+        }
+        report.unknown(PORT_ERRORS, reason);
+        return;
+    }
+    let mut ports: BTreeMap<String, (Tally, Tally)> = BTreeMap::new();
+    for interval in &usable {
+        for delta in series::port_deltas(interval) {
+            let (errors, changes) = ports.entry(delta.port).or_default();
+            errors.add(delta.errors, *interval);
+            changes.add(delta.carrier_changes, *interval);
+        }
+    }
+    for (port, (errors, changes)) in ports {
+        let at = format!("{name} {port}");
+        if errors.read == 0 {
+            report.unknown(
+                PORT_ERRORS,
+                format!("{at}: error counters are not reported"),
+            );
+        }
+        if changes.read == 0 && NetPort::ALL.iter().any(|p| p.as_str() == port) {
+            report.unknown(PORT_ERRORS, format!("{at}: link changes are not collected"));
+        }
+        let bad_errors = errors.increases >= ERROR_INTERVALS || errors.sum >= ERROR_SUM;
+        let flaps = changes.sum >= LINK_CHANGES;
+        if !bad_errors && !flaps {
+            continue;
+        }
+        let mut evidence = Vec::new();
+        if bad_errors {
+            let threshold = format!("{ERROR_INTERVALS} intervals or {ERROR_SUM} errors");
+            evidence.push(errors.line("errors", &threshold));
+            evidence
+                .push("a bad cable, connector, peer or driver can each cause errors".to_string());
+        }
+        if flaps {
+            evidence.push(changes.line("link changes", &format!("{LINK_CHANGES} changes")));
+            evidence.push("a client that sleeps or restarts also changes the link".to_string());
+        }
+        evidence.push(span(&usable));
+        report.find(
+            PORT_ERRORS,
+            Severity::Warn,
+            format!("{at}: port errors or link changes are climbing"),
+            evidence,
+            "Later intervals with no new errors and no link change, under the same traffic, \
+             disprove a lasting fault.",
+        );
+    }
+}
+
+/// The medians of the newest `RECENT` samples and of all earlier ones.
+fn baseline(samples: &[(u64, f64)]) -> Option<(f64, f64)> {
+    if samples.len() < BASELINE_SAMPLES {
+        return None;
+    }
+    let (earlier, recent) = samples.split_at_checked(samples.len().checked_sub(RECENT)?)?;
+    let median = |part: &[(u64, f64)]| series::median(part.iter().map(|(_, v)| *v));
+    Some((median(recent)?, median(earlier)?))
+}
+
+fn reaches(value: f64, limit: f64) -> bool {
+    value >= limit - EPSILON
+}
+
+fn cpu(report: &mut Report, track: &Track) {
+    let name = track.name;
+    let intervals: Vec<Interval> = track.intervals().collect();
+    let mut used = Vec::new();
+    let mut samples = Vec::new();
+    for interval in intervals {
+        if let Some(percent) = series::cpu_percent(&interval) {
+            samples.push((interval.to.at_ms, percent));
+            used.push(interval);
+        }
+    }
+    let Some((recent, earlier)) = baseline(&samples) else {
+        report.unknown(
+            CPU,
+            format!(
+                "{name}: {} usable intervals, {BASELINE_SAMPLES} are needed",
+                samples.len()
+            ),
+        );
+        return;
+    };
+    if !reaches(recent - earlier, CPU_RISE) {
+        return;
+    }
+    report.find(
+        CPU,
+        Severity::Warn,
+        format!("{name}: the CPU load is above its baseline"),
+        vec![
+            format!("median of the newest {RECENT} intervals: {recent:.1}%"),
+            format!(
+                "median of the {} earlier intervals: {earlier:.1}%",
+                samples.len().saturating_sub(RECENT)
+            ),
+            format!("{} intervals", samples.len()),
+            span(&used),
+            format!("threshold: a rise of {CPU_RISE:.0} points"),
+            "more traffic, a new service or a stuck process can each raise the load".to_string(),
+            "a rise that lasts longer than half the window becomes the baseline and hides itself"
+                .to_string(),
+        ],
+        "Later intervals with a load near the earlier median disprove a lasting rise.",
+    );
+}
+
+struct Sensor {
+    radio: bool,
+    reads: Vec<(u64, f64)>,
+}
+
+fn temperature(report: &mut Report, track: &Track) {
+    let name = track.name;
+    let mut sensors: BTreeMap<String, Sensor> = BTreeMap::new();
+    for shot in &track.shots {
+        for t in series::temperatures(shot.device) {
+            let sensor = sensors.entry(t.sensor).or_insert(Sensor {
+                radio: t.radio,
+                reads: Vec::new(),
+            });
+            sensor.reads.push((shot.at_ms, t.celsius));
+        }
+    }
+    if sensors.is_empty() {
+        report.unknown(HEAT, format!("{name}: no temperature sensor is read"));
+        return;
+    }
+    let newest_read = track.shots.last().map(|s| s.at_ms);
+    let mut found = false;
+    let mut short: Option<usize> = None;
+    for (label, sensor) in sensors {
+        let Some(&(at, newest)) = sensor.reads.last() else {
+            continue;
+        };
+        // An old value is not the temperature now.
+        if Some(at) != newest_read {
+            report.unknown(HEAT, format!("{name} {label}: not read in the newest read"));
+            continue;
+        }
+        let mut evidence = Vec::new();
+        let mut severity = Severity::Info;
+        if !sensor.radio && reaches(newest, CPU_WARM) {
+            if reaches(newest, CPU_HOT) {
+                severity = Severity::Warn;
+            }
+            evidence.push(format!(
+                "newest read: {newest:.1} C at {}; thresholds: {CPU_WARM:.0} C to look, \
+                 {CPU_HOT:.0} C to warn",
+                utc(at)
+            ));
+        }
+        match baseline(&sensor.reads) {
+            Some((recent, earlier)) if reaches(recent - earlier, HEAT_RISE) => {
+                severity = Severity::Warn;
+                evidence.push(format!(
+                    "median of the newest {RECENT} reads: {recent:.1} C, of the earlier reads: \
+                     {earlier:.1} C; threshold: a rise of {HEAT_RISE:.0} C"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                let count = sensor.reads.len();
+                short = Some(short.map_or(count, |least| least.min(count)));
+            }
+        }
+        if evidence.is_empty() {
+            continue;
+        }
+        found = true;
+        let times: Vec<u64> = sensor.reads.iter().map(|(at, _)| *at).collect();
+        evidence.push(format!("{} reads of this sensor", sensor.reads.len()));
+        evidence.push(reads(&times));
+        evidence.push(
+            "a warm room, blocked air flow, high load or a wrong sensor can each cause this"
+                .to_string(),
+        );
+        report.find(
+            HEAT,
+            severity,
+            format!("{name} {label}: the temperature is elevated"),
+            evidence,
+            "Later reads below the thresholds, or an external thermometer that does not agree, \
+             disprove this.",
+        );
+    }
+    if let Some(count) = short.filter(|_| !found) {
+        report.unknown(
+            HEAT,
+            format!("{name}: {count} usable reads, {BASELINE_SAMPLES} are needed for the baseline"),
+        );
+    }
+}
+
+fn reboot(report: &mut Report, track: &Track) {
+    let name = track.name;
+    let intervals: Vec<Interval> = track.intervals().collect();
+    if intervals.is_empty() {
+        report.unknown(REBOOT, format!("{name}: 0 usable intervals, 1 are needed"));
+        return;
+    }
+    let restarts: Vec<&Interval> = intervals.iter().filter(|i| i.rebooted).collect();
+    if restarts.is_empty() {
+        return;
+    }
+    let severity = if restarts.len() >= REPEATED_REBOOTS {
+        Severity::Warn
+    } else {
+        Severity::Info
+    };
+    let skip = restarts.len().saturating_sub(LISTED_REBOOTS);
+    let mut evidence = vec![format!(
+        "{} restarts in {} intervals; threshold: 1 to note, {REPEATED_REBOOTS} to warn",
+        restarts.len(),
+        intervals.len()
+    )];
+    for restart in restarts.iter().skip(skip) {
+        let started = restart.to.uptime_s.map_or_else(
+            || "unknown".to_string(),
+            |up| utc(restart.to.at_ms.saturating_sub(up.saturating_mul(1000))),
+        );
+        evidence.push(format!(
+            "restart between {} and {}, started at {started}",
+            utc(restart.from.at_ms),
+            utc(restart.to.at_ms)
+        ));
+    }
+    evidence.push(span(&intervals));
+    evidence.push("an upgrade or a planned restart looks the same".to_string());
+    report.find(
+        REBOOT,
+        severity,
+        format!("{name}: the device restarted"),
+        evidence,
+        "A record of an upgrade or a planned restart at these times explains them.",
+    );
+}
+
+/// Client and mesh interfaces of one read.
+fn uplinks(shot: &Shot) -> Result<Vec<Option<IfName>>, String> {
+    Ok(radio::radios(shot.device)?
+        .into_iter()
+        .filter(|r| !r.disabled)
+        .flat_map(|r| r.ifaces)
+        .filter(|i| i.mode == "sta" || i.mode == "mesh")
+        .map(|i| i.ifname)
+        .collect())
+}
+
+/// The SNR of each peer in one read. `None` when the driver gives no noise or signal.
+fn peers(shot: &Shot, ifname: &IfName) -> BTreeMap<Mac, Option<i32>> {
+    let level = |row: &Value, name: &str| {
+        let value = i32::try_from(row.get(name)?.as_i64()?).ok()?;
+        (value < 0).then_some(value)
+    };
+    reply(shot.device, &Source::IwinfoAssoc(ifname.clone()))
+        .ok()
+        .and_then(|v| v.get("results")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let mac = Mac::parse(row.get("mac")?.as_str()?).ok()?;
+            let snr = level(row, "signal")
+                .zip(level(row, "noise"))
+                .and_then(|(signal, noise)| signal.checked_sub(noise));
+            Some((mac, snr))
+        })
+        .collect()
+}
+
+fn mesh(report: &mut Report, track: &Track) {
+    let name = track.name;
+    let Some(newest) = track.shots.last() else {
+        return;
+    };
+    let current = match uplinks(newest) {
+        Ok(current) => current,
+        Err(why) => {
+            report.unknown(MESH, format!("{name}: {why}"));
+            return;
+        }
+    };
+    for ifname in current {
+        let Some(ifname) = ifname else {
+            report.unknown(
+                MESH,
+                format!("{name}: a client or mesh interface has no name"),
+            );
+            continue;
+        };
+        let mut samples: BTreeMap<Mac, Vec<(u64, f64)>> = BTreeMap::new();
+        let mut rows = false;
+        for shot in &track.shots {
+            let present =
+                uplinks(shot).is_ok_and(|all| all.iter().any(|i| i.as_ref() == Some(&ifname)));
+            if !present {
+                continue;
+            }
+            for (mac, snr) in peers(shot, &ifname) {
+                rows = true;
+                if let Some(snr) = snr {
+                    let seen = samples.entry(mac).or_default();
+                    seen.push((shot.at_ms, f64::from(snr)));
+                }
+            }
+        }
+        let at = format!("{name} {ifname}");
+        let most = samples.values().map(Vec::len).max().unwrap_or(0);
+        if most < MESH_SAMPLES {
+            let reason = if !rows {
+                format!("{at}: no peer is recorded")
+            } else if most == 0 {
+                format!("{at}: the noise or signal is not reported")
+            } else {
+                format!("{at}: {most} usable reads, {MESH_SAMPLES} are needed")
+            };
+            report.unknown(MESH, reason);
+            continue;
+        }
+        for (mac, seen) in samples {
+            if seen.len() < MESH_SAMPLES {
+                continue;
+            }
+            let Some(median) = series::median(seen.iter().map(|(_, v)| *v)) else {
+                continue;
+            };
+            if median >= MIN_SNR_DB {
+                continue;
+            }
+            let times: Vec<u64> = seen.iter().map(|(at, _)| *at).collect();
+            report.find(
+                MESH,
+                Severity::Warn,
+                format!("{at}: the wireless uplink to {mac} is weak"),
+                vec![
+                    format!("median SNR {median:.1} dB"),
+                    format!("{} reads with signal and noise", seen.len()),
+                    reads(&times),
+                    format!(
+                        "threshold: a median below {MIN_SNR_DB:.0} dB over {MESH_SAMPLES} reads \
+                         or more"
+                    ),
+                    "distance, walls, the antennas, a low transmit power or noise from others can \
+                     each cause this"
+                        .to_string(),
+                ],
+                "A median SNR of 20 dB or more over later reads disproves a lasting weak link.",
+            );
+        }
+    }
+}

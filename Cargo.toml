@@ -1,0 +1,42 @@
+[package]
+name = "wrtscope"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "BSD-3-Clause AND MIT"
+description = "A flight recorder and differential-diagnosis CLI for OpenWrt networks."
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context", "suggestions"] }
+getrandom = "0.3"
+hmac = "0.12"
+http = { version = "1", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+# preserve_order: responses are stored as the device sent them, key order included.
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+thiserror = "2"
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# No redirects, cookies, compression or async runtime. Used only in src/transport.rs.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+zstd = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+rcgen = "0.14"
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,239 @@
+//! `wrtscope diff`, and what `history` shares with it.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use anyhow::{Result, bail};
+use serde::Serialize;
+use serde_json::Value;
+use wrtscope::diff::{Change, WHOLE_PACKAGE, diff};
+use wrtscope::record::Snapshot;
+use wrtscope::store::SnapshotRef;
+use wrtscope::terminal::sanitize;
+use wrtscope::types::{Mac, utc, utc_midnight};
+
+use super::{CLEAN, CONTENT, Ctx, json};
+
+const DAY_MS: u64 = 86_400_000;
+
+/// `YYYY-MM-DD` or `YYYY-MM-DDThh:mm:ssZ`, as the last ms that it names.
+fn absolute(text: &str) -> Option<u64> {
+    let number = |from: usize, to: usize| -> Option<u64> { text.get(from..to)?.parse().ok() };
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let midnight = utc_midnight(year, month, day)?;
+    // The reverse conversion refuses wrong separators and dates such as 30 February.
+    if text.len() == 10 {
+        return (utc(midnight) == format!("{text}T00:00:00Z")).then_some(midnight);
+    }
+    let ms =
+        midnight + number(11, 13)? * 3_600_000 + number(14, 16)? * 60_000 + number(17, 19)? * 1000;
+    (utc(ms) == text).then_some(ms + 999)
+}
+
+/// The time that `--since WHEN` means. A relative time counts back from `newest`.
+pub(super) fn cutoff(when: &str, newest: u64) -> Result<u64> {
+    let relative = || {
+        let unit = match when.chars().last()? {
+            'm' => 60_000,
+            'h' => 3_600_000,
+            'd' => DAY_MS,
+            _ => return None,
+        };
+        let digits = when.get(..when.len() - 1)?;
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let count: u64 = digits.parse().ok()?;
+        Some(newest.saturating_sub(count.saturating_mul(unit)))
+    };
+    match relative().or_else(|| absolute(when)) {
+        Some(ms) => Ok(ms),
+        None => bail!(
+            "cannot read the time {when:?}: use <n>m, <n>h, <n>d, YYYY-MM-DD or \
+             YYYY-MM-DDThh:mm:ssZ"
+        ),
+    }
+}
+
+/// `--device`: the name, and the MACs that had it, so that a rename does not hide data.
+pub(super) struct Only<'a> {
+    name: &'a str,
+    ids: BTreeSet<Mac>,
+}
+
+impl<'a> Only<'a> {
+    pub(super) fn new(name: &'a str) -> Self {
+        Self {
+            name,
+            ids: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn learn(&mut self, snapshot: &Snapshot) {
+        let named = snapshot.devices.iter().filter(|d| d.name == self.name);
+        self.ids.extend(named.filter_map(|d| d.id.clone()));
+    }
+
+    pub(super) fn knows_an_id(&self) -> bool {
+        !self.ids.is_empty()
+    }
+
+    pub(super) fn keep(&self, snapshot: &mut Snapshot) {
+        snapshot
+            .devices
+            .retain(|d| d.name == self.name || d.id.as_ref().is_some_and(|i| self.ids.contains(i)));
+    }
+}
+
+/// Keyed fingerprints of secrets are never shown.
+pub(super) fn scrub(text: &str) -> String {
+    let mut parts = text.split("hmac:");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push_str("(secret)");
+        out.push_str(part.trim_start_matches(|c: char| c.is_ascii_hexdigit()));
+    }
+    out
+}
+
+fn is_secret(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::String(s)) => s.starts_with("hmac:"),
+        Some(Value::Array(items)) => items.iter().any(|v| is_secret(Some(v))),
+        _ => false,
+    }
+}
+
+fn line(change: &Change) -> String {
+    let address = change.address();
+    let shown = |v: &Option<Value>| v.as_ref().map_or("-".to_string(), Value::to_string);
+    let (from, to) = (change.from.as_ref(), change.to.as_ref());
+    if change.section == WHOLE_PACKAGE {
+        let word = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("-").to_string();
+        return format!("~ {address}: {} -> {}", word(from), word(to));
+    }
+    if change.option.is_none() {
+        return match from {
+            None => format!("+ {address} {}", shown(&change.to)),
+            Some(_) => format!("- {address} {}", shown(&change.from)),
+        };
+    }
+    if is_secret(from) || is_secret(to) {
+        let what = match (from, to) {
+            (None, _) => "set",
+            (_, None) => "removed",
+            _ => "changed",
+        };
+        return format!("~ {address}: (secret {what})");
+    }
+    let (before, after) = (scrub(&shown(&change.from)), scrub(&shown(&change.to)));
+    // A fingerprint inside a string: only the secret part differs.
+    if before == after {
+        format!("~ {address}: (secret changed)")
+    } else {
+        format!("~ {address}: {before} -> {after}")
+    }
+}
+
+/// The changes under one heading for each device.
+pub(super) fn write_changes(out: &mut String, changes: &[Change]) -> Result<()> {
+    let mut device = None;
+    for change in changes {
+        if device != Some(&change.device) {
+            writeln!(out, "{}:", sanitize(&change.device))?;
+            device = Some(&change.device);
+        }
+        writeln!(out, "  {}", sanitize(&scrub(&line(change))))?;
+    }
+    Ok(())
+}
+
+pub(super) fn write_note(out: &mut String, note: &str) -> Result<()> {
+    writeln!(out, "note: {}", sanitize(&scrub(note)))?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct Output {
+    from: String,
+    to: String,
+    changes: Vec<Change>,
+    notes: Vec<String>,
+}
+
+pub(super) fn run(
+    ctx: &Ctx,
+    out: &mut String,
+    since: Option<&str>,
+    device: Option<&str>,
+    as_json: bool,
+) -> Result<u8> {
+    let (store, list) = ctx.snapshots()?;
+    let [earlier @ .., newest] = list.as_slice() else {
+        bail!("no snapshot is recorded");
+    };
+    let (Some(first), Some(previous)) = (earlier.first(), earlier.last()) else {
+        bail!("only one snapshot is recorded, two are needed");
+    };
+    let mut note = None;
+    let base: &SnapshotRef = match since {
+        None => previous,
+        Some(when) => {
+            let cutoff = cutoff(when, newest.taken_ms)?;
+            if cutoff >= newest.taken_ms {
+                note = Some(format!(
+                    "{when} is not before the newest snapshot: the one before it is used"
+                ));
+            }
+            match earlier.iter().rfind(|r| r.taken_ms <= cutoff) {
+                Some(found) => found,
+                None => {
+                    note = Some(format!(
+                        "no snapshot is at or before {when}: the oldest one is used"
+                    ));
+                    first
+                }
+            }
+        }
+    };
+    let load = |reference: &SnapshotRef| {
+        ctx.step(&format!("loading {}", reference.path.display()));
+        store.load(reference)
+    };
+    let (mut old, mut new) = (load(base)?, load(newest)?);
+    if let Some(name) = device {
+        let mut only = Only::new(name);
+        only.learn(&old);
+        only.learn(&new);
+        only.keep(&mut old);
+        only.keep(&mut new);
+        if old.devices.is_empty() && new.devices.is_empty() {
+            bail!("no device {name:?} is in these snapshots");
+        }
+    }
+    let mut result = diff(&old, &new);
+    result.notes.extend(note);
+    let changed = !result.changes.is_empty();
+    if as_json {
+        json(
+            out,
+            &Output {
+                from: utc(old.taken_ms),
+                to: utc(new.taken_ms),
+                changes: result.changes,
+                notes: result.notes,
+            },
+        )?;
+    } else {
+        writeln!(out, "older snapshot: {}", utc(old.taken_ms))?;
+        writeln!(out, "newer snapshot: {}", utc(new.taken_ms))?;
+        write_changes(out, &result.changes)?;
+        if !changed {
+            writeln!(out, "no changes")?;
+        }
+        for note in &result.notes {
+            write_note(out, note)?;
+        }
+    }
+    Ok(if changed { CONTENT } else { CLEAN })
+}

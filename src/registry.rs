@@ -1,0 +1,449 @@
+//! The closed list of read calls that wrtscope can send. Nothing else can be expressed.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Map, Value, json};
+
+use crate::types::IfName;
+
+/// UCI packages that are collected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UciPackage {
+    Wireless,
+    Network,
+    System,
+    Dhcp,
+    Firewall,
+    Usteer,
+    Dawn,
+    Mwan3,
+    Sqm,
+    WifiSchedule,
+}
+
+impl UciPackage {
+    const ALL: [Self; 10] = [
+        Self::Wireless,
+        Self::Network,
+        Self::System,
+        Self::Dhcp,
+        Self::Firewall,
+        Self::Usteer,
+        Self::Dawn,
+        Self::Mwan3,
+        Self::Sqm,
+        Self::WifiSchedule,
+    ];
+
+    fn config(self) -> &'static str {
+        match self {
+            Self::Wireless => "wireless",
+            Self::Network => "network",
+            Self::System => "system",
+            Self::Dhcp => "dhcp",
+            Self::Firewall => "firewall",
+            Self::Usteer => "usteer",
+            Self::Dawn => "dawn",
+            Self::Mwan3 => "mwan3",
+            Self::Sqm => "sqm",
+            Self::WifiSchedule => "wifi_schedule",
+        }
+    }
+}
+
+/// Number of a thermal zone or hwmon device. No other number can be expressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SensorIndex {
+    S0,
+    S1,
+    S2,
+    S3,
+}
+
+impl SensorIndex {
+    pub const ALL: [Self; 4] = [Self::S0, Self::S1, Self::S2, Self::S3];
+}
+
+/// Wired ports whose link changes are counted. No other name can be expressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NetPort {
+    Eth0,
+    Eth1,
+    Wan,
+    Lan1,
+    Lan2,
+    Lan3,
+    Lan4,
+}
+
+impl NetPort {
+    pub const ALL: [Self; 7] = [
+        Self::Eth0,
+        Self::Eth1,
+        Self::Wan,
+        Self::Lan1,
+        Self::Lan2,
+        Self::Lan3,
+        Self::Lan4,
+    ];
+
+    /// The port name, as in `network.device.status`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eth0 => "eth0",
+            Self::Eth1 => "eth1",
+            Self::Wan => "wan",
+            Self::Lan1 => "lan1",
+            Self::Lan2 => "lan2",
+            Self::Lan3 => "lan3",
+            Self::Lan4 => "lan4",
+        }
+    }
+}
+
+/// Exact file paths that are read. No path is ever built from input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProcFile {
+    /// `/proc/stat`
+    Stat,
+    /// `/sys/class/thermal/thermal_zone<n>/temp`
+    ThermalTemp(SensorIndex),
+    /// `/sys/class/thermal/thermal_zone<n>/type`
+    ThermalType(SensorIndex),
+    /// `/sys/class/hwmon/hwmon<n>/temp1_input`
+    HwmonTemp(SensorIndex),
+    /// `/sys/class/hwmon/hwmon<n>/name`
+    HwmonName(SensorIndex),
+    /// `/sys/class/net/<port>/carrier_changes`
+    CarrierChanges(NetPort),
+}
+
+macro_rules! sensor_paths {
+    ($i:expr, $before:literal, $after:literal) => {
+        [
+            concat!($before, "0", $after),
+            concat!($before, "1", $after),
+            concat!($before, "2", $after),
+            concat!($before, "3", $after),
+        ][$i as usize]
+    };
+}
+
+impl ProcFile {
+    #[must_use]
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Stat => "/proc/stat",
+            Self::ThermalTemp(i) => sensor_paths!(i, "/sys/class/thermal/thermal_zone", "/temp"),
+            Self::ThermalType(i) => sensor_paths!(i, "/sys/class/thermal/thermal_zone", "/type"),
+            Self::HwmonTemp(i) => sensor_paths!(i, "/sys/class/hwmon/hwmon", "/temp1_input"),
+            Self::HwmonName(i) => sensor_paths!(i, "/sys/class/hwmon/hwmon", "/name"),
+            Self::CarrierChanges(port) => match port {
+                NetPort::Eth0 => "/sys/class/net/eth0/carrier_changes",
+                NetPort::Eth1 => "/sys/class/net/eth1/carrier_changes",
+                NetPort::Wan => "/sys/class/net/wan/carrier_changes",
+                NetPort::Lan1 => "/sys/class/net/lan1/carrier_changes",
+                NetPort::Lan2 => "/sys/class/net/lan2/carrier_changes",
+                NetPort::Lan3 => "/sys/class/net/lan3/carrier_changes",
+                NetPort::Lan4 => "/sys/class/net/lan4/carrier_changes",
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Source {
+    SystemBoard,
+    SystemInfo,
+    UciConfigs,
+    Uci(UciPackage),
+    WirelessStatus,
+    DeviceStatus,
+    InterfaceDump,
+    SwitchPorts,
+    File(ProcFile),
+    DawnHearingMap,
+    DawnNetwork,
+    UsteerClients,
+    IwinfoInfo(IfName),
+    IwinfoAssoc(IfName),
+    IwinfoSurvey(IfName),
+    IwinfoTxPower(IfName),
+    HostapdStatus(IfName),
+    HostapdClients(IfName),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UbusCall {
+    pub object: String,
+    pub method: &'static str,
+    /// Always a JSON object.
+    pub args: Value,
+}
+
+impl Source {
+    /// The ubus call for this source.
+    #[must_use]
+    pub fn call(&self) -> UbusCall {
+        let (object, method, args) = match self {
+            Self::SystemBoard => ("system".into(), "board", json!({})),
+            Self::SystemInfo => ("system".into(), "info", json!({})),
+            Self::UciConfigs => ("uci".into(), "configs", json!({})),
+            Self::Uci(p) => ("uci".into(), "get", json!({ "config": p.config() })),
+            Self::WirelessStatus => ("network.wireless".into(), "status", json!({})),
+            Self::DeviceStatus => ("network.device".into(), "status", json!({})),
+            Self::InterfaceDump => ("network.interface".into(), "dump", json!({})),
+            Self::SwitchPorts => (
+                "luci".into(),
+                "getSwconfigPortState",
+                json!({ "switch": "switch0" }),
+            ),
+            Self::File(f) => ("file".into(), "read", json!({ "path": f.path() })),
+            Self::DawnHearingMap => ("dawn".into(), "get_hearing_map", json!({})),
+            Self::DawnNetwork => ("dawn".into(), "get_network", json!({})),
+            Self::UsteerClients => ("usteer".into(), "get_clients", json!({})),
+            Self::IwinfoInfo(i) => iwinfo("info", i),
+            Self::IwinfoAssoc(i) => iwinfo("assoclist", i),
+            Self::IwinfoSurvey(i) => iwinfo("survey", i),
+            Self::IwinfoTxPower(i) => iwinfo("txpowerlist", i),
+            Self::HostapdStatus(i) => (format!("hostapd.{i}"), "get_status", json!({})),
+            Self::HostapdClients(i) => (format!("hostapd.{i}"), "get_clients", json!({})),
+        };
+        UbusCall {
+            object,
+            method,
+            args,
+        }
+    }
+
+    /// Stable name used in snapshots, e.g. `system.board`, `uci.wireless`,
+    /// `file:/proc/stat`, `iwinfo.survey:phy0-ap0`, `hostapd.get_status:phy0-ap0`.
+    #[must_use]
+    pub fn name(&self) -> String {
+        match self {
+            Self::Uci(p) => format!("uci.{}", p.config()),
+            Self::File(f) => format!("file:{}", f.path()),
+            Self::IwinfoInfo(i)
+            | Self::IwinfoAssoc(i)
+            | Self::IwinfoSurvey(i)
+            | Self::IwinfoTxPower(i) => format!("iwinfo.{}:{i}", self.call().method),
+            Self::HostapdStatus(i) | Self::HostapdClients(i) => {
+                format!("hostapd.{}:{i}", self.call().method)
+            }
+            _ => {
+                let call = self.call();
+                format!("{}.{}", call.object, call.method)
+            }
+        }
+    }
+}
+
+fn iwinfo(method: &'static str, ifname: &IfName) -> (String, &'static str, Value) {
+    (
+        "iwinfo".into(),
+        method,
+        json!({ "device": ifname.as_str() }),
+    )
+}
+
+/// Sources fetched from every device. `SystemInfo` comes first, because the clock skew is
+/// measured there.
+#[must_use]
+pub fn device_plan() -> Vec<Source> {
+    let mut plan = vec![Source::SystemInfo, Source::SystemBoard, Source::UciConfigs];
+    plan.extend(UciPackage::ALL.map(Source::Uci));
+    plan.extend([
+        Source::WirelessStatus,
+        Source::DeviceStatus,
+        Source::InterfaceDump,
+        Source::SwitchPorts,
+        Source::File(ProcFile::Stat),
+    ]);
+    for i in SensorIndex::ALL {
+        plan.extend(
+            [
+                ProcFile::ThermalTemp(i),
+                ProcFile::ThermalType(i),
+                ProcFile::HwmonTemp(i),
+                ProcFile::HwmonName(i),
+            ]
+            .map(Source::File),
+        );
+    }
+    plan.extend(NetPort::ALL.map(|p| Source::File(ProcFile::CarrierChanges(p))));
+    plan.extend([
+        Source::DawnHearingMap,
+        Source::DawnNetwork,
+        Source::UsteerClients,
+    ]);
+    plan
+}
+
+/// Sources fetched for each wireless interface found in `WirelessStatus`.
+#[must_use]
+pub fn interface_plan(ifname: &IfName) -> Vec<Source> {
+    let i = || ifname.clone();
+    vec![
+        Source::IwinfoInfo(i()),
+        Source::IwinfoAssoc(i()),
+        Source::IwinfoSurvey(i()),
+        Source::IwinfoTxPower(i()),
+        Source::HostapdStatus(i()),
+        Source::HostapdClients(i()),
+    ]
+}
+
+/// Contents of `/usr/share/rpcd/acl.d/wrtscope.json`, built from the sources above. It has
+/// one `wrtscope` group with a `read` part and no `write` part.
+#[must_use]
+pub fn acl() -> Value {
+    let mut plan = device_plan();
+    // Stands for every interface: its hostapd object becomes `hostapd.*` below.
+    if let Ok(any) = IfName::parse("any") {
+        plan.extend(interface_plan(&any));
+    }
+
+    let mut ubus: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    let mut uci = Vec::new();
+    let mut file = Map::new();
+    ubus.entry("session".into())
+        .or_default()
+        .extend(["access", "destroy"]);
+    for source in &plan {
+        let mut call = source.call();
+        match source {
+            Source::Uci(p) => uci.push(p.config()),
+            Source::File(f) => {
+                file.insert(f.path().into(), json!(["read"]));
+            }
+            Source::HostapdStatus(_) | Source::HostapdClients(_) => {
+                call.object = "hostapd.*".into();
+            }
+            _ => {}
+        }
+        ubus.entry(call.object).or_default().insert(call.method);
+    }
+
+    json!({
+        "wrtscope": {
+            "description": "Read-only access for wrtscope",
+            "read": { "ubus": ubus, "uci": uci, "file": file },
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_sources() -> Vec<Source> {
+        let mut plan = device_plan();
+        if let Ok(i) = IfName::parse("phy0-ap0") {
+            plan.extend(interface_plan(&i));
+        }
+        plan
+    }
+
+    fn acl_object(object: &str) -> String {
+        if object.starts_with("hostapd.") {
+            "hostapd.*".into()
+        } else {
+            object.into()
+        }
+    }
+
+    #[test]
+    fn plans_start_with_system_info_and_names_are_unique() {
+        let plan = all_sources();
+        assert_eq!(plan.len(), device_plan().len() + 6);
+        assert_eq!(plan[0], Source::SystemInfo);
+        let names: BTreeSet<String> = plan.iter().map(Source::name).collect();
+        assert_eq!(names.len(), plan.len());
+        for n in [
+            "system.board",
+            "uci.wireless",
+            "uci.wifi_schedule",
+            "file:/proc/stat",
+            "file:/sys/class/hwmon/hwmon3/temp1_input",
+            "iwinfo.survey:phy0-ap0",
+            "hostapd.get_status:phy0-ap0",
+            "network.wireless.status",
+        ] {
+            assert!(names.contains(n), "{n}");
+        }
+        assert!(plan.iter().all(|s| s.call().args.is_object()));
+    }
+
+    #[test]
+    fn acl_matches_the_plans_exactly() {
+        let acl = acl();
+        assert_eq!(acl.as_object().map(Map::len), Some(1));
+        let group = &acl["wrtscope"];
+        assert!(group.get("write").is_none());
+        let read = &group["read"];
+        let keys: Vec<&String> = read.as_object().into_iter().flat_map(Map::keys).collect();
+        assert_eq!(keys, ["ubus", "uci", "file"]);
+
+        let mut granted = BTreeSet::new();
+        for (object, methods) in read["ubus"].as_object().into_iter().flatten() {
+            for m in methods.as_array().into_iter().flatten() {
+                granted.insert(format!("ubus {object} {}", m.as_str().unwrap_or("")));
+            }
+        }
+        for p in read["uci"].as_array().into_iter().flatten() {
+            granted.insert(format!("uci {}", p.as_str().unwrap_or("")));
+        }
+        for (path, perms) in read["file"].as_object().into_iter().flatten() {
+            assert_eq!(perms, &json!(["read"]));
+            granted.insert(format!("file {path}"));
+        }
+
+        let mut needed: BTreeSet<String> = ["access", "destroy"]
+            .map(|m| format!("ubus session {m}"))
+            .into();
+        for s in all_sources() {
+            let c = s.call();
+            needed.insert(format!("ubus {} {}", acl_object(&c.object), c.method));
+            if let Some(p) = c.args.get("config").and_then(Value::as_str) {
+                needed.insert(format!("uci {p}"));
+            }
+            if let Some(p) = c.args.get("path").and_then(Value::as_str) {
+                needed.insert(format!("file {p}"));
+            }
+        }
+        assert_eq!(granted, needed);
+    }
+
+    #[test]
+    fn acl_has_no_write_method() {
+        let forbidden = [
+            "set",
+            "commit",
+            "apply",
+            "delete",
+            "add",
+            "write",
+            "exec",
+            "reboot",
+            "del_client",
+            "switch_chan",
+            "add_mac",
+            "reload_config",
+            "up",
+            "down",
+            "kick",
+            "sendframe",
+            "manage",
+        ];
+        for (_, methods) in acl()["wrtscope"]["read"]["ubus"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            for m in methods.as_array().into_iter().flatten() {
+                assert!(!forbidden.contains(&m.as_str().unwrap_or("")), "{m}");
+            }
+        }
+    }
+}

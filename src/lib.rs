@@ -1,0 +1,27 @@
+//! wrtscope records an OpenWrt network and diagnoses it. Design: `docs/OPENWRT.md`.
+//!
+//! Data flows one way: `transport` -> `fingerprint` -> `store` -> pure analysis (`check`, `diff`).
+//! Only `transport` opens a connection, and it can send only what `registry` lists.
+
+pub mod check;
+pub mod collect;
+pub mod diff;
+pub mod fingerprint;
+pub mod inventory;
+pub mod ports;
+pub mod radio;
+pub mod record;
+pub mod registry;
+pub mod series;
+pub mod store;
+pub mod terminal;
+pub mod transport;
+pub mod types;
+pub mod uci;
+
+/// Version and git revision of this binary, stored in every snapshot.
+#[must_use]
+pub fn collector_id() -> String {
+    let rev = option_env!("WRTSCOPE_GIT_REV").unwrap_or("unknown");
+    format!("{}+g{rev}", env!("CARGO_PKG_VERSION"))
+}

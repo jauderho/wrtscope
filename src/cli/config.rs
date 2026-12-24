@@ -1,0 +1,92 @@
+//! `wrtscope config`.
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt;
+
+use anyhow::{Context, Result};
+use clap::Subcommand;
+use wrtscope::registry;
+use wrtscope::terminal::sanitize;
+
+use super::{CLEAN, Ctx};
+
+#[derive(Subcommand)]
+pub(super) enum ConfigCommand {
+    /// Print the path of the config file
+    Path,
+    /// Write a commented starter config file
+    Init,
+    /// Print the read-only rpcd ACL and login to install on each device
+    Acl {
+        /// Print only the ACL JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+const STARTER: &str = r#"# wrtscope config. Passwords do not go here: set WRTSCOPE_PASSWORD or
+# WRTSCOPE_PASSWORD_<NAME> (for "ap-office": WRTSCOPE_PASSWORD_AP_OFFICE).
+
+site = "home"
+# data_dir = "/path"        # default: $XDG_DATA_HOME/wrtscope or ~/.local/share/wrtscope
+# timeout_s = 10            # 1 to 120
+
+# Add one block for each device.
+# [[device]]
+# name = "ap-office"
+# url = "https://192.0.2.2"
+# role = "ap"               # router | ap | switch
+# username = "wrtscope"
+# uplink_port = "wan"
+# tls_pin = "sha256:<64 hex digits>"   # for a self-signed certificate
+# tls_insecure = false      # no certificate check
+# allow_http = false
+"#;
+
+const LOGIN_STEPS: &str = r"Add to /etc/config/rpcd (there is no write list):
+
+config login
+	option username 'wrtscope'
+	option password '$p$wrtscope'
+	list read 'wrtscope'
+
+Manual steps on each device. wrtscope does not install any of them.
+1. Install uhttpd-mod-ubus if it is missing.
+2. Put the JSON above in /usr/share/rpcd/acl.d/wrtscope.json.
+3. Add the login section to /etc/config/rpcd.
+4. Set the password. '$p$wrtscope' uses the password of a system user named wrtscope.
+   To have no system user, replace it with the hash that `uhttpd -m <password>` prints.
+5. Run: /etc/init.d/rpcd restart
+";
+
+pub(super) fn run(ctx: &Ctx, out: &mut String, command: &ConfigCommand) -> Result<u8> {
+    match command {
+        ConfigCommand::Path => {
+            let path = ctx.config_path()?;
+            writeln!(out, "{}", sanitize(&path.display().to_string()))?;
+        }
+        ConfigCommand::Init => {
+            let path = ctx.config_path()?;
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("cannot create {}", parent.display()))?;
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut file| file.write_all(STARTER.as_bytes()))
+                .with_context(|| format!("cannot create {}", path.display()))?;
+            writeln!(out, "wrote {}", sanitize(&path.display().to_string()))?;
+        }
+        ConfigCommand::Acl { json } => {
+            writeln!(out, "{}", serde_json::to_string_pretty(&registry::acl())?)?;
+            if !json {
+                write!(out, "\n{LOGIN_STEPS}")?;
+            }
+        }
+    }
+    Ok(CLEAN)
+}

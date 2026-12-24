@@ -1,0 +1,625 @@
+//! Transport against a mock ubus server on 127.0.0.1.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey as ServerKey;
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use wrtscope::record::FetchOutcome;
+use wrtscope::registry::Source;
+use wrtscope::transport::{
+    ConnectError, DeviceAccess, Fetcher, MAX_RESPONSE_BYTES, Session, TlsPolicy, parse_base_url,
+};
+
+const SID: &str = "0123456789abcdef0123456789abcdef";
+const PASSWORD: &str = "hunter2-very-secret";
+
+/// What the mock does with one request.
+enum Action {
+    /// JSON body; `$ID` becomes the request id.
+    Json(String),
+    /// Bytes written as they are, then the connection closes.
+    Raw(Vec<u8>),
+    /// Headers and a body that never ends.
+    Flood {
+        chunked: bool,
+    },
+    Hang,
+}
+
+#[derive(Default)]
+struct Seen {
+    requests: Mutex<Vec<Value>>,
+    flooded: AtomicUsize,
+    flood_ended: AtomicBool,
+}
+
+impl Seen {
+    fn count(&self, method: &str) -> usize {
+        let requests = self.requests.lock().unwrap();
+        requests.iter().filter(|r| r["params"][2] == method).count()
+    }
+}
+
+struct Mock {
+    url: String,
+    seen: Arc<Seen>,
+}
+
+type Handler = Arc<dyn Fn(&Value) -> Action + Send + Sync>;
+
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
+fn serve(tls: Option<Arc<ServerConfig>>, handler: Handler) -> Mock {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let seen = Arc::new(Seen::default());
+    let shared = seen.clone();
+    thread::spawn(move || {
+        for tcp in listener.incoming() {
+            let tcp: TcpStream = tcp.unwrap();
+            let (tls, handler, seen) = (tls.clone(), handler.clone(), shared.clone());
+            thread::spawn(move || {
+                let stream: Box<dyn Stream> = match tls {
+                    Some(c) => Box::new(StreamOwned::new(ServerConnection::new(c).unwrap(), tcp)),
+                    None => Box::new(tcp),
+                };
+                connection(stream, &handler, &seen);
+            });
+        }
+    });
+    Mock {
+        url: format!("{scheme}://127.0.0.1:{port}"),
+        seen,
+    }
+}
+
+fn connection(stream: Box<dyn Stream>, handler: &Handler, seen: &Seen) {
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        seen.requests.lock().unwrap().push(request.clone());
+        let out = reader.get_mut();
+        match handler(&request) {
+            Action::Json(body) => {
+                let body = body.replace("$ID", &request["id"].to_string());
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+                if out.write_all(format!("{head}{body}").as_bytes()).is_err() {
+                    return;
+                }
+                let _ = out.flush();
+            }
+            Action::Raw(bytes) => {
+                let _ = out.write_all(&bytes);
+                let _ = out.flush();
+                return;
+            }
+            Action::Flood { chunked } => {
+                let head = if chunked {
+                    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_string()
+                } else {
+                    format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", u32::MAX)
+                };
+                let _ = out.write_all(head.as_bytes());
+                let block = vec![b' '; 65536];
+                loop {
+                    let ok = if chunked {
+                        out.write_all(b"10000\r\n")
+                            .and_then(|()| out.write_all(&block))
+                            .and_then(|()| out.write_all(b"\r\n"))
+                    } else {
+                        out.write_all(&block)
+                    };
+                    if ok.is_err() || out.flush().is_err() {
+                        seen.flood_ended.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    seen.flooded.fetch_add(block.len(), Ordering::SeqCst);
+                }
+            }
+            Action::Hang => {
+                thread::sleep(Duration::from_secs(20));
+                return;
+            }
+        }
+    }
+}
+
+fn result(value: Value) -> Action {
+    Action::Json(
+        json!({"jsonrpc": "2.0", "id": "$ID", "result": value})
+            .to_string()
+            .replace("\"$ID\"", "$ID"),
+    )
+}
+
+fn login_ok(acls: Value) -> Action {
+    result(json!([0, {"ubus_rpc_session": SID, "acls": acls}]))
+}
+
+/// Logs in and destroys normally; every other call gets `other()`.
+fn device(other: impl Fn() -> Action + Send + Sync + 'static) -> Handler {
+    Arc::new(move |r| match r["params"][2].as_str() {
+        Some("login") => login_ok(json!({})),
+        Some("destroy") => result(json!([0])),
+        _ => other(),
+    })
+}
+
+fn access(url: &str, tls: TlsPolicy) -> DeviceAccess {
+    DeviceAccess {
+        url: parse_base_url(url, true).unwrap(),
+        username: "wrtscope".into(),
+        password: PASSWORD.into(),
+        tls,
+        timeout: Duration::from_secs(5),
+    }
+}
+
+fn fetch_once(
+    action: impl Fn() -> Action + Send + Sync + 'static,
+) -> (FetchOutcome, Option<Value>) {
+    let mock = serve(None, device(action));
+    let session = Session::connect(&access(&mock.url, TlsPolicy::Verify)).unwrap();
+    let got = session.fetch(&Source::SystemInfo);
+    assert_eq!(got.record.source, "system.info");
+    assert!(got.record.sent_ms.is_some());
+    (got.record.outcome, got.body)
+}
+
+fn reason(outcome: &FetchOutcome) -> &str {
+    match outcome {
+        FetchOutcome::Failed { reason } => reason,
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+#[test]
+fn login_request_and_reply() {
+    let mock = serve(None, device(|| result(json!([0, {"uptime": 1}]))));
+    let session = Session::connect(&access(&mock.url, TlsPolicy::Verify)).unwrap();
+    let got = session.fetch(&Source::SystemInfo);
+    assert_eq!(got.body, Some(json!({"uptime": 1})));
+    let requests = mock.seen.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests[0]["params"],
+        json!(["0".repeat(32), "session", "login",
+               {"username": "wrtscope", "password": PASSWORD, "timeout": 300}])
+    );
+    assert_eq!(requests[1]["params"], json!([SID, "system", "info", {}]));
+    assert_eq!(requests[1]["method"], "call");
+    let shown = format!("{session:?} {got:?}");
+    assert!(!shown.contains(SID) && !shown.contains(PASSWORD));
+}
+
+#[test]
+fn login_refused_and_bad_replies() {
+    let cases: [(Value, bool); 5] = [
+        (json!([6]), true),
+        (json!([0, {"ubus_rpc_session": "abc", "acls": {}}]), false),
+        (json!([0, {"ubus_rpc_session": "z".repeat(32)}]), false),
+        (json!([0]), false),
+        (json!([9]), false),
+    ];
+    for (reply, refused) in cases {
+        let mock = serve(None, Arc::new(move |_| result(reply.clone())));
+        let a = access(&mock.url, TlsPolicy::Verify);
+        let error = Session::connect(&a).unwrap_err();
+        if refused {
+            assert_eq!(error, ConnectError::LoginRefused);
+        } else {
+            assert!(matches!(error, ConnectError::Unreachable(_)), "{error:?}");
+        }
+        let shown = format!("{a:?} {error:?} {error}");
+        assert!(!shown.contains(PASSWORD));
+        assert_eq!(mock.seen.count("destroy"), 0);
+    }
+}
+
+#[test]
+fn outcome_mapping() {
+    for code in [3, 4, 5] {
+        assert_eq!(
+            fetch_once(move || result(json!([code]))).0,
+            FetchOutcome::Absent
+        );
+    }
+    assert_eq!(fetch_once(|| result(json!([6]))).0, FetchOutcome::Denied);
+    for code in [1, 2, 7, 10] {
+        let (outcome, body) = fetch_once(move || result(json!([code])));
+        assert!(!reason(&outcome).is_empty() && body.is_none());
+    }
+    let rpc = |code: i64| {
+        fetch_once(move || {
+            Action::Json(format!(
+                r#"{{"jsonrpc":"2.0","id":$ID,"error":{{"code":{code},"message":"SECRETBODY"}}}}"#
+            ))
+        })
+        .0
+    };
+    assert_eq!(rpc(-32002), FetchOutcome::Denied);
+    assert_eq!(rpc(-32000), FetchOutcome::Absent);
+    assert!(!reason(&rpc(-32603)).contains("SECRETBODY"));
+    assert_eq!(
+        fetch_once(|| result(json!([0]))),
+        (FetchOutcome::Ok, Some(json!({})))
+    );
+}
+
+#[test]
+fn bad_replies_fail_without_quoting_them() {
+    let bodies = [
+        r#"{"jsonrpc":"2.0","id":99999,"result":[0,{}]}"#,
+        r#"{"jsonrpc":"2.0","id":$ID,"result":[0,{"SECRETBODY"#,
+        r#"{"jsonrpc":"2.0","id":$ID,"result":["SECRETBODY"]}"#,
+        r#"{"jsonrpc":"2.0","id":$ID,"result":[0,"SECRETBODY"]}"#,
+        r#"{"jsonrpc":"2.0","id":$ID}"#,
+        "SECRETBODY",
+    ];
+    for body in bodies {
+        let (outcome, _) = fetch_once(move || Action::Json(body.into()));
+        assert!(!reason(&outcome).contains("SECRETBODY"), "{body}");
+    }
+    let (outcome, _) = fetch_once(|| {
+        Action::Raw(b"HTTP/1.1 500 SECRETBODY\r\ncontent-length: 0\r\n\r\n".to_vec())
+    });
+    assert_eq!(reason(&outcome), "HTTP status 500");
+    let (outcome, _) = fetch_once(|| {
+        Action::Raw(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"id\"".to_vec())
+    });
+    reason(&outcome);
+}
+
+#[test]
+fn redirect_is_not_followed() {
+    let target = serve(None, device(|| result(json!([0]))));
+    let location = format!("{}/ubus", target.url);
+    for status in [302, 307] {
+        let location = location.clone();
+        let (outcome, _) = fetch_once(move || {
+            Action::Raw(
+                format!(
+                    "HTTP/1.1 {status} Found\r\nlocation: {location}\r\ncontent-length: 0\r\n\r\n"
+                )
+                .into_bytes(),
+            )
+        });
+        assert_eq!(reason(&outcome), format!("HTTP status {status}"));
+    }
+    assert!(target.seen.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn oversized_replies_are_refused_early() {
+    for chunked in [false, true] {
+        let mock = serve(None, device(move || Action::Flood { chunked }));
+        let session = Session::connect(&access(&mock.url, TlsPolicy::Verify)).unwrap();
+        let got = session.fetch(&Source::SystemInfo);
+        assert_eq!(reason(&got.record.outcome), "reply is too large");
+        // The flood has no end of its own: it stops only when the client closes.
+        let started = Instant::now();
+        while !mock.seen.flood_ended.load(Ordering::SeqCst) {
+            assert!(started.elapsed() < Duration::from_secs(5), "{chunked}");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Socket buffers alone can hold as much as the limit.
+        let sent = mock.seen.flooded.load(Ordering::SeqCst) as u64;
+        assert!(sent < 4 * MAX_RESPONSE_BYTES, "{chunked} {sent}");
+    }
+}
+
+#[test]
+fn hang_times_out() {
+    let mock = serve(None, device(|| Action::Hang));
+    let mut a = access(&mock.url, TlsPolicy::Verify);
+    a.timeout = Duration::from_millis(500);
+    let session = Session::connect(&a).unwrap();
+    let started = Instant::now();
+    let got = session.fetch(&Source::SystemInfo);
+    assert_eq!(reason(&got.record.outcome), "timed out");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(got.record.elapsed_ms >= 400);
+}
+
+#[test]
+fn session_is_destroyed_exactly_once() {
+    for close in [true, false] {
+        let mock = serve(None, device(|| result(json!([0]))));
+        let session = Session::connect(&access(&mock.url, TlsPolicy::Verify)).unwrap();
+        if close {
+            session.close();
+        } else {
+            drop(session);
+        }
+        assert_eq!(mock.seen.count("destroy"), 1);
+        let requests = mock.seen.requests.lock().unwrap();
+        assert_eq!(requests[1]["params"][0], SID);
+    }
+}
+
+#[test]
+fn drop_ignores_a_dead_device() {
+    let mock = serve(
+        None,
+        Arc::new(|r| match r["params"][2].as_str() {
+            Some("login") => login_ok(json!({})),
+            _ => Action::Hang,
+        }),
+    );
+    let session = Session::connect(&access(&mock.url, TlsPolicy::Verify)).unwrap();
+    let started = Instant::now();
+    drop(session);
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+fn grants(acls: Value) -> Vec<String> {
+    let mock = serve(
+        None,
+        Arc::new(move |r| match r["params"][2].as_str() {
+            Some("login") => login_ok(acls.clone()),
+            _ => result(json!([0])),
+        }),
+    );
+    Session::connect(&access(&mock.url, TlsPolicy::Verify))
+        .unwrap()
+        .write_grants()
+}
+
+#[test]
+fn own_acl_and_session_functions_are_read_only() {
+    let mut ubus = wrtscope::registry::acl()["wrtscope"]["read"]["ubus"].clone();
+    ubus["session"] = json!(["access", "destroy", "login", "get", "list"]);
+    ubus["hostapd.phy0-ap0"] = json!(["get_status", "get_clients"]);
+    assert!(
+        grants(json!({
+            "ubus": ubus,
+            "uci": {"wireless": ["read"]},
+            "file": {"/proc/stat": ["read"]},
+            "access-group": {"wrtscope": ["read"], "unauthenticated": ["read"]},
+        }))
+        .is_empty()
+    );
+}
+
+#[test]
+fn write_grants_are_listed_sorted() {
+    let got = grants(json!({
+        "ubus": {
+            "uci": ["set", "get"],
+            "*": ["get"],
+            "system": ["*", "reboot", "board", "board"],
+            "hostapd.*": ["get_status", "del_client", "*"],
+            "host*": ["get_status"],
+            "session": ["set"],
+        },
+        "uci": {"wireless": ["write", "read"]},
+        "file": {"/etc/x": ["write", "exec", "read"]},
+        "access-group": {"luci": ["write", "read"]},
+        "cgi-io": {"upload": ["write"], "backup": ["read"], "download": ["read"]},
+        "new-scope": {"a": ["read"]},
+        "odd": 1,
+    }));
+    let expected = [
+        "access-group luci write",
+        "cgi-io backup read",
+        "cgi-io upload write",
+        "file /etc/x exec",
+        "file /etc/x write",
+        "new-scope a read",
+        "odd * unreadable",
+        "ubus * get",
+        "ubus host* get_status",
+        "ubus hostapd.* *",
+        "ubus hostapd.* del_client",
+        "ubus session set",
+        "ubus system *",
+        "ubus system reboot",
+        "ubus uci set",
+        "uci wireless write",
+    ];
+    assert_eq!(got, expected);
+    assert_eq!(grants(Value::Null), ["acls * unreadable"]);
+}
+
+#[test]
+fn base_urls() {
+    for (raw, out) in [
+        ("https://192.168.1.1", "https://192.168.1.1/"),
+        ("https://ap.lan:8443/", "https://ap.lan:8443/"),
+        ("https://[fd00::1]", "https://[fd00::1]/"),
+        ("https://[::1]:8443", "https://[::1]:8443/"),
+    ] {
+        assert_eq!(parse_base_url(raw, false).unwrap().to_string(), out);
+    }
+    assert!(parse_base_url("http://ap.lan", false).is_err());
+    assert!(parse_base_url("http://ap.lan", true).is_ok());
+    for raw in [
+        "",
+        "ap.lan",
+        "ftp://ap.lan",
+        "https://",
+        "https://root:hunter2@ap.lan",
+        "https://ap.lan/ubus",
+        "https://ap.lan//",
+        "https://ap.lan?a=1",
+        "https://ap.lan#x",
+        "https://ap.lan:",
+        "https://ap.lan:0",
+        "https://ap.lan:99999",
+        "https://[zz]",
+        "https://a b",
+    ] {
+        let error = parse_base_url(raw, true).unwrap_err();
+        assert!(!error.contains("hunter2"), "{raw}");
+    }
+}
+
+#[test]
+fn ipv6_host_connects() {
+    // Skip where the host has no IPv6 loopback.
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        return;
+    };
+    let url = format!("https://[::1]:{}", listener.local_addr().unwrap().port());
+    let config = server(&identity(), None);
+    let handler = device(|| result(json!([0])));
+    thread::spawn(move || {
+        for tcp in listener.incoming() {
+            let tls = ServerConnection::new(config.clone()).unwrap();
+            let stream = StreamOwned::new(tls, tcp.unwrap());
+            connection(Box::new(stream), &handler, &Seen::default());
+        }
+    });
+    let pin = pin_of(&identity_cert());
+    Session::connect(&access(&url, TlsPolicy::Pin(pin))).unwrap();
+}
+
+// TLS
+
+type Identity = CertifiedKey<KeyPair>;
+
+/// One certificate for the whole test run, so that a pin can be computed up front.
+fn identity_cert() -> CertificateDer<'static> {
+    identity().cert.der().clone()
+}
+
+fn identity() -> Arc<Identity> {
+    static ID: std::sync::OnceLock<Arc<Identity>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| Arc::new(generate_simple_self_signed(vec!["router.invalid".into()]).unwrap()))
+        .clone()
+}
+
+fn pin_of(cert: &CertificateDer<'_>) -> [u8; 32] {
+    Sha256::digest(cert.as_ref()).into()
+}
+
+#[derive(Debug)]
+struct Fixed(Arc<ServerKey>);
+
+impl ResolvesServerCert for Fixed {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<ServerKey>> {
+        Some(self.0.clone())
+    }
+}
+
+/// Serves `id`'s certificate, signing with `signer` if given.
+fn server(id: &Identity, signer: Option<&KeyPair>) -> Arc<ServerConfig> {
+    server_with(id, signer, rustls::ALL_VERSIONS)
+}
+
+fn server_with(
+    id: &Identity,
+    signer: Option<&KeyPair>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Arc<ServerConfig> {
+    let key = signer.unwrap_or(&id.signing_key);
+    let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+    let signing = aws_lc_rs::sign::any_supported_type(&key).unwrap();
+    // `ServerKey::new` does not check that the key belongs to the certificate.
+    let certified = ServerKey::new(vec![id.cert.der().clone()], signing);
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(Fixed(Arc::new(certified))));
+    Arc::new(config)
+}
+
+#[test]
+fn correct_pin_and_insecure_are_accepted() {
+    let pin = pin_of(&identity_cert());
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        let config = server_with(&identity(), None, &[version]);
+        let mock = serve(
+            Some(config),
+            device(|| result(json!([0, {"a": "x".repeat(100_000)}]))),
+        );
+        for policy in [TlsPolicy::Pin(pin), TlsPolicy::Insecure] {
+            let session = Session::connect(&access(&mock.url, policy)).unwrap();
+            for _ in 0..3 {
+                assert_eq!(
+                    session.fetch(&Source::SystemInfo).record.outcome,
+                    FetchOutcome::Ok
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wrong_pin_is_refused_with_the_fingerprint() {
+    let mock = serve(
+        Some(server(&identity(), None)),
+        device(|| result(json!([0]))),
+    );
+    let mut pin = pin_of(&identity_cert());
+    let hex: String = pin.iter().map(|b| format!("{b:02x}")).collect();
+    pin[31] ^= 1;
+    let error = Session::connect(&access(&mock.url, TlsPolicy::Pin(pin))).unwrap_err();
+    let ConnectError::Certificate(why) = &error else {
+        panic!("{error:?}");
+    };
+    assert!(why.contains(&hex), "{why}");
+    assert!(mock.seen.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn pinned_certificate_with_another_private_key_is_refused() {
+    let other = KeyPair::generate().unwrap();
+    let pin = pin_of(&identity_cert());
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        let config = server_with(&identity(), Some(&other), &[version]);
+        let mock = serve(Some(config), device(|| result(json!([0]))));
+        let error = Session::connect(&access(&mock.url, TlsPolicy::Pin(pin))).unwrap_err();
+        assert_eq!(error, ConnectError::Certificate("bad signature".into()));
+        assert!(mock.seen.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn self_signed_is_refused_under_verify() {
+    let mock = serve(
+        Some(server(&identity(), None)),
+        device(|| result(json!([0]))),
+    );
+    let error = Session::connect(&access(&mock.url, TlsPolicy::Verify)).unwrap_err();
+    assert!(matches!(error, ConnectError::Certificate(_)), "{error:?}");
+    assert!(mock.seen.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn pin_over_plain_http_is_refused() {
+    let mock = serve(None, device(|| result(json!([0]))));
+    let error = Session::connect(&access(&mock.url, TlsPolicy::Pin([0; 32]))).unwrap_err();
+    assert!(matches!(error, ConnectError::Unreachable(_)));
+    assert!(mock.seen.requests.lock().unwrap().is_empty());
+}
