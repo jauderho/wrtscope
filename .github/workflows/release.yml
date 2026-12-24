@@ -1,0 +1,144 @@
+name: Release
+
+# A tag such as v0.1.0 makes a draft release. A person publishes it.
+# A manual run builds and tests the archives, and makes no release.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that this can be released
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "v${version}" ]]; then
+            echo "::error::the tag is ${GITHUB_REF_NAME}, and Cargo.toml has version ${version}"
+            exit 1
+          fi
+          if [[ -e tools/dev_ssh_bridge.py ]]; then
+            echo "::error::remove the temporary SSH bridge before a release"
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install # version and components: rust-toolchain.toml
+
+      - name: Install uv
+        run: pipx install uv
+
+      - name: Run gate
+        run: ./tools/gate.sh
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: gate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the musl compiler and kernel headers
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools linux-libc-dev
+          # aws-lc needs the kernel headers, and musl-gcc does not look where Ubuntu has
+          # them. Link only those, so that no glibc header is used.
+          arch="$(uname -m)"
+          musl="/usr/include/${arch}-linux-musl"
+          sudo ln -snf "/usr/include/${arch}-linux-gnu/asm" "${musl}/asm"
+          sudo ln -snf /usr/include/asm-generic "${musl}/asm-generic"
+          sudo ln -snf /usr/include/linux "${musl}/linux"
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install # version: rust-toolchain.toml
+          rustup target add "${TARGET}"
+
+      - name: Install uv
+        run: pipx install uv
+
+      - name: Build, test and pack
+        run: ./tools/package.sh --target "${TARGET}" --verbose
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: target/package/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Sign, and make a draft release
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # make the release
+      id-token: write # sign with the identity of this workflow
+      attestations: write # store the signatures
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Download the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: archives
+          merge-multiple: true
+
+      - name: Write the checksums
+        working-directory: archives
+        run: |
+          set -euo pipefail
+          count="$(find . -name "wrtscope-${TAG}-*.tar.gz" -size +0 | wc -l)"
+          if [[ "${count}" -ne 4 ]]; then
+            echo "::error::4 archives are needed, and ${count} are here"
+            exit 1
+          fi
+          sha256sum -- *.tar.gz | tee SHA256SUMS
+
+      - name: Sign the archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            archives/*.tar.gz
+            archives/SHA256SUMS
+
+      - name: Make a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "${TAG}" --draft --verify-tag --generate-notes archives/*
