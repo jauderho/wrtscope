@@ -1,0 +1,170 @@
+//! Rule 16: strong networks of others on the frequencies of our radios.
+
+use super::capacity::{air_line, measured};
+use super::clients::NOT_SELF_PERCENT;
+use super::governance::air_unknown;
+use super::{Node, Report, Severity};
+use crate::neighbors::{MAX_SCAN_AGE_MS, Neighbor, bssid, meets, neighbor, own_bssids, scan};
+use crate::radio::{Air, Radio};
+use crate::record::Snapshot;
+use crate::series::Track;
+use crate::types::{IfName, Mac, utc};
+
+pub(super) const STRONG: &str = "capacity.neighbor_cci_strong";
+
+/// From this level a network of others counts as strong. Also the weak end of a good link.
+const STRONG_DBM: i64 = -72;
+/// Networks that the evidence names.
+const NAMED: usize = 3;
+
+/// An own AP interface that can be on air has no known BSSID.
+fn own_bssid_unknown(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| {
+        let Ok(radios) = &node.radios else {
+            return true;
+        };
+        radios
+            .iter()
+            .filter(|r| !r.disabled)
+            .flat_map(|r| &r.ifaces)
+            .filter(|i| i.mode == "ap" && matches!(i.air, Air::On | Air::Unknown(_)))
+            .any(|i| {
+                i.ifname
+                    .as_ref()
+                    .and_then(|name| bssid(node.device, name))
+                    .is_none()
+            })
+    })
+}
+
+/// Why the radio cannot be judged at all.
+fn unfit(radio: &Radio) -> Option<&'static str> {
+    if radio.follows_another() {
+        Some("not scanned, because a scan breaks its uplink")
+    } else if air_unknown(radio) {
+        Some("the on-air state is not known")
+    } else if !radio.on_air() {
+        Some("the radio is not on air")
+    } else if radio.operating.spans.is_empty() || radio.operating.band.is_none() {
+        Some("the occupied frequencies are not known")
+    } else {
+        None
+    }
+}
+
+struct Site<'a> {
+    own: Vec<Mac>,
+    own_unknown: bool,
+    tracks: &'a [Track<'a>],
+    scanned_ms: u64,
+}
+
+fn judge(report: &mut Report, site: &Site, device: &str, radio: &Radio, heard: &[(Mac, Neighbor)]) {
+    let mut strong: Vec<&(Mac, Neighbor)> = heard
+        .iter()
+        .filter(|(mac, n)| {
+            !site.own.contains(mac)
+                && n.signal >= STRONG_DBM
+                && radio.operating.spans.iter().any(|s| meets(*s, n.span))
+        })
+        .collect();
+    strong.sort_by(|a, b| (b.1.signal, &a.0).cmp(&(a.1.signal, &b.0)));
+    let Some(loudest) = strong.first().map(|(_, n)| n.signal) else {
+        return;
+    };
+    let mut evidence = vec![format!(
+        "{} networks of others on these frequencies, the strongest at {loudest} dBm, \
+         threshold {STRONG_DBM} dBm or more",
+        strong.len()
+    )];
+    evidence.extend(strong.iter().take(NAMED).map(|(mac, n)| {
+        let (low, high) = n.span;
+        format!("{}: {} dBm, {low}-{high} MHz", mac.as_str(), n.signal)
+    }));
+    evidence.push(format!(
+        "scan of {}: it shows levels and not load",
+        utc(site.scanned_ms)
+    ));
+    let mut severity = Severity::Info;
+    let track = site.tracks.iter().find(|t| t.name == device);
+    match measured(track, radio) {
+        Some(found) => {
+            evidence.push(air_line(device, radio, &found));
+            evidence.push(format!("threshold for a warning: {NOT_SELF_PERCENT:.1}%"));
+            // An upper bound can be our own traffic.
+            if !found.upper_bound && found.median >= NOT_SELF_PERCENT {
+                severity = Severity::Warn;
+            }
+        }
+        None => evidence.push("airtime is not measured on this channel".to_string()),
+    }
+    if site.own_unknown {
+        severity = Severity::Info;
+        evidence.push(
+            "the BSSID of an own AP interface is not known, so one of these networks can be ours"
+                .to_string(),
+        );
+    }
+    report.find(
+        STRONG,
+        severity,
+        format!(
+            "{device} {}: strong networks of others use the same frequencies",
+            radio.name
+        ),
+        evidence,
+        "A new scan with no network at -72 dBm or more on these frequencies disproves this.",
+    );
+}
+
+pub(super) fn run(report: &mut Report, nodes: &[Node], tracks: &[Track], recent: &[Snapshot]) {
+    let Some(newest) = recent.last() else {
+        return;
+    };
+    let mut site = Site {
+        own: own_bssids(&newest.devices),
+        own_unknown: own_bssid_unknown(nodes),
+        tracks,
+        scanned_ms: 0,
+    };
+    for node in nodes {
+        let device = node.name();
+        let mut unscanned = Vec::new();
+        for radio in node.active() {
+            let at = format!("{device} {}", radio.name);
+            if let Some(why) = unfit(radio) {
+                report.unknown(STRONG, format!("{at}: {why}"));
+                continue;
+            }
+            let names: Vec<IfName> = radio
+                .ifaces
+                .iter()
+                .filter_map(|i| i.ifname.clone())
+                .collect();
+            let Some((scanned_ms, rows)) = scan(recent, node.device, &names)
+                .filter(|(at, _)| newest.taken_ms.saturating_sub(*at) <= MAX_SCAN_AGE_MS)
+            else {
+                unscanned.push(radio.name.as_str());
+                continue;
+            };
+            let heard: Vec<(Mac, Neighbor)> = rows.iter().filter_map(neighbor).collect();
+            if rows.is_empty() {
+                report.unknown(STRONG, format!("{at}: the scan shows no network"));
+            } else if heard.len() != rows.len() {
+                report.unknown(STRONG, format!("{at}: a row of the scan cannot be read"));
+            }
+            site.scanned_ms = scanned_ms;
+            judge(report, &site, device, radio, &heard);
+        }
+        if !unscanned.is_empty() {
+            report.unknown(
+                STRONG,
+                format!(
+                    "{device} {}: no scan of the last 24 hours: ask the owner, then run \
+                     `wrtscope collect --neighbors`",
+                    unscanned.join(", ")
+                ),
+            );
+        }
+    }
+}

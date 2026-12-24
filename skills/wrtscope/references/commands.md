@@ -337,6 +337,8 @@ WARN coverage.client_signal_sustained: ap-two 02:00:00:00:00:0a: the signal of t
   possible causes: distance, walls, the antenna or transmit power of the client
   falsifier: Later hours with a median signal above -72 dBm disprove this.
 INDET governance.tx_power_band_imbalance: no device has radios on air in both 2.4 and 5 GHz
+INDET capacity.neighbor_cci_strong: ap-one radio0: no scan of the last 24 hours: ask the owner, then run `wrtscope collect --neighbors`
+INDET capacity.neighbor_cci_strong: ap-two radio0: no scan of the last 24 hours: ask the owner, then run `wrtscope collect --neighbors`
 INDET roaming.client_alternate_ap_observed: ap-one: needs DAWN
 INDET roaming.client_alternate_ap_observed: ap-two: needs DAWN
 INDET ap_health.port_errors_or_flaps_climbing: ap-one lan1: link changes are not collected

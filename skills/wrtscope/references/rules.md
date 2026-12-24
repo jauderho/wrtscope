@@ -209,6 +209,21 @@ Words used below:
 - A person can: move one AP to a free channel, or use a smaller width.
 - Wrong if: the frequency ranges of the two radios do not overlap.
 
+## capacity.neighbor_cci_strong
+
+- Looks at: the newest scan of each radio, 24 hours old at most, newest snapshot. A network of
+  others counts from -72 dBm when its frequencies overlap ours.
+- Info: one or more strong networks of others. Also the most when an own BSSID is not known.
+- Warn: also a measured median of 40% or more air time used by others on this channel. An upper
+  bound does not count.
+- INDET: no scan, an empty scan, a row that cannot be read, a radio with a client or mesh
+  interface, not on air, or with unknown frequencies.
+- Causes: networks of neighbors near the AP, wide channels.
+- Next: `wrtscope propose`, which names a better channel only when it has the proof.
+  `wrtscope collect --neighbors --device <NAME>` disturbs clients: ask the owner first.
+- A person can: agree on channels with the neighbor, move the AP, or use a smaller width.
+- Wrong if: a new scan shows no network at -72 dBm or more on these frequencies.
+
 ## coverage.classification
 
 - Looks at: `uci.configs` of each device against the packages that wrtscope collects:

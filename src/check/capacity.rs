@@ -37,7 +37,7 @@ fn overlaps(a: &Radio, b: &Radio) -> bool {
 }
 
 /// The rule 19 median, only when it was measured on the spectrum that the radio uses now.
-fn measured(track: Option<&Track>, radio: &Radio) -> Option<NotSelf> {
+pub(super) fn measured(track: Option<&Track>, radio: &Radio) -> Option<NotSelf> {
     let now = &radio.operating;
     radio_not_self(track?, &radio.name).filter(|m| {
         m.width == now.width
@@ -48,7 +48,7 @@ fn measured(track: Option<&Track>, radio: &Radio) -> Option<NotSelf> {
     })
 }
 
-fn air_line(device: &str, radio: &Radio, found: &NotSelf) -> String {
+pub(super) fn air_line(device: &str, radio: &Radio, found: &NotSelf) -> String {
     format!(
         "{device} {}: median air time used by others {:.1}%{} in {} intervals",
         radio.name,

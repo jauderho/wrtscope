@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::action::{Channel, RadioName, channel_of};
 use crate::ledger::Baseline;
 use crate::metrics::Point;
+use crate::neighbors::{Neighbor, meets, neighbor, own_bssids, scan};
 use crate::radio::{Band, Radio, radios, reply};
 use crate::record::{DeviceSnapshot, Snapshot};
 use crate::registry::{Source, UciPackage};
@@ -19,11 +20,11 @@ use crate::series::{Track, airtime, client_points, tracks};
 use crate::types::{IfName, Mac, utc};
 use crate::uci::{self, Section};
 
+pub use crate::neighbors::MAX_SCAN_AGE_MS;
+
 /// Fewer intervals on the present channel are not enough evidence. Three hours at one each 15
 /// minutes.
 pub const MIN_INTERVALS: usize = 12;
-/// Neighbors move. An older scan is not used.
-pub const MAX_SCAN_AGE_MS: u64 = 24 * 3_600_000;
 /// From this level an 802.11 radio must wait for a 20 MHz frame (IEEE 802.11, preamble
 /// detection). A weaker network does not take airtime from us in this way.
 const HEARD_DBM: i64 = -82;
@@ -64,52 +65,6 @@ fn span(band: Band, channel: u16, width: u64) -> Option<(u64, u64)> {
 
 /// Low and high edge in MHz.
 type Span = (u64, u64);
-
-fn meets(a: (u64, u64), b: (u64, u64)) -> bool {
-    a.0 < b.1 && b.0 < a.1
-}
-
-/// A network of someone else.
-struct Neighbor {
-    span: (u64, u64),
-    signal: i64,
-}
-
-/// `None` when the row has no usable frequency or signal.
-fn neighbor(row: &Value) -> Option<(Mac, Neighbor)> {
-    let mac = Mac::parse(row.get("bssid")?.as_str()?).ok()?;
-    let mhz = row
-        .get("mhz")?
-        .as_u64()
-        .filter(|f| (2400..=7125).contains(f))?;
-    let signal = row.get("signal")?.as_i64().filter(|s| *s < 0)?;
-    let part = |name: &str| row.get(name);
-    let number = |from: Option<&Value>, name: &str| from?.get(name)?.as_u64();
-    // At 5 GHz `center_freq_1` is a channel number. A wide network is never made narrower.
-    let wide = ["eht_operation", "he_operation", "vht_operation"]
-        .iter()
-        .filter_map(|name| {
-            let width = match number(part(name), "channel_width")? {
-                80 => 80,
-                160 | 8080 => 160,
-                320 => 320,
-                _ => return None,
-            };
-            let center = number(part(name), "center_freq_1").filter(|c| (36..=177).contains(c))?;
-            (mhz >= 4900).then_some((5000 + 5 * center - width / 2, 5000 + 5 * center + width / 2))
-        })
-        .max_by_key(|(low, high)| high - low);
-    let offset = part("ht_operation")
-        .and_then(|ht| ht.get("secondary_channel_offset")?.as_str())
-        .unwrap_or_default();
-    let narrow = match offset {
-        "above" => (mhz - 10, mhz + 30),
-        "below" => (mhz - 30, mhz + 10),
-        _ => (mhz - 10, mhz + 10),
-    };
-    let span = wide.map_or(narrow, |w| (w.0.min(narrow.0), w.1.max(narrow.1)));
-    Some((mac, Neighbor { span, signal }))
-}
 
 /// A hash of `uci.wireless` with the secrets already replaced. Any edit changes it.
 #[must_use]
@@ -232,21 +187,6 @@ fn measured(track: &Track, radio: &Radio) -> Measured {
         }
     }
     out
-}
-
-/// The newest scan by one of the interfaces of a radio, and its time.
-fn scan<'a>(
-    snapshots: &'a [Snapshot],
-    device: &DeviceSnapshot,
-    names: &[IfName],
-) -> Option<(u64, &'a Vec<Value>)> {
-    snapshots.iter().rev().find_map(|snapshot| {
-        let then = snapshot.devices.iter().find(|d| d.id == device.id)?;
-        names.iter().find_map(|name| {
-            let body = reply(then, &Source::IwinfoScan(name.clone())).ok()?;
-            Some((snapshot.taken_ms, body.get("results")?.as_array()?))
-        })
-    })
 }
 
 /// Channels that the driver and the country permit without conditions.
@@ -502,21 +442,7 @@ pub fn propose(snapshots: &[Snapshot], limit: Option<f64>) -> Outcome {
         .iter()
         .map(|d| (d.name.clone(), radios(d)))
         .collect();
-    let own = newest
-        .devices
-        .iter()
-        .flat_map(|d| {
-            radios(d)
-                .unwrap_or_default()
-                .into_iter()
-                .flat_map(|r| r.ifaces)
-                .filter_map(|i| i.ifname)
-                .filter_map(|name| {
-                    let info = reply(d, &Source::IwinfoInfo(name)).ok()?;
-                    Mac::parse(info.get("bssid")?.as_str()?).ok()
-                })
-        })
-        .collect();
+    let own = own_bssids(&newest.devices);
     let input = Input {
         snapshots,
         newest,

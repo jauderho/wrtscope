@@ -7,6 +7,7 @@ mod events;
 mod governance;
 mod health;
 mod machine;
+mod neighbors;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,7 +40,7 @@ const MIN_FAILURES: usize = 2;
 
 /// Every rule id that `check` can report. A new rule needs a line here and a section in
 /// `skills/wrtscope/references/rules.md`.
-pub const RULES: [&str; 34] = [
+pub const RULES: [&str; 35] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -55,6 +56,7 @@ pub const RULES: [&str; 34] = [
     BEHIND,
     TRANSPORT,
     capacity::OVERLAP,
+    neighbors::STRONG,
     coverage::CLASSIFICATION,
     health::UPLINK,
     clients::AP_RETRY,
@@ -329,7 +331,7 @@ impl Report {
 }
 
 /// The rules that judge radios. A device with unknown radios is INDET in each.
-const RADIO_RULES: [&str; 10] = [
+const RADIO_RULES: [&str; 11] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -340,9 +342,10 @@ const RADIO_RULES: [&str; 10] = [
     governance::HYGIENE,
     governance::OPTIMIZER,
     capacity::OVERLAP,
+    neighbors::STRONG,
 ];
 /// All rules that judge the newest snapshot only.
-const SNAPSHOT_RULES: [&str; 14] = [
+const SNAPSHOT_RULES: [&str; 15] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -355,6 +358,7 @@ const SNAPSHOT_RULES: [&str; 14] = [
     governance::OPTIMIZER,
     governance::FIRMWARE,
     capacity::OVERLAP,
+    neighbors::STRONG,
     coverage::CLASSIFICATION,
     health::UPLINK,
 ];
@@ -389,10 +393,11 @@ fn ap_count(nodes: &[Node]) -> usize {
 
 fn snapshot_rules(
     report: &mut Report,
-    newest: Option<&Snapshot>,
+    recent: &[Snapshot],
     tracks: &[series::Track],
     logs: &[DeviceLog],
 ) {
+    let newest = recent.last();
     let devices = newest.map_or(&[][..], |s| &s.devices);
     if devices.is_empty() {
         let reason = match newest {
@@ -420,6 +425,7 @@ fn snapshot_rules(
     }
     governance::run(report, &nodes, logs);
     capacity::run(report, &nodes, tracks);
+    neighbors::run(report, &nodes, tracks, recent);
     coverage::run(report, &nodes);
     health::run(report, &nodes);
 }
@@ -448,7 +454,7 @@ pub fn run(snapshots: &[Snapshot], runs: &[RunRecord], logs: &[DeviceLog]) -> Re
         .last()
         .map_or(0, |s| s.taken_ms.saturating_sub(EVENT_WINDOW_MS));
     let logs = events::recent(logs, since);
-    snapshot_rules(&mut report, recent.last(), &tracks, &logs);
+    snapshot_rules(&mut report, recent, &tracks, &logs);
     clients::run(&mut report, &tracks);
     machine::run(&mut report, &tracks);
     events::run(&mut report, recent, &tracks, &logs);
