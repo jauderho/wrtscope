@@ -492,18 +492,21 @@ Words used below:
 
 - Looks at: devices with the role `router`: interfaces that had a default route, their state
   and uptime, link losses in the log, `mwan3` status, and the opt-in `ping` of the config.
-- Info: one interruption.
-- Warn: down now, default route gone, `mwan3` says offline or error, or 2 or more
-  interruptions. Ping: average 50 ms or more in each of the 3 newest reads with a time or
-  100 ms or more in the newest, or 3 or more packets lost in 12 reads.
+- Info: one interruption; down or interrupted while another uplink (other `l3_device` or
+  `device`, IPv4 route for IPv4) has the default route; a ping slow or lossy as usual.
+- Warn: down now, default route gone, `mwan3` offline or error, or 2 or more interruptions.
+  Ping: 50 ms or more in the 3 newest reads with a time or 100 ms or more in the newest, or
+  3 or more packets lost in 12 reads. The older half of the reads, 12 or more, gives the usual
+  values. Then a Warn also needs over 1.5 (3 reads) or 3 (newest) times the usual p90, over 2
+  times the usual loss, or a new total loss (10% or fewer of those reads had no reply).
 - INDET: no router, no default route, state or uptime not reported, or a log complete for
   less than 90% with no finding. Latency and loss: no `ping` set, refused or not readable.
 - Causes: provider outage, modem, cable, DHCP or PPPoE renewal, a router restart, a full
-  uplink, or a target that drops or delays pings.
+  uplink, or a target that drops or delays pings. Always slow is normal for satellite or
+  cellular, not for cable or fiber.
 - Next: `wrtscope events --since 7d`, `wrtscope series ports`, `wrtscope config acl --ping`.
 - A person can: check the modem and the cable, then the provider.
-- Wrong if: later reads show the interface up with a default route and no new interruption.
-  Ping: 3 later reads below 50 ms and fewer than 3 lost packets in 12 reads.
+- Wrong if: later reads show the interface up, routed and not interrupted, or ping in limits.
 
 ## store
 

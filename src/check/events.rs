@@ -9,11 +9,12 @@ use serde_json::Value;
 
 use super::{Node, Report, Severity, ap_count, governance, window};
 use crate::events::{DeviceLog, Event, Placed, Roam, Roams, roams};
+use crate::metrics::Stat;
 use crate::ping::{self, Ping};
 use crate::radio::{self, Band, Missing, Radio, reply};
 use crate::record::{DeviceSnapshot, FetchOutcome, Snapshot};
 use crate::registry::{Source, Target};
-use crate::series::Track;
+use crate::series::{Track, percent};
 use crate::types::{Mac, utc};
 
 pub(super) const DFS: &str = "governance.dfs_radar_recurring";
@@ -42,6 +43,16 @@ const VERY_SLOW_MS: f64 = 100.0;
 /// 12 reads are 60 packets in 3 hours.
 const LOSS_READS: usize = 12;
 const LOST_WARN: u64 = 3;
+/// The usual value of a link needs this many reads: 3 hours.
+const USUAL_READS: usize = 12;
+/// A link with a known usual p90 is slow only above these multiples of it: in each of
+/// `SLOW_READS` reads, or in one read.
+const SUSTAINED_FACTOR: f64 = 1.5;
+const SPIKE_FACTOR: f64 = 3.0;
+/// More lost than this multiple of the usual share is a warning.
+const LOSS_FACTOR: u64 = 2;
+/// A read with no reply is usual when more than this share of the older reads had none.
+const USUAL_SILENT_PERCENT: usize = 10;
 
 /// The part of each log that is from `from` or later.
 pub(super) fn recent(logs: &[DeviceLog], from: u64) -> Vec<DeviceLog> {
@@ -361,6 +372,10 @@ struct Link<'a> {
     uptime_s: Option<u64>,
     /// It has a default route. `None` when the routes are not reported.
     default: Option<bool>,
+    /// One of these is an IPv4 default route.
+    ipv4: bool,
+    /// The network device: `l3_device`, or else `device`.
+    device: Option<&'a str>,
     body: &'a Value,
 }
 
@@ -376,23 +391,22 @@ fn dump(device: &DeviceSnapshot) -> Result<Vec<Link<'_>>, String> {
     list.ok_or_else(shape)?
         .iter()
         .map(|body| {
-            let is_default = |route: &Value| {
-                matches!(
-                    route.get("target").and_then(Value::as_str),
-                    Some("0.0.0.0" | "::")
-                ) && route.get("mask").and_then(Value::as_u64) == Some(0)
+            let routes = body.get("route").and_then(Value::as_array);
+            let has_default = |to: &str| {
+                routes.into_iter().flatten().any(|route| {
+                    route.get("target").and_then(Value::as_str) == Some(to)
+                        && route.get("mask").and_then(Value::as_u64) == Some(0)
+                })
             };
+            let ipv4 = has_default("0.0.0.0");
+            let text = |key: &str| body.get(key).and_then(Value::as_str);
             Ok(Link {
-                name: body
-                    .get("interface")
-                    .and_then(Value::as_str)
-                    .ok_or_else(shape)?,
+                name: text("interface").ok_or_else(shape)?,
                 up: body.get("up").and_then(Value::as_bool),
                 uptime_s: body.get("uptime").and_then(Value::as_u64),
-                default: body
-                    .get("route")
-                    .and_then(Value::as_array)
-                    .map(|routes| routes.iter().any(is_default)),
+                default: routes.map(|_| ipv4 || has_default("::")),
+                ipv4,
+                device: text("l3_device").or_else(|| text("device")),
                 body,
             })
         })
@@ -493,6 +507,176 @@ fn read_ping(device: &DeviceSnapshot, source: &Source) -> Result<Ping, String> {
     }
 }
 
+/// What the ping shows about latency, or about loss.
+struct Symptom {
+    severity: Severity,
+    what: &'static str,
+    evidence: Vec<String>,
+    /// The part of the falsifier that is about this.
+    disproof: &'static str,
+}
+
+/// The reads that show how the link usually is: the older half of the reads before the newest
+/// ones, so that a link that became bad is not usual some hours later.
+fn usual_part<T>(older: &[T]) -> Option<&[T]> {
+    older.get(..older.len().div_ceil(2).max(USUAL_READS))
+}
+
+const FAST_AGAIN: &str = "3 later reads below 50 ms";
+const WHOLE_AGAIN: &str = "fewer than 3 lost packets in 12 reads";
+
+/// Judged against the usual latency of the link, when enough older reads give it.
+/// `reads` is oldest first.
+fn latency(reads: &[(u64, Ping)], newest: Option<Ping>) -> Option<Symptom> {
+    let timed: Vec<(u64, f64)> = reads
+        .iter()
+        .filter_map(|(at, p)| Some((*at, p.avg_ms?)))
+        .collect();
+    let (older, last) = timed.split_at(timed.len().saturating_sub(SLOW_READS));
+    let part = usual_part(older);
+    let of_usual = |stat: Stat| stat.of(part?.iter().map(|(_, ms)| *ms));
+    let usual = of_usual(Stat::Median).zip(of_usual(Stat::P90));
+    let unusual = |ms: f64, factor: f64| usual.is_none_or(|(_, p90)| ms > factor * p90);
+
+    let mut evidence = Vec::new();
+    let mut warn = false;
+    if last.len() == SLOW_READS && last.iter().all(|(_, ms)| *ms >= SLOW_MS) {
+        warn |= last.iter().all(|(_, ms)| unusual(*ms, SUSTAINED_FACTOR));
+        let values: Vec<String> = last.iter().map(|(_, ms)| format!("{ms:.1}")).collect();
+        evidence.push(format!(
+            "average of the {SLOW_READS} newest reads with a time: {} ms; threshold: {SLOW_MS} ms \
+             in each",
+            values.join(", ")
+        ));
+        evidence.push(window("latency", last.iter().map(|(at, _)| *at)));
+    }
+    let spike = newest.and_then(|p| p.avg_ms);
+    if let Some(ms) = spike.filter(|ms| *ms >= VERY_SLOW_MS) {
+        warn |= unusual(ms, SPIKE_FACTOR);
+        evidence.push(format!(
+            "average of the newest read: {ms:.1} ms; threshold: {VERY_SLOW_MS} ms"
+        ));
+    }
+    if evidence.is_empty() {
+        return None;
+    }
+    let Some(((median, p90), part)) = usual.zip(part) else {
+        evidence.push(format!(
+            "the usual latency of this link is not known yet: {} earlier reads, {USUAL_READS} are \
+             needed",
+            older.len()
+        ));
+        return Some(Symptom {
+            severity: Severity::Warn,
+            what: "is slow",
+            evidence,
+            disproof: FAST_AGAIN,
+        });
+    };
+    evidence.push(format!(
+        "usual latency of this link: median {median:.1} ms, p90 {p90:.1} ms in {} earlier reads",
+        part.len()
+    ));
+    evidence.push(window("earlier reads", part.iter().map(|(at, _)| *at)));
+    evidence.push(format!(
+        "a warning needs more than {SUSTAINED_FACTOR} times the usual p90 in each of {SLOW_READS} \
+         reads, or more than {SPIKE_FACTOR} times in the newest one"
+    ));
+    if warn {
+        return Some(Symptom {
+            severity: Severity::Warn,
+            what: "is slow",
+            evidence,
+            disproof: "3 later reads below 50 ms or at most 1.5 times the usual p90",
+        });
+    }
+    evidence.push(
+        "this is normal for a satellite or a cellular link, and a problem for a cable or fiber \
+         link"
+            .to_string(),
+    );
+    Some(Symptom {
+        severity: Severity::Info,
+        what: "is slow as usual",
+        evidence,
+        disproof: FAST_AGAIN,
+    })
+}
+
+/// Packets sent and lost.
+fn packets(reads: &[(u64, Ping)]) -> (u64, u64) {
+    reads.iter().fold((0, 0), |(sent, lost), (_, p)| {
+        (
+            sent + u64::from(p.sent),
+            lost + u64::from(p.sent - p.received),
+        )
+    })
+}
+
+/// Judged against the usual loss of the link, when enough older reads give it.
+fn loss(reads: &[(u64, Ping)], newest: Option<Ping>) -> Option<Symptom> {
+    let (older, last) = reads.split_at(reads.len().saturating_sub(LOSS_READS));
+    let (sent, lost) = packets(last);
+    if lost < LOST_WARN {
+        return None;
+    }
+    let mut evidence = vec![format!(
+        "{lost} of {sent} packets lost in the {} newest readable reads; threshold: {LOST_WARN} \
+         in {LOSS_READS} reads",
+        last.len()
+    )];
+    let silent = newest.is_some_and(|p| p.received == 0);
+    if silent {
+        evidence.push("the newest read got no reply".to_string());
+    }
+    let (severity, what, disproof);
+    if let Some(part) = usual_part(older) {
+        let (usual_sent, usual_lost) = packets(part);
+        let share = |lost, sent| percent(lost, sent).unwrap_or_default();
+        evidence.push(format!(
+            "usual loss of this link: {usual_lost} of {usual_sent} packets ({:.1}%) in {} \
+             earlier reads",
+            share(usual_lost, usual_sent),
+            part.len()
+        ));
+        evidence.push(format!(
+            "loss now: {:.1}%; a warning needs more than {LOSS_FACTOR} times the usual share",
+            share(lost, sent)
+        ));
+        let was_silent = part.iter().filter(|(_, p)| p.received == 0).count();
+        let new_silence = silent && was_silent * 100 <= part.len() * USUAL_SILENT_PERCENT;
+        if new_silence || lost * usual_sent > LOSS_FACTOR * usual_lost * sent {
+            (severity, what, disproof) = (
+                Severity::Warn,
+                "loses packets",
+                "12 later reads with fewer than 3 lost packets, or with replies and at most 2 \
+                 times the usual loss share",
+            );
+        } else {
+            evidence.push("some loss is normal for a link that moves".to_string());
+            (severity, what, disproof) = (
+                Severity::Info,
+                "loses packets as usual",
+                "12 later reads with fewer than 3 lost packets",
+            );
+        }
+    } else {
+        evidence.push(format!(
+            "the usual loss of this link is not known yet: {} earlier reads, {USUAL_READS} are \
+             needed",
+            older.len()
+        ));
+        (severity, what, disproof) = (Severity::Warn, "loses packets", WHOLE_AGAIN);
+    }
+    evidence.push(window("loss", last.iter().map(|(at, _)| *at)));
+    Some(Symptom {
+        severity,
+        what,
+        evidence,
+        disproof,
+    })
+}
+
 /// Latency and loss of one router, from the reads of the target that it pings now.
 /// `true` when at least one of those reads can be used.
 fn ping_health(report: &mut Report, device: &DeviceSnapshot, track: &Track) -> bool {
@@ -521,70 +705,70 @@ fn ping_health(report: &mut Report, device: &DeviceSnapshot, track: &Track) -> b
         .filter_map(|s| Some((s.at_ms, read_ping(s.device, &source).ok()?)))
         .collect();
 
-    let mut evidence = Vec::new();
-    let timed: Vec<(u64, f64)> = reads
-        .iter()
-        .rev()
-        .filter_map(|(at, p)| Some((*at, p.avg_ms?)))
-        .take(SLOW_READS)
-        .collect();
-    let sustained = timed.len() == SLOW_READS && timed.iter().all(|(_, ms)| *ms >= SLOW_MS);
-    if sustained {
-        let values: Vec<String> = timed
-            .iter()
-            .rev()
-            .map(|(_, ms)| format!("{ms:.1}"))
-            .collect();
-        evidence.push(format!(
-            "average of the {SLOW_READS} newest reads with a time: {} ms; threshold: {SLOW_MS} ms \
-             in each",
-            values.join(", ")
-        ));
-        evidence.push(window("latency", timed.iter().map(|(at, _)| *at)));
-    }
-    let spike = newest.and_then(|p| p.avg_ms);
-    let spike = spike.filter(|ms| *ms >= VERY_SLOW_MS);
-    if let Some(ms) = spike {
-        evidence.push(format!(
-            "average of the newest read: {ms:.1} ms; threshold: {VERY_SLOW_MS} ms"
-        ));
-    }
-    let slow = sustained || spike.is_some();
-
-    let last = &reads[reads.len().saturating_sub(LOSS_READS)..];
-    let sent: u64 = last.iter().map(|(_, p)| u64::from(p.sent)).sum();
-    let lost: u64 = last
-        .iter()
-        .map(|(_, p)| u64::from(p.sent - p.received))
-        .sum();
-    let lossy = lost >= LOST_WARN;
-    if lossy {
-        evidence.push(format!(
-            "{lost} of {sent} packets lost in the {} newest readable reads; threshold: {LOST_WARN} \
-             in {LOSS_READS} reads",
-            last.len()
-        ));
-        if newest.is_some_and(|p| p.received == 0) {
-            evidence.push("the newest read got no reply".to_string());
-        }
-        evidence.push(window("loss", last.iter().map(|(at, _)| *at)));
-    }
-
-    let what = match (slow, lossy) {
-        (true, true) => "is slow and loses packets",
-        (true, false) => "is slow",
-        (false, true) => "loses packets",
-        (false, false) => return !reads.is_empty(),
+    let slow = latency(&reads, newest);
+    let lossy = loss(&reads, newest);
+    // A warning about one of the two also says what keeps the other one away.
+    let absent = match (&slow, &lossy) {
+        (None, _) => Some(FAST_AGAIN),
+        (_, None) => Some(WHOLE_AGAIN),
+        _ => None,
     };
-    evidence.push("the target itself can drop or delay pings".to_string());
-    report.find(
-        WAN,
-        Severity::Warn,
-        format!("{name}: the ping to {target} {what}"),
-        evidence,
-        "3 later reads below 50 ms and fewer than 3 lost packets in 12 reads disprove this.",
-    );
-    true
+    let groups = match (slow, lossy) {
+        (Some(a), Some(b)) if a.severity == b.severity => vec![vec![a, b]],
+        (a, b) => a.into_iter().chain(b).map(|s| vec![s]).collect(),
+    };
+    for group in groups {
+        let Some(severity) = group.first().map(|s| s.severity) else {
+            continue;
+        };
+        let what: Vec<&str> = group.iter().map(|s| s.what).collect();
+        let mut disproofs: Vec<&str> = group.iter().map(|s| s.disproof).collect();
+        if severity == Severity::Warn && group.len() == 1 {
+            match absent {
+                Some(FAST_AGAIN) => disproofs.insert(0, FAST_AGAIN),
+                Some(other) => disproofs.push(other),
+                None => {}
+            }
+        }
+        let mut evidence: Vec<String> = group.into_iter().flat_map(|s| s.evidence).collect();
+        evidence.push("the target itself can drop or delay pings".to_string());
+        report.find(
+            WAN,
+            severity,
+            format!("{name}: the ping to {target} {}", what.join(" and ")),
+            evidence,
+            &format!("{} disprove this.", disproofs.join(" and ")),
+        );
+    }
+    !reads.is_empty()
+}
+
+/// Another interface that is up now with a default route, on another network device. An
+/// interface without a device name cannot be told apart, so it does not count.
+fn other_uplink<'a>(
+    links: &[Link<'a>],
+    track: &Track,
+    tracked: Option<&Value>,
+    wan: &str,
+) -> Option<&'a str> {
+    let reads = || {
+        let shots = track.shots.iter().rev();
+        shots.filter_map(|s| dump(s.device).ok()?.into_iter().find(|l| l.name == wan))
+    };
+    let device = reads().find_map(|l| l.device)?;
+    let ipv4 = reads().any(|l| l.ipv4);
+    let offline = |name: &str| {
+        let status = tracked.and_then(|t| t.get(name)?.get("status")?.as_str());
+        matches!(status, Some("offline" | "error"))
+    };
+    let other = links.iter().find(|l| {
+        l.up == Some(true)
+            && l.default == Some(true)
+            && (l.ipv4 || !ipv4)
+            && l.device.is_some_and(|other| other != device)
+            && !offline(l.name)
+    });
+    other.map(|l| l.name)
 }
 
 fn wan_health(
@@ -679,11 +863,18 @@ fn wan_health(
         if !measured {
             evidence.push("latency and loss are not measured".to_string());
         }
-        let severity = if down || offline || interruptions >= INTERRUPTIONS_WARN {
+        let mut severity = if down || offline || interruptions >= INTERRUPTIONS_WARN {
             Severity::Warn
         } else {
             Severity::Info
         };
+        if severity == Severity::Warn
+            && let Ok(links) = &current
+            && let Some(other) = other_uplink(links, track, tracked, wan)
+        {
+            severity = Severity::Info;
+            evidence.push(format!("{other} is up and has the default route"));
+        }
         let what = if down {
             "is down"
         } else if interruptions > 0 {

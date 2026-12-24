@@ -777,4 +777,302 @@ mod t {
                 .any(|i| i.reason == "gw: no log is recorded")
         );
     }
+
+    // --- The usual values of a link ---
+
+    /// `count` reads of 5 replies in `ms`.
+    fn steady(count: usize, ms: f64) -> Vec<Read1> {
+        vec![Read1::Got(5, ms); count]
+    }
+
+    /// Each finding of the rule: severity and summary without the start.
+    fn judged(reads: &[Read1]) -> Vec<(Severity, String)> {
+        let report = check(reads);
+        assert!(reasons(&report).is_empty(), "{report:#?}");
+        let start = format!("gw: the ping to {IP} ");
+        findings(&report)
+            .iter()
+            .map(|f| (f.severity(), f.summary().replace(&start, "")))
+            .collect()
+    }
+
+    fn one(severity: Severity, what: &str) -> Vec<(Severity, String)> {
+        vec![(severity, what.to_string())]
+    }
+
+    fn evidence(reads: &[Read1], parts: &[&str]) {
+        let report = check(reads);
+        let text: Vec<String> = findings(&report)
+            .iter()
+            .map(|f| f.evidence().join("\n"))
+            .collect();
+        let text = text.join("\n");
+        for part in parts {
+            assert!(text.contains(part), "{part:?} not in {text}");
+        }
+    }
+
+    #[test]
+    fn a_link_that_is_always_slow_is_a_note() {
+        let reads = steady(20, 600.0);
+        assert_eq!(judged(&reads), one(Severity::Info, "is slow as usual"));
+        evidence(
+            &reads,
+            &[
+                "usual latency of this link: median 600.0 ms, p90 600.0 ms in 12 earlier reads",
+                "threshold: 50 ms in each",
+                "normal for a satellite or a cellular link",
+                "a problem for a cable or fiber link",
+                "the target itself can drop",
+                "earlier reads window: 2026-01-07T19:15:00Z to 2026-01-07T22:00:00Z",
+            ],
+        );
+        let report = check(&reads);
+        assert!(
+            findings(&report)[0].falsifier().contains("below 50 ms"),
+            "{report:#?}"
+        );
+        assert_eq!(
+            judged(&steady(15, 50.0)),
+            one(Severity::Info, "is slow as usual")
+        );
+        assert!(judged(&steady(15, 49.9)).is_empty());
+    }
+
+    #[test]
+    fn usual_latency_needs_12_older_reads() {
+        let reads = steady(14, 600.0);
+        assert_eq!(judged(&reads), one(Severity::Warn, "is slow"));
+        evidence(
+            &reads,
+            &["the usual latency of this link is not known yet: 11 earlier reads, 12 are needed"],
+        );
+        assert_eq!(
+            judged(&steady(15, 600.0)),
+            one(Severity::Info, "is slow as usual")
+        );
+        // A read with no time is not an earlier read.
+        let mut reads = steady(14, 600.0);
+        reads.insert(0, Read1::Got(0, 0.0));
+        evidence(&reads, &["11 earlier reads, 12 are needed"]);
+    }
+
+    #[test]
+    fn a_slow_link_that_gets_much_slower_warns() {
+        let after = |count, ms| [steady(17, 600.0), steady(count, ms)].concat();
+        // Each of 3 reads above 1.5 times the usual p90.
+        let reads = after(3, 1500.0);
+        assert_eq!(judged(&reads), one(Severity::Warn, "is slow"));
+        evidence(
+            &reads,
+            &[
+                "1500.0, 1500.0, 1500.0 ms",
+                "median 600.0 ms, p90 600.0 ms in 12 earlier reads",
+            ],
+        );
+        assert_eq!(judged(&after(3, 900.1)), one(Severity::Warn, "is slow"));
+        assert_eq!(
+            judged(&after(3, 900.0)),
+            one(Severity::Info, "is slow as usual")
+        );
+        let mixed = [after(2, 1000.0), steady(1, 900.0)].concat();
+        assert_eq!(judged(&mixed), one(Severity::Info, "is slow as usual"));
+        // One read above 3 times the usual p90.
+        assert_eq!(judged(&after(1, 1800.1)), one(Severity::Warn, "is slow"));
+        assert_eq!(
+            judged(&after(1, 1800.0)),
+            one(Severity::Info, "is slow as usual")
+        );
+    }
+
+    #[test]
+    fn a_fast_link_is_judged_as_before() {
+        let after = |usual, count, ms| [steady(15, usual), steady(count, ms)].concat();
+        assert_eq!(
+            judged(&after(20.0, 3, 60.0)),
+            one(Severity::Warn, "is slow")
+        );
+        assert_eq!(
+            judged(&after(33.0, 3, 50.0)),
+            one(Severity::Warn, "is slow")
+        );
+        assert_eq!(
+            judged(&after(34.0, 3, 50.0)),
+            one(Severity::Info, "is slow as usual")
+        );
+        assert_eq!(
+            judged(&after(33.0, 1, 100.0)),
+            one(Severity::Warn, "is slow")
+        );
+        assert_eq!(
+            judged(&after(34.0, 1, 100.0)),
+            one(Severity::Info, "is slow as usual")
+        );
+    }
+
+    #[test]
+    fn jitter_of_a_cellular_link_does_not_warn() {
+        let values = [60.0, 250.0, 90.0, 180.0, 70.0, 240.0];
+        let reads: Vec<Read1> = values
+            .iter()
+            .cycle()
+            .take(30)
+            .map(|ms| Read1::Got(5, *ms))
+            .collect();
+        for end in 15..=30 {
+            assert_eq!(
+                judged(&reads[..end]),
+                one(Severity::Info, "is slow as usual"),
+                "{end}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_that_is_fast_again_is_quiet() {
+        // It was slow for some reads, and it is fast now.
+        let reads = [steady(12, 20.0), steady(3, 60.0), steady(3, 20.0)].concat();
+        assert!(judged(&reads).is_empty());
+    }
+
+    #[test]
+    fn a_slow_drift_stays_visible() {
+        let reads: Vec<Read1> = (0..30)
+            .map(|n| Read1::Got(5, 20.0 + 10.0 * f64::from(n)))
+            .collect();
+        assert_eq!(judged(&reads), one(Severity::Warn, "is slow"));
+    }
+
+    /// A link that became slow and stays slow is never without a finding.
+    #[test]
+    fn a_lasting_step_stays_visible() {
+        let mut warned = 0;
+        for slow in 3..=88 {
+            let reads = [steady(100 - slow, 20.0), steady(slow, 200.0)].concat();
+            let found = judged(&reads);
+            assert_eq!(found.len(), 1, "{slow}");
+            warned += usize::from(found[0].0 == Severity::Warn);
+        }
+        // For half a day.
+        assert!(warned >= 48, "{warned}");
+    }
+
+    #[test]
+    fn another_target_starts_the_usual_values_anew() {
+        let reads = [vec![Read1::Other(5, 600.0); 20], steady(14, 600.0)].concat();
+        assert_eq!(judged(&reads), one(Severity::Warn, "is slow"));
+        evidence(&reads, &["11 earlier reads, 12 are needed"]);
+    }
+
+    /// `count` reads that lose one packet in each `each` reads.
+    fn losing(count: usize, each: usize, ms: f64) -> Vec<Read1> {
+        (0..count)
+            .map(|n| Read1::Got(if n % each == 0 { 4 } else { 5 }, ms))
+            .collect()
+    }
+
+    #[test]
+    fn loss_is_relative_to_the_usual_share() {
+        // 5 % before and 5 % now.
+        let reads = losing(52, 4, 3.0);
+        assert_eq!(
+            judged(&reads),
+            one(Severity::Info, "loses packets as usual")
+        );
+        evidence(
+            &reads,
+            &[
+                "3 of 60 packets lost in the 12 newest readable reads",
+                "usual loss of this link: 5 of 100 packets (5.0%) in 20 earlier reads",
+                "loss now: 5.0%",
+                "some loss is normal for a link that moves",
+            ],
+        );
+        // 20 % now.
+        let now = |lossy: usize| {
+            let mut reads = losing(40, 4, 3.0);
+            reads.extend(vec![Read1::Got(4, 3.0); lossy]);
+            reads.extend(vec![ok(); 12 - lossy]);
+            reads
+        };
+        assert_eq!(judged(&now(12)), one(Severity::Warn, "loses packets"));
+        // 10 % is 2 times the usual share, which is not more than that.
+        assert_eq!(
+            judged(&now(6)),
+            one(Severity::Info, "loses packets as usual")
+        );
+        assert_eq!(judged(&now(7)), one(Severity::Warn, "loses packets"));
+        // Fewer than 3 lost packets are never a finding.
+        assert!(judged(&now(2)).is_empty());
+    }
+
+    #[test]
+    fn usual_loss_needs_12_older_reads() {
+        let reads = losing(23, 4, 3.0);
+        assert_eq!(judged(&reads), one(Severity::Warn, "loses packets"));
+        evidence(
+            &reads,
+            &["the usual loss of this link is not known yet: 11 earlier reads, 12 are needed"],
+        );
+        assert_eq!(
+            judged(&losing(24, 4, 3.0)),
+            one(Severity::Info, "loses packets as usual")
+        );
+    }
+
+    #[test]
+    fn a_total_loss_warns_unless_it_is_usual() {
+        let after = |zeros: usize| {
+            let mut reads = vec![Read1::Got(0, 0.0); zeros];
+            reads.extend(vec![ok(); 40 - zeros + 11]);
+            reads.push(Read1::Got(0, 0.0));
+            reads
+        };
+        // At most 10 % of the earlier reads got no reply: it is not usual.
+        assert_eq!(judged(&after(0)), one(Severity::Warn, "loses packets"));
+        assert_eq!(judged(&after(2)), one(Severity::Warn, "loses packets"));
+        evidence(&after(2), &["the newest read got no reply"]);
+        assert_eq!(
+            judged(&after(3)),
+            one(Severity::Info, "loses packets as usual")
+        );
+        evidence(&after(3), &["the newest read got no reply"]);
+    }
+
+    #[test]
+    fn a_warning_and_a_note_are_two_findings() {
+        let slow = [losing(40, 4, 20.0), vec![Read1::Got(4, 200.0); 3]].concat();
+        assert_eq!(
+            judged(&slow),
+            [
+                (Severity::Warn, "is slow".to_string()),
+                (Severity::Info, "loses packets as usual".to_string())
+            ]
+        );
+        let lossy = [steady(28, 600.0), vec![Read1::Got(4, 600.0); 12]].concat();
+        assert_eq!(
+            judged(&lossy),
+            [
+                (Severity::Info, "is slow as usual".to_string()),
+                (Severity::Warn, "loses packets".to_string())
+            ]
+        );
+        assert_eq!(
+            judged(&losing(40, 4, 600.0)),
+            one(
+                Severity::Info,
+                "is slow as usual and loses packets as usual"
+            )
+        );
+        let both = [
+            steady(28, 20.0),
+            vec![Read1::Got(4, 20.0); 9],
+            vec![Read1::Got(4, 200.0); 3],
+        ]
+        .concat();
+        assert_eq!(
+            judged(&both),
+            one(Severity::Warn, "is slow and loses packets")
+        );
+    }
 }

@@ -1045,4 +1045,196 @@ mod t {
             let _ = wan(&all, &[hostile]);
         }
     }
+
+    /// As `router`, but a long uptime grows with each read, so it is not a reset.
+    fn uplinks(lists: &[Value]) -> Vec<Snapshot> {
+        let mut lists = lists.to_vec();
+        for (list, n) in lists.iter_mut().zip(0u64..) {
+            for link in list.as_array_mut().unwrap() {
+                if let Some(uptime) = link["uptime"].as_u64().filter(|u| *u >= 100_000) {
+                    link["uptime"] = json!(uptime + n * 900);
+                }
+            }
+        }
+        router(&lists)
+    }
+
+    /// An interface on `l3` with a default route to `target`.
+    fn uplink(name: &str, l3: &str, target: &str) -> Value {
+        json!({"interface": name, "up": true, "uptime": 100_000, "l3_device": l3,
+            "route": [{"target": target, "mask": 0}]})
+    }
+
+    fn lost_on(name: &str, device: &str) -> Value {
+        json!({"interface": name, "up": false, "device": device})
+    }
+
+    /// The severity of the finding about `name`, after a read in which all were up.
+    fn severity_of(name: &str, before: &Value, now: &Value) -> Severity {
+        let report = wan(&uplinks(&[before.clone(), now.clone()]), &[]);
+        let start = format!("gw: the WAN interface {name} ");
+        let found = of(&report, WAN);
+        let finding = found.iter().find(|f| f.summary().starts_with(&start));
+        finding.unwrap_or_else(|| panic!("{report:#?}")).severity()
+    }
+
+    fn two() -> Value {
+        json!([
+            uplink("wan", "eth1", "0.0.0.0"),
+            uplink("wwan", "wlan0", "0.0.0.0")
+        ])
+    }
+
+    #[test]
+    fn a_backup_that_takes_over_makes_it_a_note() {
+        let backup = uplink("wwan", "wlan0", "0.0.0.0");
+        for lost in [
+            json!([lost_on("wan", "eth1"), backup]),
+            json!([backup]),
+            // The device of `wan` is known from the read before.
+            json!([{"interface": "wan", "up": false}, backup]),
+            json!([{"interface": "wan", "up": true, "uptime": 100_000, "l3_device": "eth1",
+                "route": []}, backup]),
+        ] {
+            let report = wan(&uplinks(&[two(), lost]), &[]);
+            fires(
+                &report,
+                WAN,
+                Severity::Info,
+                &["wan is down", "wwan is up and has the default route"],
+            );
+        }
+        // Both are down.
+        let both = json!([lost_on("wan", "eth1"), lost_on("wwan", "wlan0")]);
+        assert_eq!(severity_of("wan", &two(), &both), Severity::Warn);
+        assert_eq!(severity_of("wwan", &two(), &both), Severity::Warn);
+        // The backup is not up, or its state is not known.
+        let mut unsure = uplink("wwan", "wlan0", "0.0.0.0");
+        unsure["up"] = Value::Null;
+        let now = json!([lost_on("wan", "eth1"), unsure]);
+        assert_eq!(severity_of("wan", &two(), &now), Severity::Warn);
+    }
+
+    #[test]
+    fn the_same_device_is_the_same_uplink() {
+        let before = json!([
+            uplink("wan", "eth1", "0.0.0.0"),
+            uplink("wan6", "eth1", "::")
+        ]);
+        let wan6 = uplink("wan6", "eth1", "0.0.0.0");
+        let now = json!([lost_on("wan", "eth1"), wan6]);
+        assert_eq!(severity_of("wan", &before, &now), Severity::Warn);
+        // Not listed now: the device of the last read that had it.
+        assert_eq!(severity_of("wan", &before, &json!([wan6])), Severity::Warn);
+        // `device` is used when `l3_device` is not reported.
+        let mut other = uplink("wwan", "eth1", "0.0.0.0");
+        other.as_object_mut().unwrap().remove("l3_device");
+        other["device"] = json!("eth1");
+        let now = json!([lost_on("wan", "eth1"), other]);
+        assert_eq!(severity_of("wan", &two(), &now), Severity::Warn);
+        // `l3_device` goes before `device`.
+        let mut other = uplink("wwan", "eth1", "0.0.0.0");
+        other["device"] = json!("wlan0");
+        let now = json!([lost_on("wan", "eth1"), other]);
+        assert_eq!(severity_of("wan", &two(), &now), Severity::Warn);
+    }
+
+    #[test]
+    fn an_uplink_without_a_device_name_does_not_excuse() {
+        let nameless = |mut link: Value| {
+            link.as_object_mut().unwrap().remove("l3_device");
+            link
+        };
+        let backup = uplink("wwan", "wlan0", "0.0.0.0");
+        let before = json!([nameless(uplink("wan", "eth1", "0.0.0.0")), backup]);
+        let now = json!([{"interface": "wan", "up": false}, backup]);
+        assert_eq!(severity_of("wan", &before, &now), Severity::Warn);
+        let now = json!([lost_on("wan", "eth1"), nameless(backup)]);
+        assert_eq!(severity_of("wan", &two(), &now), Severity::Warn);
+    }
+
+    #[test]
+    fn an_ipv6_route_does_not_replace_an_ipv4_route() {
+        let v6 = uplink("wwan", "wlan0", "::");
+        let before = json!([uplink("wan", "eth1", "0.0.0.0"), v6]);
+        let now = json!([lost_on("wan", "eth1"), v6]);
+        assert_eq!(severity_of("wan", &before, &now), Severity::Warn);
+        // A lost IPv6 route can be replaced by an IPv6 route.
+        let before = json!([uplink("wan6", "eth1", "::"), v6]);
+        let now = json!([lost_on("wan6", "eth1"), v6]);
+        assert_eq!(severity_of("wan6", &before, &now), Severity::Info);
+    }
+
+    #[test]
+    fn interruptions_are_a_note_only_with_another_route() {
+        let up = |uptime: u64| {
+            let mut link = uplink("wan", "eth1", "0.0.0.0");
+            link["uptime"] = json!(uptime);
+            link
+        };
+        let backup = uplink("wwan", "wlan0", "0.0.0.0");
+        let report = wan(
+            &uplinks(&[
+                json!([up(1000), backup]),
+                json!([up(5), backup]),
+                json!([up(6), backup]),
+            ]),
+            &[],
+        );
+        fires(
+            &report,
+            WAN,
+            Severity::Info,
+            &["2 uptime resets", "wwan is up and has the default route"],
+        );
+        // A note that was a note before needs no more evidence.
+        let report = wan(
+            &uplinks(&[json!([up(1000), backup]), json!([up(5), backup])]),
+            &[],
+        );
+        let text = fires(&report, WAN, Severity::Info, &["1 uptime resets"]);
+        assert!(!text.contains("wwan"), "{text}");
+    }
+
+    #[test]
+    fn mwan3_decides_which_backup_counts() {
+        let status = |wan_status: &str, other: &str, now: Value| {
+            let mut all = uplinks(&[two(), now]);
+            let device = newest_mut(&mut all);
+            device.responses.insert(
+                MWAN.to_string(),
+                json!({"interfaces":
+                    {"wan": {"status": wan_status}, "wwan": {"status": other}}}),
+            );
+            outcome(device, MWAN, FetchOutcome::Ok);
+            wan(&all, &[])
+        };
+        fires(
+            &status("offline", "online", two()),
+            WAN,
+            Severity::Info,
+            &[
+                "not online for mwan3",
+                "wwan is up and has the default route",
+            ],
+        );
+        for bad in ["offline", "error"] {
+            let report = status("offline", bad, two());
+            let found = of(&report, WAN);
+            assert_eq!(found.len(), 2, "{report:#?}");
+            assert!(
+                found.iter().all(|f| f.severity() == Severity::Warn),
+                "{report:#?}"
+            );
+            // The backup is offline for mwan3, so it does not excuse a lost link.
+            let now = json!([lost_on("wan", "eth1"), uplink("wwan", "wlan0", "0.0.0.0")]);
+            let report = status("online", bad, now);
+            assert!(
+                of(&report, WAN)
+                    .iter()
+                    .all(|f| f.severity() == Severity::Warn),
+                "{report:#?}"
+            );
+        }
+    }
 }
