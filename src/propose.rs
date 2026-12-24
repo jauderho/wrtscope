@@ -3,7 +3,7 @@
 //! A proposal needs a measured problem, a limit that the owner set, and a scan that shows a
 //! better place. Everything else is a reason for no proposal.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -232,7 +232,7 @@ struct Input<'a> {
     all: BTreeMap<String, Result<Vec<Radio>, String>>,
     tracks: Vec<Track<'a>>,
     /// BSSIDs of our own interfaces.
-    own: Vec<Mac>,
+    own: HashSet<Mac>,
     limit: f64,
 }
 
@@ -437,12 +437,28 @@ pub fn propose(snapshots: &[Snapshot], limit: Option<f64>) -> Outcome {
         ));
         return out;
     };
+    // The channel of a device that was not read is not known, and can be the one proposed.
+    let missing: BTreeSet<&str> = snapshots
+        .iter()
+        .filter(|s| newest.taken_ms.saturating_sub(s.taken_ms) <= MAX_SCAN_AGE_MS)
+        .flat_map(|s| &s.devices)
+        .map(|d| d.name.as_str())
+        .filter(|name| !newest.devices.iter().any(|d| d.name == *name))
+        .collect();
+    if !missing.is_empty() {
+        let names = Vec::from_iter(missing).join(", ");
+        out.skipped.push(skip(
+            "site".into(),
+            format!("the newest snapshot does not have {names}: run `wrtscope collect`"),
+        ));
+        return out;
+    }
     let all: BTreeMap<String, _> = newest
         .devices
         .iter()
         .map(|d| (d.name.clone(), radios(d)))
         .collect();
-    let own = own_bssids(&newest.devices);
+    let own = own_bssids(snapshots);
     let input = Input {
         snapshots,
         newest,

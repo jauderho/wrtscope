@@ -1,5 +1,7 @@
 //! Scan rows: the networks that a radio hears. Shared by `propose` and `check`. No I/O.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::radio::{Band, radios, reply};
@@ -83,10 +85,12 @@ pub(crate) fn bssid(device: &DeviceSnapshot, name: &IfName) -> Option<Mac> {
     Mac::parse(info.get("bssid")?.as_str()?).ok()
 }
 
-/// BSSIDs of our own interfaces, on all devices.
-pub(crate) fn own_bssids(devices: &[DeviceSnapshot]) -> Vec<Mac> {
-    devices
+/// BSSIDs of our own interfaces. Older snapshots count, because the newest one can have only
+/// some of the devices.
+pub(crate) fn own_bssids(snapshots: &[Snapshot]) -> HashSet<Mac> {
+    snapshots
         .iter()
+        .flat_map(|s| &s.devices)
         .flat_map(|d| {
             radios(d)
                 .unwrap_or_default()

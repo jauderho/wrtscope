@@ -138,6 +138,16 @@ mod t {
         all[0]
     }
 
+    /// `collect --device` reads one AP. The other APs are still ours.
+    #[test]
+    fn an_own_ap_that_is_not_in_the_newest_snapshot_is_not_a_neighbor() {
+        let mut site = site_of(2, 2, 0);
+        site[1].devices.truncate(1);
+        scan(&mut site, 1, vec![row(0x12, 5180, -40)]);
+        let report = check(&site);
+        assert!(found(&report).is_empty(), "{:?}", found(&report));
+    }
+
     fn says(finding: &Finding, part: &str) -> bool {
         finding.evidence().iter().any(|e| e.contains(part))
     }

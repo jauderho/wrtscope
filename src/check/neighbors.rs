@@ -1,5 +1,7 @@
 //! Rule 16: strong networks of others on the frequencies of our radios.
 
+use std::collections::HashSet;
+
 use super::capacity::{air_line, measured};
 use super::clients::NOT_SELF_PERCENT;
 use super::governance::air_unknown;
@@ -53,7 +55,7 @@ fn unfit(radio: &Radio) -> Option<&'static str> {
 }
 
 struct Site<'a> {
-    own: Vec<Mac>,
+    own: HashSet<Mac>,
     own_unknown: bool,
     tracks: &'a [Track<'a>],
     scanned_ms: u64,
@@ -122,7 +124,7 @@ pub(super) fn run(report: &mut Report, nodes: &[Node], tracks: &[Track], recent:
         return;
     };
     let mut site = Site {
-        own: own_bssids(&newest.devices),
+        own: own_bssids(recent),
         own_unknown: own_bssid_unknown(nodes),
         tracks,
         scanned_ms: 0,

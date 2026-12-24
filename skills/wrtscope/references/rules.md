@@ -220,7 +220,8 @@ Words used below:
   interface, not on air, or with unknown frequencies.
 - Causes: networks of neighbors near the AP, wide channels.
 - Next: `wrtscope propose`, which names a better channel only when it has the proof.
-  `wrtscope collect --neighbors --device <NAME>` disturbs clients: ask the owner first.
+  `wrtscope collect --neighbors --device <NAME>` disturbs clients: ask the owner first. Then
+  run `wrtscope collect`, because `propose` needs all devices in the newest snapshot.
 - A person can: agree on channels with the neighbor, move the AP, or use a smaller width.
 - Wrong if: a new scan shows no network at -72 dBm or more on these frequencies.
 

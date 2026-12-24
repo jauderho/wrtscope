@@ -336,6 +336,31 @@ mod t {
         assert_eq!(propose(&all, LIMIT).proposals[0].to, Channel::Fixed(153));
     }
 
+    /// `collect --device` reads one AP. The channel of the other one is then not known.
+    #[test]
+    fn an_ap_that_is_not_in_the_newest_snapshot_stops_all() {
+        let mut all = site(&[ONE, TWO], T0);
+        all[12].devices.truncate(1);
+        let found = propose(&all, LIMIT);
+        assert!(found.proposals.is_empty(), "{:?}", found.proposals);
+        assert!(reason(&found, "site").contains("ap-two"));
+        // An AP that was not read for more than a day is gone.
+        for (n, snapshot) in all.iter_mut().enumerate().take(12) {
+            if n > 0 {
+                snapshot.devices.truncate(1);
+            }
+        }
+        all[0].taken_ms = all[12].taken_ms - 24 * 3_600_000 - 1;
+        assert!(
+            !propose(&all, LIMIT)
+                .skipped
+                .iter()
+                .any(|s| s.subject == "site")
+        );
+        all[0].taken_ms += 1;
+        assert!(reason(&propose(&all, LIMIT), "site").contains("ap-two"));
+    }
+
     #[test]
     fn at_24_only_1_6_and_11() {
         let two = Ap {
