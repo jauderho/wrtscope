@@ -1,0 +1,733 @@
+# wrtscope: a uniscope for OpenWrt
+
+Plan for a CLI that records an OpenWrt network, diagnoses it, and then **improves it with
+changes that the evidence supports**. The first two parts are modelled on [uniscope](https://github.com/igrigorik/uniscope) v1.0.0
+(`bf5a9ff`, MIT), which never writes to the network. The third part is new.
+
+Status: **Phases [1](#phase-1-record) (record), [2](#phase-2-configuration) (configuration) and
+[3](#phase-3-measurement) (measurement) are built. All later phases are plans.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
+[packages that fill the gaps](#packages-that-fill-the-gaps) are listed after it, then
+[how changes are made](#improving-the-network).
+
+Claims are graded the way uniscope grades them:
+
+- **Sourced**: read in OpenWrt source on 2026-12-23. Component heads were used, plus
+  the pinned `rpcd`, `netifd` and `hostapd` versions of 25.12 and 24.10 where noted.
+- **Reasoned**: follows from something sourced.
+- **Assumed**: plausible and unverified.
+- **Measured**: seen on real access points, with read-only calls and
+  samples of about one minute: ath9k and ath10k radios on 25.12, and mt7622 and mt7915
+  radios (the mt76 driver) on 23.05. This is not a corpus, so
+  [Phase 0](#phase-0-capture-real-devices) still comes first.
+
+## What uniscope does
+
+It keeps history that the controller overwrites, and it refuses to guess.
+
+| Layer | Commands | Job |
+|---|---|---|
+| Record | `collect` | Append compressed snapshots (state) and events (transitions) to a local log |
+| Read | `inspect`, `series`, `history` | Show the newest state, one metric over time, every observed config transition |
+| Diagnose | `check`, `diff` | 36 deterministic rules, and config changes labelled by what is known of their origin |
+| Experiment | `predict`, `grade` | Write down a measurable expectation, then score it against later samples |
+| Operate | `doctor`, `prune`, `config`, `skills` | Health of the tool, retention, settings, the bundled agent skill |
+
+wrtscope adds a sixth layer, **Improve**: `propose`, `apply` and `undo`.
+
+These properties are the product. wrtscope changes the first and keeps the rest:
+
+- uniscope has no write path at all. In wrtscope, observing cannot write, and changing is a
+  separate command with its own login ([Decision 7](#decision-7-a-separate-write-path)). Both
+  use a closed list of possible requests.
+- A finding cannot be built without evidence and a falsifier.
+- Missing input gives `INDET`, never "healthy". Absent is never zero.
+- Every number carries its window and its vantage.
+- A gap in collection is a written record.
+- Predictions are recorded before the change and cannot be edited.
+- Analysis is offline and pure: no I/O and no clock inside a rule.
+
+## What is different on OpenWrt
+
+| Topic | UniFi | OpenWrt | Consequence |
+|---|---|---|---|
+| Topology | One controller sees every device | Each device knows only itself | wrtscope owns the inventory and joins devices into one site snapshot |
+| Config and telemetry | Mixed in one `stat/device` object | Config is UCI, telemetry is ubus and sysfs | No long hand-kept telemetry list. All collected UCI options count as config |
+| Radio airtime and retries | Trailing averages over an undocumented window | Cumulative counters | Subtracting two snapshots gives a **declared** window |
+| Hourly history | Controller keeps some | None | Nothing to backfill. Trends start with the first `collect` |
+| Admin change log | Partial, field-level | None. Only logins are logged | `⚠ UNLOGGED` cannot be ported as is. An [optional helper](#an-audit-log-for-openwrt) recovers the time of each write |
+| Event log | Controller database | RAM ring buffer, lost at reboot | Poll often. Entry ids make gaps provable |
+| Neighbors | Passive background scan | A scan must be triggered | Neighbor data is opt-in |
+| Hardware | One vendor | Many drivers | A counter may exist but never move. Support must be inferred per radio |
+
+## Architecture
+
+```text
+ OpenWrt devices (AP, router, switch)
+   uhttpd /ubus  ->  rpcd ACL (read-only login)
+                         |  closed (object, method, args) registry
+                         v
+ collect --snapshot | --events          networked, cannot write
+                         |  secrets fingerprinted before disk
+                         v
+ THE LOG   sites/<site>/snapshots/*.json.zst
+                       /events/<device>.jsonl
+                       /collector_runs.jsonl  /ledger.jsonl
+                         |  pure functions
+                         v
+ inspect  check  diff  history  series  grade
+                         v
+ judgment: a person, or an agent with the bundled skill
+                         v
+ propose  ->  approval by a person  ->  apply  ->  grade  ->  keep or undo
+                                          |
+                                          v  separate login, closed action catalog
+                                     one OpenWrt device, with automatic rollback
+```
+
+wrtscope runs off the router, on a Mac or Linux host. Flash wear, small storage and
+clocks without a battery make the router a poor place for the log.
+
+### Decision 1: Rust, reusing uniscope's vendor-neutral modules
+
+uniscope's core does not know about UniFi. Copy it with its MIT notice, and replace the
+vendor edge. Do not try to make one binary serve both: uniscope states "one vendor, done
+properly" as a tenet.
+
+| uniscope module | Plan |
+|---|---|
+| `types`, `quiet`, `grade`, `diff`, `history` | Reuse almost unchanged |
+| `log` | Reuse. Widen fetch records from `endpoint` to `(device, source)` |
+| `ruleset` | Reuse the overlay, thresholds and redaction. Replace the classification data |
+| `check/mod` (`Finding`, `Indeterminate`, catalog) | Reuse unchanged |
+| `series` | Reuse point, window and summary types. Add counter deltas |
+| `attribute` | Reuse prediction matching. Rewrite corroboration ([Decision 5](#decision-5-a-new-label-in-place-of-unlogged)) |
+| `check/*` rules | Keep ids, structure and wording. Change the inputs |
+| `registry`, `transport`, `collect`, `events`, `fields` | Rewrite |
+| `cli/*` | Reuse. Replace controller flags with an inventory |
+| Test tooling: mutation script, read-only guard, hostile-peer tests, generated transcripts, fixture redactor | Port |
+
+wrtscope is BSD-3-Clause and uniscope is MIT. They are compatible, but copied files must
+keep the MIT copyright notice.
+
+### Decision 2: ubus over HTTPS, with a read-only login for collection
+
+| Option | Verdict |
+|---|---|
+| **ubus JSON-RPC over HTTPS** | **Chosen.** rpcd enforces an ACL on the device, so a stolen collection credential still cannot write |
+| SSH and shell commands | Rejected as default. Stock OpenWrt has only `root`, so least privilege depends on a forced command. Possible later for devices without `uhttpd` |
+| Prometheus exporter | Rejected. It has no config, no events and no secrets boundary |
+| An agent on the device | Rejected. It must be packaged and trusted on each architecture |
+
+For collection, this is stronger than uniscope's guarantee. There, read-only rests on client
+code and a viewer key. Here the client registry **and** the device ACL must both fail.
+
+Setup per device: install `uhttpd-mod-ubus` if it is missing, add one `login` section to
+`/etc/config/rpcd` with `list read 'wrtscope'` and **no** `write` list, and add one ACL
+file, `/usr/share/rpcd/acl.d/wrtscope.json`. `wrtscope config acl` prints both for review.
+The user installs them, because wrtscope never grants itself access.
+
+Tested on OpenWrt 25.12.7 in a container, with this ACL: each planned read of an object that
+exists succeeded, and `uci set`, `system reboot` and a read of `/etc/shadow` were refused.
+
+Transport rules carried over: HTTPS required and certificates verified by default, explicit
+opt-outs, no redirects, bounded responses, credentials from the environment (the OS
+keychain is planned), and error text that never repeats a response body. Two additions:
+
+- OpenWrt certificates are self-signed. Support pinning a SHA-256 certificate fingerprint
+  per device, so that `--tls-insecure` is not the normal case.
+- `session.login` creates a temporary session on the device, so each run also calls
+  `session.destroy`. These are the only two calls that touch device state. The security
+  document must say so.
+
+### Decision 3: one site snapshot per run
+
+Several rules compare access points with each other. A snapshot therefore holds every
+device in the inventory, plus an outcome for each `(device, source)` pair. A device that
+is down is recorded as failed, and the run continues.
+
+```toml
+[[device]]
+name = "ap-office"
+url  = "https://192.168.1.2"
+role = "ap"               # router | ap | switch
+uplink_port = "wan"       # optional; without it, uplink findings say "port", not "uplink"
+changes = "never"         # never (default) | approve
+```
+
+The stable device key is the MAC address from the device, never the name or the IP. Each
+snapshot also stores the device clock beside the collector clock. Events from two access
+points can only be ordered if the skew between them is known.
+
+`system.info` reports local time and does not state the time zone. The skew is therefore
+known only modulo 15 minutes, and it is recorded as unknown when it is more than 2 minutes.
+
+After five failed calls in a row to one device, the rest are recorded as failed and are not
+sent. Without this limit, a device that hangs costs one timeout for each call.
+
+### Decision 4: secrets never reach the log
+
+uniscope stores Wi-Fi passphrases in its snapshots and warns about it. rpcd cannot help
+here: its UCI ACL works per config file, not per option, so read access to `wireless`
+includes the keys (Sourced).
+
+The collector replaces secret values in memory with `hmac:<hex>`, using a local random key.
+A changed passphrase still shows as a change, and its value is never stored. This covers
+Wi-Fi keys, SAE and RADIUS secrets, PPPoE passwords, WireGuard private and preshared
+keys, and DAWN's `shared_key` and `iv`. The same projection applies to
+`network.wireless status`, which repeats the wireless config. An option whose name matches a
+secret pattern is fingerprinted even if unknown. This includes `name=value` lines inside a
+value, such as `wpa_passphrase=` in `hostapd_options`, and passwords in URLs.
+
+Limits:
+
+- Someone who has both the log and the local key can still test guesses against a weak
+  passphrase.
+- A password in free text, with no `=` and no secret option name, is not found. An example is
+  `password x` in `pppd_options`.
+
+### Decision 5: a new label in place of UNLOGGED
+
+On UniFi, `⚠ UNLOGGED` is meaningful because the controller normally logs admin changes.
+OpenWrt never records which option changed (Sourced: rpcd's `uci` code writes no log
+line). The label would fire on every change and mean nothing.
+
+What OpenWrt does give:
+
+- LuCI logs accepted and failed logins with user and source address (Sourced). dropbear
+  logs each SSH login and exit, with the key fingerprint (Measured).
+- `file.stat` gives the modification time of `/etc/config/<name>` (Measured). This can
+  narrow the bracket between two snapshots, provided the device clock was set at the time.
+- The optional [audit helper](#an-audit-log-for-openwrt) logs every write, so a change that
+  is undone between two snapshots still leaves a trace.
+
+| Label | Meaning |
+|---|---|
+| `✓ ATTRIBUTED <id>` | A prediction recorded before the window claims this change |
+| `· login in window` | Nobody claims it. Someone logged in during the window. This is not authorship |
+| `⚠ NO LOGIN SEEN` | Nobody claims it, and the log covers the window without a gap and shows no login |
+| `? coverage unproven` | The log has a gap, restarted, or was not polled past the window |
+
+`⚠ NO LOGIN SEEN` is the strong label. Its precondition must be printed with it: a session
+opened before the window, a script, a package upgrade and a serial console all look the same.
+
+### Decision 6: prove event coverage with log ids
+
+`log.read` returns `id`, `time` (ms), `priority` and `msg`. The id increases by one per
+entry (Sourced: `ubox/log/syslog.c`). If the oldest entry returned has an id above
+`cursor + 1`, entries were lost, and a `Gap` is written. An id lower than the cursor, or a
+new boot, means the buffer restarted, which is also a `Gap`.
+
+The buffer is 128 KB on a default install and lives in RAM. With a 64 KB
+buffer, real devices held about 650 entries with unbroken ids, covering 46 minutes and
+less, down to **6 minutes** (Measured). Most entries were 802.11k beacon traffic caused by the
+steering daemon.
+
+Poll every two minutes. Each run records the time the buffer covers. `doctor` warns when
+that is less than three polling intervals, and suggests a larger `log_size` or remote syslog.
+
+### Decision 7: a separate write path
+
+| Part | Can write? | Login |
+|---|---|---|
+| `collect`, `doctor` | No. The write requests are not in its registry | `wrtscope`, read-only |
+| `inspect`, `check`, `diff`, `propose`, `grade` | No. They are offline | None |
+| `apply`, `undo` | Yes, only the [action catalog](#action-catalog) | `wrtscope-apply`, optional |
+
+- A device without the second login, or with `changes = "never"`, cannot be changed. This is
+  the default, so using wrtscope only to observe stays possible.
+- The scheduled job uses only the read-only login.
+- rpcd limits writes by config file, not by option (Sourced). A login that can set the channel
+  could also set the Wi-Fi password. The option-level limit is therefore wrtscope's own code,
+  and the write login needs stronger protection than the read login. Keep it in the OS
+  keychain, never in the environment of a scheduled job.
+
+## Data sources
+
+Everything here is read through ubus. "Base" means a normal image with LuCI.
+
+| Source | Call | Gives | Availability |
+|---|---|---|---|
+| Identity | `system.board`, `system.info` | Model, board name, release, kernel, uptime, clock, memory | Base |
+| Config | `uci.configs`, `uci.get` | Declared settings. Allow-list: `wireless`, `network`, `system`, `dhcp`, `firewall`, `usteer`, `dawn`, `mwan3`, `sqm`, `wifi_schedule` | Base |
+| Radio state | `network.wireless.status`, `iwinfo.info` | Interface-to-radio map, channel, center channel, power, noise, HT mode | Base |
+| Power limits | `iwinfo.txpowerlist` | Highest permitted power | Base |
+| Airtime | `iwinfo.survey` | Active, busy, rx and tx time, noise per frequency | Base, from 23.05 to 25.12. Driver-dependent |
+| Clients | `iwinfo.assoclist` | Signal, average signal, noise, rates, packets, retries, connected time, mesh link state | Base |
+| BSS state | `hostapd.<if>.get_status`, `get_clients` | Real channel, channel utilization, CAC state, 802.11k/v counters, client capabilities, rx and tx airtime per client | Base. Airtime is driver-dependent |
+| Ports | `network.device.status` | Speed, carrier, error counters, modes supported locally and advertised by the peer | Base |
+| Switch ports | `luci.getSwconfigPortState` | Speed and link of ports behind an older `swconfig` switch | Base with LuCI, on devices without DSA |
+| Interfaces | `network.interface.dump` | WAN up, uptime, errors | Base |
+| Kernel files | `file.read`, exact paths | `/proc/stat`, thermal and hwmon sensors, `carrier_changes`, bridge port state | Base. Sensors vary |
+| Hostnames | DHCP leases file | Client names | The DHCP server only |
+| Events | `log.read` | hostapd, netifd, kernel and login messages | Base |
+| Steering | `dawn.get_hearing_map` or `usteer.get_clients` | Signal of one client at several APs at the same time | Optional: `dawn` (Measured) or `usteer` |
+| Neighbors | `iwinfo.scan` | Nearby BSSs with channel, width and signal | Base, opt-in |
+| PoE | `poe` ubus object, or `pse` in port status | Budget and per-port power | Optional: `realtek-poe`. `pse` is in netifd's main branch, not 25.12 |
+| WAN latency | `file.exec` of one exact `ping` command | Round-trip time and loss | Opt-in |
+
+`file.exec` ACLs can match the full command line (Sourced), so the ACL permits that one
+`ping` and nothing else.
+
+### Traps in this data
+
+Each needs a test.
+
+1. **Unsupported counters look like zero.** `iwinfo` clears each entry and always emits
+   every field, so an unsupported counter arrives as `0`, not as absent (Sourced). A counter
+   that stays at zero across a whole series while traffic flows is "not supported".
+2. **Survey noise is an unsigned byte.** `157` means -99 dBm (Measured). `0` means the
+   frequency was not visited, not 0 dBm. The mt7915 radios always
+   report `0`, even on the channel in use, so noise is `INDET` there (Measured).
+3. **Retries and packets use different units.** The kernel counts `tx_packets` in MSDUs and
+   `tx_retries` in MPDUs (Sourced). With aggregation, the quotient is an index and not a
+   true percentage. uniscope's retry thresholds cannot be reused without calibration.
+   One mt7622 client gained 17 retries for 6 packets. On mt7915, `retries` and `failed` are
+   almost the same number for every client, so they cannot both mean what
+   their names say (Measured).
+4. **`rx_time` includes other networks' frames on some drivers.** Over 60 seconds, the
+   ath9k radio reported 16.4% busy, 14.8% rx and 0.8% tx, with one nearly idle client, so
+   that rx was almost all neighbors. The ath10k radio, with no clients, reported 10.4% busy and
+   almost no rx (Measured). So `busy - rx - tx`, the direct translation of uniscope's
+   formula, reads near zero on a radio surrounded by neighbors. Use
+   `busy - tx - (rx airtime of our own clients)`, with the last term from
+   `hostapd.get_clients`. Two more limits (Measured):
+   - On mt7622, rx was **larger than busy** (39% and 23%). Never subtract survey rx.
+   - On mt7915, per-client **tx** airtime added up to seven to nine times the radio's own tx
+     time. Always take tx from the survey, never from the clients.
+5. **Counters reset.** Discard an interval if the device rebooted, the frequency changed,
+   any counter went down, or the client reassociated (`connected_time` is too small).
+6. **Anonymous UCI sections have unstable names.** `cfg033579` contains the section's
+   position and a content hash (Sourced: `uci/list.c`). Use the section name if it is set,
+   otherwise a natural key: device, network and SSID for a `wifi-iface`, MAC for a DHCP
+   host, name for a firewall rule. Otherwise use the index, and say so in the output.
+7. **The network port may not be the cable.** On `swconfig` devices, `eth0` is the internal
+   link to the switch chip. It always reads `1000F`, with an empty peer list, whatever the
+   cable does (Measured). Treat an empty peer list as `INDET` and read the switch instead.
+   On the device sampled, `getSwconfigPortState` also returned 29 stale rows before the 7 real
+   ones, so keep the last row for each port. A device without such a switch answers
+   `{"error": "No such switch"}` with ubus status 0 (Measured in a container).
+8. **Staged edits are invisible.** rpcd keeps uncommitted changes per session. wrtscope sees
+   committed config only.
+9. **"Up" may be false.** On one device a radio failed to load its firmware at boot and sent
+   nothing. `network.wireless status` still reported `up: true`, `iwinfo` still gave a
+   channel, and the survey active time still advanced (Measured). The proof was the missing
+   `hostapd.<if>` object. Decide "on air" from hostapd, never from netifd.
+   hostapd can be wrong too. After firmware crashes, one ath10k radio sent nothing for days
+   while hostapd still reported `ENABLED`, and the active and busy times still advanced
+   (Measured). The transmit time stood still. Healthy radios used at least 0.3% of the active
+   time to transmit, because beacons never stop. `ap_health.radio_silent` checks this.
+10. **Roams cross clocks.** A roam is a disconnect on one device and a connect on another.
+    Correct for the recorded skew, and refuse to order events closer together than the
+    remaining error.
+
+## Rules: all 36 mapped
+
+- **Port**: same logic and default, new decoder.
+- **Adapt**: same question, but the inputs, wording or threshold must change.
+- **Conditional**: works only with an optional package or flag, and is `INDET` without it.
+- **Drop**: no OpenWrt equivalent.
+
+Rule ids stay the same, so uniscope's explainers and habits carry over.
+
+### Governance and WLAN (14)
+
+| # | Rule | Decision | OpenWrt input and changes | Phase |
+|---|---|---|---|---|
+| 1 | `governance.channel_auto` | Adapt | UCI `channel` is `auto` or unset. hostapd selects when the radio starts, not nightly, so rewrite the explanation. Keep the mesh and uplink exception | 2 |
+| 2 | `governance.channel_not_in_effect` | Port | UCI `channel` against `hostapd.get_status`. Attach radar events once Phase 4 exists. A client-mode interface on the radio also forces the channel. An enabled AP interface with no hostapd object is **not on air**, which is a Warn and not `INDET` (trap 9) | 2 |
+| 3 | `governance.width_not_in_effect` | Port | UCI `htmode` against operating width. `INDET` during CAC. Name `noscan` and 20/40 coexistence as causes on 2.4 GHz | 2 |
+| 4 | `governance.tx_power_auto_or_max` | Adapt | UCI `txpower` unset, or operating power at the top of `txpowerlist`. Only with two or more APs | 2 |
+| 5 | `governance.tx_power_band_imbalance` | Port | `iwinfo` power per band. Antenna gain is usually unknown, so use uniscope's conducted-power fallback and say so | 2 |
+| 6 | `governance.band_2g_overlap_risk` | Port | Operating channel and width. Name the 1/5/9/13 plan when the country allows it | 2 |
+| 7 | `governance.min_rssi_active` | Adapt | UCI `rssi_reject_assoc_rssi` and `rssi_ignore_probe_request`. These refuse entry and do not kick, so rewrite the explanation | 2 |
+| 8 | `governance.wlan_roaming_assistant_active` | Adapt | DAWN's `kicking` mode (3, both methods, when it is not set: Sourced) and RSSI settings, or `usteer` thresholds such as `min_snr`. This is where kicks happen on OpenWrt. Silent when neither is installed | 2 |
+| 9 | `governance.wlan_protocol_hygiene` | Adapt | All five checks: SSIDs per radio, 802.11b rates (`legacy_rates`, `cell_density`, rate lists), `dtim_period` of 1, 802.11r without 802.11k, `ieee80211w` of 2 on WPA2-only | 2 |
+| 10 | `governance.optimizer_state` | Adapt | No central optimizer exists. Report what may change radios unattended: `wifischedule` entries, `auto` channels, and an active steering daemon. Silent when there is none | 2 |
+| 11 | `governance.firmware_skew` | Port | Release and revision, grouped by `board_name` | 2 |
+| 12 | `governance.dfs_radar_recurring` | Adapt | `DFS-RADAR-DETECTED` lines from hostapd. Same counts: Info at 2, Warn at 3 | 4 |
+| 13 | `governance.collector_behind_binary` | Port | Recorded sources against planned sources, per device | 1 |
+| 14 | `governance.collector_transport_failures` | Port | Same 10% line. Name the failing device | 1 |
+
+### Capacity (5)
+
+| # | Rule | Decision | OpenWrt input and changes | Phase |
+|---|---|---|---|---|
+| 15 | `capacity.own_site_channel_overlap` | Port | Operating spans across devices. Exclude pairs that share a mesh or uplink. Corroborate with interval airtime | 2 |
+| 16 | `capacity.neighbor_cci_strong` | Conditional | `iwinfo.scan`, only with `collect --neighbors`. A scan leaves the channel and can disturb clients | 7 |
+| 17 | `capacity.ap_retry_share` | Adapt | No controller buckets. Sum client deltas over all radios into hourly buckets. Declare that it shares inputs with rule 18. New threshold | 3 |
+| 18 | `capacity.radio_tx_retry_sustained` | Adapt | Sum client deltas per radio. The window is known, so the Info cap can be lifted after calibration | 3 |
+| 19 | `capacity.airtime_not_self_sustained` | Adapt | Survey deltas: busy, minus own tx, minus own clients' rx airtime (trap 4). Without per-client rx airtime, use `busy - tx`, call it an upper bound, and stay at Info | 3 |
+
+### Coverage and throughput (4)
+
+| # | Rule | Decision | OpenWrt input and changes | Phase |
+|---|---|---|---|---|
+| 20 | `coverage.classification` | Adapt | UCI is all config, so report what is **not** watched: config packages on the device that are outside the allow-list | 2 |
+| 21 | `coverage.client_signal_sustained` | Adapt | Median of `signal_avg` samples in collector-built hourly buckets. Same -72 dBm line. Needs more than one sample per hour | 3 |
+| 22 | `throughput.client_rate_concentrated_low` | Port | `assoclist` rx rate. Same 6 Mbps and 80% lines | 3 |
+| 23 | `throughput.client_tx_retry_sustained` | Adapt | Retry deltas per client. New threshold. The fixed-AP sub-check has no equivalent. Power-save state is not exposed, so report `inactive` time instead | 3 |
+
+### Roaming (3)
+
+| # | Rule | Decision | OpenWrt input and changes | Phase |
+|---|---|---|---|---|
+| 24 | `roaming.client_alternate_ap_observed` | Port | Signal per AP across snapshots. With DAWN or `usteer`, several APs hear the client at the same time, which removes the "client simply moved" explanation | 3 |
+| 25 | `roaming.client_ping_pong` | Adapt | Build roams from `AP-STA-CONNECTED` and `AP-STA-DISCONNECTED` on different devices. Signal class is `INDET` without a steering daemon | 4 |
+| 26 | `roaming.client_roam_sticky_or_degraded` | Conditional | Needs signal at the moment of the roam. hostapd does not log it. `usteer` does when `event_log_types` is set. With DAWN, use the 802.11k beacon reports in the hostapd log (Measured). They show how the **client** hears each AP, a view uniscope never has | 7 |
+
+### AP and wired health (9)
+
+| # | Rule | Decision | OpenWrt input and changes | Phase |
+|---|---|---|---|---|
+| 27 | `ap_health.uplink_speed_below_max` | Adapt | Speed against local **and** peer modes. uniscope cannot separate a slow peer from a bad cable. Here, a link below what both ends advertise points at the cable. Two 100 Mbps ports were cleared this way, because their peers offer no more (Measured). On `swconfig` devices the peer is unknown, so keep uniscope's wording | 2 |
+| 28 | `ap_health.poe_budget_high` | Conditional | `poe.info` from `realtek-poe`, or `pse`. Same 75% and 85% lines | 7 |
+| 29 | `ap_health.port_speed_renegotiated` | Port | Port speed across snapshots | 3 |
+| 30 | `ap_health.port_errors_or_flaps_climbing` | Adapt | `rx_crc_errors`, `rx_errors`, `tx_errors`, and `carrier_changes` for flaps. Bridge port state for STP. No transition counter, so count changes from the log. Error counters are `INDET` behind a `swconfig` switch | 3 |
+| 31 | `ap_health.cpu_elevated_above_baseline` | Adapt | `/proc/stat` deltas give a true average over the interval. Same 25-point rise | 3 |
+| 32 | `ap_health.device_temperature_elevated` | Adapt | Thermal zones and hwmon. Some devices have only a radio sensor, others also have a CPU sensor (Measured). Baseline per sensor, because radio chips run hotter than a chassis. `INDET` without sensors | 3 |
+| 33 | `ap_health.device_reboot_observed` | Port | `system.info` uptime. Also fire when uptime is shorter than the interval, which closes a blind spot uniscope documents | 3 |
+| 34 | `ap_health.vap_anomalies_persistent` | Drop | Reads UniFi's private anomaly scores. The conditions behind them are measured directly by rules 17 to 23 | - |
+| 35 | `ap_health.mesh_backhaul_degraded` | Adapt | 802.11s peers and client-mode uplinks: signal minus noise against 20 dB, plus link flaps. Where noise is `INDET` (trap 2), only the flaps count. Wired-to-wireless fallback needs `uplink_port`. Hop count comes later | 3 |
+
+One rule is new and is not one of the 36:
+
+| Rule | OpenWrt input | Phase |
+|---|---|---|
+| `ap_health.radio_silent` | hostapd says `ENABLED`, but the survey transmit time is below 0.05% of the active time in each of the two newest intervals (trap 9). `INDET` when the driver never counted transmit time | 3 |
+
+### WAN (1)
+
+| # | Rule | Decision | OpenWrt input and changes | Phase |
+|---|---|---|---|---|
+| 36 | `wan.health_degraded` | Adapt | Interface state, errors and uptime resets, plus netifd link-loss events and `mwan3` status when present. OpenWrt has no built-in probe, so latency and loss are `INDET` unless the opt-in ping is on | 4 |
+
+### Thresholds
+
+Keep uniscope's defaults, each with its evidence grade, except these:
+
+| Key | Change |
+|---|---|
+| `ap_retry_pct`, `client_tx_retry_pct` | Units and meaning differ by driver (trap 3). Ship as Assumed, and hold rules 17, 18 and 23 at Info until calibrated |
+| `airtime_not_self_pct` | Keep 40%, applied to the corrected value in trap 4 |
+| `device_temp_warn_c` | Keep 85 °C for the SoC. Radio sensors use only the baseline rise until data exists |
+
+## Packages that fill the gaps
+
+All of these are in the official 25.12.7 feeds. **None is required.** `doctor` lists which
+are present, and a rule that needs one says so in its `INDET` reason.
+
+| Missing next to UniFi | Package | What it adds | Verdict |
+|---|---|---|---|
+| Admin audit log | `inotifywait` | Time of every config file write | **Recommended**, see below |
+| Admin audit log | `auditd`, `audit-utils` | User, process and time of each write | Needs a custom image, see below |
+| Lasting event history | None. `logd` can already forward to a syslog server (`log_ip`) | Survives reboots and floods | **Recommended** where a server exists. Remote copies lose the log ids, so gaps cannot be proven from them alone |
+| Same-time signal at several APs, steering events | `dawn` or `usteer` | Rules 8, 24, 25 and 26 | Use what is already installed. Do not install one only for wrtscope, because it changes client behavior |
+| PoE budget and draw | `realtek-poe` | The `poe` ubus object with budget and consumption | Use on supported Realtek switches. `poemgr` covers some other hardware |
+| Switch neighbor names | `lldpd` | Which device is on each port | Optional. Makes rule 27 evidence clearer |
+| WAN probe | `mwan3` | Its own link tracking | Use its status if it is installed. Otherwise use the opt-in ping |
+| Hourly history | `collectd`, `prometheus-node-exporter-lua` | Metrics for dashboards | Not used. `collect` already samples the same sources with a known window |
+| Scheduled radio changes | `wifischedule` | Turns Wi-Fi on and off by time | Read its config for rule 10 |
+| Config history | `git`, `openwisp-config` | Versioned config on the device, or a central controller | Not used. `git` is 4.5 MB, and snapshots do this off the device |
+| VAP anomaly scores | None found | - | Rule 34 stays dropped |
+
+### An audit log for OpenWrt
+
+No package reproduces UniFi's field-level admin log. Three sources together come close:
+
+| Question | Answered by |
+|---|---|
+| **What** changed, old and new value | The snapshot diff |
+| **When**, to the second | The write event from the helper |
+| **Who** may have done it | LuCI and dropbear login lines around that time. This is corroboration, not proof |
+
+Options for the write event:
+
+1. **`inotifywait` and `logger` (recommended).** Together with its library it is a 22 KB
+   download. A small init script watches `/etc/config` and writes one syslog line per
+   change, which `collect --events` then picks up. It also sees edits made by scripts and
+   `vi`. The stock kernel supports inotify (Measured). `wrtscope config audit-helper` prints
+   the script, and the user installs it.
+2. **A procd trigger, no package.** `reload_config` announces each changed config as a
+   `config.change` event (Sourced), and an init script can log it. It misses changes
+   that are applied without `reload_config`.
+3. **`auditd`.** This is the only option that records the user and process. The packages
+   exist, but OpenWrt builds its kernels with `CONFIG_AUDIT` off (Sourced), and none
+   of the devices that were read has audit support (Measured). It needs an image built with
+   `CONFIG_KERNEL_AUDIT=y`. On most devices every login is `root`, so the user adds little.
+
+With the helper, a write at a time when nobody was logged in is much stronger evidence than
+`⚠ NO LOGIN SEEN` alone. If the helper is absent or was not running, nothing may be
+concluded from the lack of write events.
+
+## Improving the network
+
+A finding alone is not a reason to change anything. A change goes through this loop:
+
+1. **Propose** (offline). A finding with enough evidence is matched to one action. The
+   proposal states the evidence, the exact option with old and new value, who is
+   disconnected and for how long, the expected effect as a number, and how to undo it.
+2. **Approve.** A person approves that exact proposal. If the device changed since the
+   snapshot it was based on, the proposal is void.
+3. **Record.** The baseline and the prediction are written to the ledger first. They cannot
+   be edited later.
+4. **Apply.** One change on one device, with automatic rollback armed.
+5. **Check health** before the rollback timer ends. The device answers, each enabled
+   interface is on air in hostapd on the intended channel, and the other devices are still
+   healthy. If any check fails or cannot run, do not confirm, and the device rolls back.
+6. **Grade.** After a declared period, compare with the baseline at the same hours of the
+   day. The result is better, worse or inconclusive, for the changed device **and** for its
+   neighbors.
+7. **Keep or undo.** Better is kept. Worse produces an undo proposal. Inconclusive is
+   reported as such, never as a success.
+
+### Action catalog
+
+This list is closed. Adding an action needs its own preconditions, health check, undo and
+tests.
+
+| Action | Options | Answers rules | Extra precondition |
+|---|---|---|---|
+| Set a fixed channel | `wireless` `channel` | 1, 6, 12, 15 to 19 | Neighbor data for the target channel. Without it, no proposal. Never move a mesh or uplink radio |
+| Set channel width | `wireless` `htmode` | 3, 6, 15, 16, 19 | The radio supports it |
+| Set transmit power | `wireless` `txpower` | 4, 5, 15, 21, 24 | Within `txpowerlist`. Clients near the edge keep enough signal |
+| Correct WLAN options | `legacy_rates`, `dtim_period`, `ieee80211k`, `ieee80211w` | 9 | No current client depends on the old value |
+| Adjust association limits | `rssi_reject_assoc_rssi`, `rssi_ignore_probe_request` | 7 | Client signal history covers a week |
+| Adjust steering | `dawn` or `usteer` thresholds and kicking | 8, 25, 26 | Same daemon version on all APs |
+| Enlarge the log buffer | `system` `log_size` | Event coverage | Enough free memory |
+
+**Advice only.** These findings give a person instructions and never an action: firmware (11),
+cables, PoE and ports (27 to 30), CPU, heat and reboots (31 to 33), mesh placement (35), WAN
+(36), client devices (22, 23), and a radio that failed to start.
+
+**Never changed:** passwords and keys, users and logins, firewall, IP addressing, VLANs and
+bridges, country code, packages, and firmware. An error in most of these can lock the owner
+out or weaken security.
+
+### Safety rules
+
+- **One change at a time** on the whole site. Two changes at once cannot be graded.
+- **Approval is for each change.** An agent may propose, but only a person approves. In a
+  terminal, `apply` shows the exact change and asks. Elsewhere it needs `--approve` with the
+  hash of the proposal.
+- **Production is the default assumption.** Each proposal names the clients that lose their
+  connection. `apply --at` sets a quiet time.
+- **`INDET` never leads to a change.** Neither does a threshold that is still graded Assumed.
+- **A setting that only looks wrong is not enough.** Many config findings are Info, such as
+  an `auto` channel. They support a change only together with a measured problem, such as
+  high airtime, retries or weak signal.
+- **Stop on failure.** After a rollback, that action is blocked on that device until a person
+  clears it.
+- **Every change is recorded** with its proposal, approver, result and undo values, and shows
+  as `✓ ATTRIBUTED` in `diff`.
+
+### How rollback works, and where it does not
+
+OpenWrt already has what this needs. `uci.apply` with `rollback: true` saves the old files,
+applies the new ones and starts a timer, 60 seconds by default. Without `uci.confirm`, the
+device restores the old files by itself, even if it lost its network (Sourced:
+`rpcd/uci.c`). LuCI uses the same mechanism. Its limits (all Sourced or Reasoned):
+
+1. **A restart cancels the rollback.** The timer exists only in rpcd's memory, and the new
+   config is already on flash. If the device loses power in that window, the change stays.
+   The ledger keeps the change open, and the next run must resolve it by health check or undo.
+2. **It restores whole files.** An edit that someone else makes to the same file in the window
+   is lost. `apply` keeps the window short and reports such an edit.
+3. **One at a time.** rpcd refuses a second rollback while one is pending, including one
+   started in LuCI. `apply` then stops.
+4. **`confirm` needs the same session.** The session must outlive the timer.
+5. **A radio may need more time than the timer.** On DFS channels, the radio listens for radar
+   for 60 seconds or longer before it transmits. The timeout must include this.
+
+`undo` is a new change with the recorded old values. It works after the window has closed,
+and it goes through approval and health checks as well.
+
+## Commands
+
+Same verbs, flags and exit codes as uniscope (`0` clean, `1` report has content, `2` could
+not run). `check` gives `1` only for a Warn, because many Info findings are permanent facts.
+Other differences:
+
+| Command | Difference |
+|---|---|
+| `collect` | Reads the inventory. `--device` limits it. `--neighbors` and `--probe-wan` are opt-in. `--backfill` and `--client-events` go away |
+| `collect --dryrun` | New. Prints each call that would be made and makes none |
+| `series` | Tables of airtime, client counters, CPU, temperature and port counters for each interval |
+| `config acl` | New. Prints the rpcd login and ACL, generated from the registry so the two cannot disagree. `--apply` prints the separate write login |
+| `config audit-helper` | New. Prints the optional audit script for review |
+| `propose` | New, offline. Turns findings into proposals, or says why there is none |
+| `apply <id>` | New. Makes one approved change. `--dryrun` prints the calls and makes none |
+| `undo <id>` | New. Restores the values from before a change |
+| `doctor --device` | Checks reachability and TLS. **Fails if the read-only login can write**, by asking `session.access` about write permissions. Lists what the write login may change, if there is one |
+| `inspect wlans`, `ports`, `radios` | Add a device column |
+
+Schedule: `--snapshot` every 15 minutes and `--events` every 2. This is faster than
+uniscope's hourly snapshots because nothing on the device keeps history.
+
+## Phases
+
+Each phase ends in something usable. A rule is done only when a test proves it fires, a
+test proves it stays quiet, a test proves `INDET` on missing input, and a mutation of the
+rule turns a test red.
+
+### Phase 0: capture real devices
+
+Nothing else starts first. Most field semantics above come from source code, and only three
+devices were sampled.
+
+1. Capture every source in the table from at least two devices with different drivers.
+   ath9k, ath10k and mt76 were sampled for this plan. mt76 on 25.12 and a device with
+   ath11k are next → verify: a redacted fixture for each source.
+2. Take two captures one hour apart under load → verify: airtime and retry deltas are
+   plausible, and unsupported counters are listed per driver.
+3. Install the audit helper on a test device. Change a setting in LuCI, with `uci` over SSH,
+   and with `vi` → verify: each write is logged once, with the right file and time.
+4. Try the ACL → verify: every planned read succeeds, and `uci.set`, `file.write`,
+   `system.reboot`, `hostapd.*.del_client`, `hostapd.*.switch_chan`, `dawn.add_mac` and
+   `poe.manage` are refused.
+5. On the test device, apply a channel change with rollback and do not confirm it. Repeat
+   with the network cut, and with a power cut in the window → verify: the first two restore the
+   old config, and the third behaves as described in limit 1. Record how long each driver
+   takes to be on air again.
+
+**Stop and rethink if** rollback fails on a supported release, if the ACL cannot restrict `hostapd.*` to read methods, or if retry and
+survey counters do not move on common drivers.
+
+### Phase 1: record
+
+**Built.** The `collect` command takes a snapshot, so it has no `--snapshot` flag until events
+exist. Tested against OpenWrt 25.12.7 in a container that served redacted replies of real
+access points, and on one access point through the SSH bridge. Not yet run against a real
+device over HTTPS.
+
+Workspace, copied core modules, registry, transport, secret fingerprints, snapshot store,
+`collect --snapshot`, `doctor`, `config`. Rules 13 and 14.
+→ verify: a device unplugged during a run still gives a valid snapshot. No known secret from
+the fixtures appears anywhere in the store. The read-only guard catches a planted write in
+any command except `apply` and `undo`.
+
+### Phase 2: configuration
+
+**Built.** Tested with real UCI replies from OpenWrt 25.12.7 in a container and with redacted
+radio replies of real access points, and on one access point (ath9k and ath10k). Still open:
+
+- There is no config file overlay for thresholds, quiet rules or notes.
+- `uci.dawn`, `uci.usteer` and `uci.wifi_schedule` have no fixtures. Rules 8 and 10 are tested
+  only on replies written by hand.
+- A change of only the order of firewall sections is a note, with exit code 0.
+
+UCI identity, `inspect`, `diff`, `history`, `check`, and the rules that need one snapshot:
+1 to 11, 15, 20 and 27.
+→ verify: two snapshots with only telemetry changes give zero config changes. Reordering
+anonymous sections gives zero changes where a natural key exists.
+
+### Phase 3: measurement
+
+**Built, not calibrated.** The thresholds are uniscope's or assumed. `check` judges the
+newest 100 snapshots, which is 25 hours at one each 15 minutes. Limits:
+
+- Rule 30 counts link changes only on ports with a fixed name (`eth0`, `eth1`, `wan`, `lan1` to
+  `lan4`). Ports behind a `swconfig` switch have no counters, so they are `INDET`. Bridge port
+  state (STP) is not collected.
+- Rule 35 uses the signal-to-noise ratio only. It does not count link flaps yet, so it is `INDET`
+  where noise is not reported.
+- The mt7915 radios give almost the same number for `retries` and `failed` over an interval too
+  (Measured). Rules 17, 18 and 23 stay at Info.
+- `ap_health.radio_silent` was tested on built data only. No recorded snapshot holds a silent
+  radio. Its 0.05% limit comes from six healthy radios and one failure.
+- Rule 15 becomes a Warn when both radios measured 40% or more airtime that is not theirs. An
+  upper bound does not count, because it can be our own traffic.
+- Rule 24 counts only APs that hear the client on the SSID it uses. DAWN's hearing map uses the
+  same SSID names as OpenWrt (Measured). `usteer` replies are not read yet.
+
+Counter deltas, `series`, and rules 17 to 19, 21 to 24, 29 to 33 and 35.
+→ verify: property tests show that no reset, reboot or roam produces a negative or invented
+delta.
+
+### Phase 4: events
+
+Log sync, gaps, roam building, change labels, and rules 12, 25 and 36.
+→ verify: a dropped id range and a reboot each write a `Gap`. `⚠ NO LOGIN SEEN` never appears
+across one.
+
+### Phase 5: experiment and release
+
+**Release blocker:** early development reads a device through SSH as `root`, with
+`tools/dev_ssh_bridge.py`. Before a release, delete the bridge and its test. Each test device must
+use the dedicated read-only login from `wrtscope config acl` over HTTPS, and `wrtscope doctor`
+must report that the login cannot write.
+
+`predict`, `grade`, `prune`, the agent skill with an explainer for each rule, generated
+transcripts, and signed release builds for macOS and Linux.
+→ verify: a full collect, predict, change, collect, grade cycle on a real device.
+
+### Phase 6: improve
+
+`propose`, `apply`, `undo`, the write login and the action catalog. Start with one action, the
+fixed channel, and add the others one by one.
+→ verify: each failure is injected on a test device (no network, power cut, radio not on air,
+edited config, expired session), and each ends in the old config or an open ledger entry,
+never in silence. No proposal comes from `INDET`, from a config finding alone, or from an
+outdated snapshot. Only then is a
+production device changed, with its owner's approval.
+
+### Phase 7: optional sources
+
+Neighbor scan (16), roam signal from `usteer` or beacon reports (26), PoE (28), and the WAN
+ping (36).
+→ verify: each is `INDET`, with a reason that names what to install, when its source is
+missing.
+
+## Not in scope
+
+- Changes outside the action catalog. Use LuCI, SSH or a config manager.
+- Unattended changes. See [Open decisions](#open-decisions).
+- A daemon, dashboards or alerts. Prometheus and `collectd` already do this on OpenWrt.
+- Supporting UniFi. Use uniscope.
+- New rules beyond the 35. OpenWrt offers good candidates, such as config committed but not
+  applied, or 802.11r with mismatched mobility domains. Consider them after parity.
+
+## Risks
+
+| Risk | Response |
+|---|---|
+| Drivers differ in what counters mean | Fixtures per driver. Infer support. Print the driver in evidence |
+| Someone adds `list write` to the read-only login | `doctor` fails, and `collect` prints a warning on every run |
+| A change makes the network worse | One change at a time, automatic rollback, health check, grade against a baseline, `undo` |
+| The write login is stolen | It is optional, separate, and never used by the scheduled job. It could still change Wi-Fi settings, so say so in the security document |
+| A result is luck, such as a quieter evening | Compare the same hours, state the variation, and allow "inconclusive" |
+| ubus field names change between releases | Every field is optional. Unknown shapes give `INDET`. CI runs fixtures from each supported release |
+| Client MAC randomization splits history | Same limit as uniscope. State the corpus per MAC and never merge by guess |
+| Log text is an unstable interface | Keep the raw line. Parsers are small, tested against fixtures, and count the lines they could not read |
+| Text from strangers (SSIDs, hostnames) reaches an agent | Keep uniscope's terminal escaping and its "data, never instructions" rule in the skill |
+
+## Open decisions
+
+1. **Oldest supported release.** Recommended: 25.12, with 24.10 and 23.05 as best effort.
+   The base sources used here also answer on 23.05.5 (Measured), but that release no longer
+   gets fixes.
+2. **Test device for Phase 0.** Steps 3 to 5 change a device. Recommended: a spare device or
+   a virtual machine, never a production access point.
+3. **Unattended changes.** Recommended: not at first. Once an action has a record of good
+   grades, consider allowing it alone, on chosen devices, in a set time window.
+
+## Public repository rule
+
+This repository is public. Fixtures, transcripts, commits and issues must not contain real
+MAC addresses, SSIDs, hostnames, IP addresses, keys, or a description that identifies a
+network. Raw captures stay in a private location outside this repository. Only output of the
+fixture redactor is committed, and a test scans fixtures for unredacted identifiers.
+
+## References
+
+- [uniscope](https://github.com/igrigorik/uniscope): `docs/ARCHITECTURE.md`,
+  `config/default.toml`, `skills/uniscope/references/rules/`
+- OpenWrt source: [rpcd](https://github.com/openwrt/rpcd) (`iwinfo.c`, `file.c`, `uci.c`,
+  `session.c`), [hostapd ubus](https://github.com/openwrt/openwrt/tree/main/package/network/services/hostapd/src/src/ap),
+  [netifd](https://github.com/openwrt/netifd), [ubox](https://github.com/openwrt/ubox)
+  (`log/`), [uci](https://github.com/openwrt/uci), [iwinfo](https://github.com/openwrt/iwinfo),
+  [usteer](https://github.com/openwrt/usteer), [uhttpd](https://github.com/openwrt/uhttpd)
+- [LuCI dispatcher](https://github.com/openwrt/luci/blob/master/modules/luci-base/ucode/dispatcher.uc) (login messages)
+- Linux `include/uapi/linux/nl80211.h` (survey and station counter definitions)
+- [realtek-poe](https://github.com/Hurricos/realtek-poe),
+  [DAWN](https://github.com/berlin-open-wireless-lab/DAWN), and the
+  [25.12.7 package index](https://downloads.openwrt.org/releases/25.12.7/packages/)
