@@ -7,6 +7,7 @@ mod coverage;
 mod events;
 mod governance;
 mod health;
+mod load;
 mod machine;
 mod neighbors;
 mod poe;
@@ -46,7 +47,7 @@ const MIN_FAILURES: usize = 2;
 
 /// Every rule id that `check` can report. A new rule needs a line here and a section in
 /// `skills/wrtscope/references/rules.md`.
-pub const RULES: [&str; 42] = [
+pub const RULES: [&str; 45] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -63,6 +64,8 @@ pub const RULES: [&str; 42] = [
     TRANSPORT,
     capacity::OVERLAP,
     neighbors::STRONG,
+    load::UNEVEN,
+    load::WIDE,
     coverage::CLASSIFICATION,
     health::UPLINK,
     poe::BUDGET,
@@ -81,6 +84,7 @@ pub const RULES: [&str; 42] = [
     machine::HEAT,
     machine::REBOOT,
     machine::MESH,
+    load::MEMORY,
     events::PING_PONG,
     roam_signal::STICKY,
     events::WAN,
@@ -349,7 +353,7 @@ impl Report {
 }
 
 /// The rules that judge radios. A device with unknown radios is INDET in each.
-const RADIO_RULES: [&str; 14] = [
+const RADIO_RULES: [&str; 16] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -364,9 +368,11 @@ const RADIO_RULES: [&str; 14] = [
     site::SSID_DIFFERS,
     site::COUNTRY,
     site::SHARED_UPLINK,
+    load::UNEVEN,
+    load::WIDE,
 ];
-/// All rules that judge the newest snapshot only.
-const SNAPSHOT_RULES: [&str; 20] = [
+/// The rules that judge the newest snapshot only, and the radio rules that need its radios.
+const SNAPSHOT_RULES: [&str; 22] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -380,6 +386,8 @@ const SNAPSHOT_RULES: [&str; 20] = [
     governance::FIRMWARE,
     capacity::OVERLAP,
     neighbors::STRONG,
+    load::UNEVEN,
+    load::WIDE,
     coverage::CLASSIFICATION,
     health::UPLINK,
     poe::BUDGET,
@@ -452,6 +460,7 @@ fn snapshot_rules(
     governance::run(report, &nodes, logs);
     capacity::run(report, &nodes, tracks, recent);
     neighbors::run(report, &nodes, tracks, recent);
+    load::radio_rules(report, &nodes, tracks, recent);
     coverage::run(report, &nodes);
     health::run(report, &nodes);
     poe::run(report, &nodes);
@@ -485,6 +494,7 @@ pub fn run(snapshots: &[Snapshot], runs: &[RunRecord], logs: &[DeviceLog]) -> Re
     snapshot_rules(&mut report, recent, &tracks, &logs);
     clients::run(&mut report, &tracks);
     machine::run(&mut report, &tracks);
+    load::memory(&mut report, &tracks);
     events::run(&mut report, recent, &tracks, &logs);
     roam_signal::run(&mut report, recent.last(), &logs);
     report

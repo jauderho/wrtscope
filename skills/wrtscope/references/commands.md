@@ -362,6 +362,8 @@ WARN coverage.client_signal_sustained: ap-two 02:00:00:00:00:0a: the signal of t
 INDET governance.tx_power_band_imbalance: no device has radios on air in both 2.4 and 5 GHz
 INDET capacity.neighbor_cci_strong: ap-one radio0: no scan of the last 24 hours at this place: ask the owner, then run `wrtscope collect --neighbors`
 INDET capacity.neighbor_cci_strong: ap-two radio0: no scan of the last 24 hours at this place: ask the owner, then run `wrtscope collect --neighbors`
+INDET capacity.wide_channel_in_crowded_air: ap-one radio0: no scan of the last 24 hours at this place
+INDET capacity.wide_channel_in_crowded_air: ap-two radio0: no scan of the last 24 hours at this place
 INDET ap_health.poe_budget_high: no device reports PoE; a switch with a supported Realtek PoE chip needs the package realtek-poe
 INDET roaming.ssid_settings_differ: ap-one/radio0 SSID "example": cannot compare the password
 INDET roaming.ssid_settings_differ: ap-two/radio0 SSID "example": cannot compare the password
@@ -369,6 +371,8 @@ INDET roaming.client_alternate_ap_observed: ap-one: needs DAWN
 INDET roaming.client_alternate_ap_observed: ap-two: needs DAWN
 INDET ap_health.port_errors_or_flaps_climbing: ap-one lan1: link changes are not collected
 INDET ap_health.port_errors_or_flaps_climbing: ap-two lan1: link changes are not collected
+INDET ap_health.memory_or_storage_low: ap-one: not reported, or a total of 0: memory, root, tmp
+INDET ap_health.memory_or_storage_low: ap-two: not reported, or a total of 0: memory, root, tmp
 INDET wan.health_degraded: no device with the role router is recorded
 INDET roaming.client_roam_sticky_or_degraded: no log shows the signal at a roam: DAWN with 802.11k beacon reports, or usteer with event_log_types, gives it. Do not install one only for this
 ```

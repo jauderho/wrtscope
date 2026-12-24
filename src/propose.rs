@@ -50,7 +50,7 @@ fn block(channel: u16, width: u64) -> Option<(u16, u16)> {
     Some((first, first + 4 * (count - 1)))
 }
 
-fn span(band: Band, channel: u16, width: u64) -> Option<(u64, u64)> {
+pub(crate) fn span(band: Band, channel: u16, width: u64) -> Option<(u64, u64)> {
     if band == Band::G2 {
         let center = 2407 + 5 * u64::from(channel);
         return Some((center - 10, center + 10));

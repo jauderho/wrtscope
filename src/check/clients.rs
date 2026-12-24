@@ -47,11 +47,11 @@ const RADIO_PACKETS: u64 = 100;
 const RADIO_INTERVALS: usize = 6;
 const RADIO_RETRY_PERCENT: f64 = 10.0;
 /// 90 minutes on one channel.
-const AIR_INTERVALS: usize = 6;
+pub(super) const AIR_INTERVALS: usize = 6;
 /// Other users hold this much of the air: our own clients notice it.
 pub(super) const NOT_SELF_PERCENT: f64 = 40.0;
 /// Not calibrated. At this level the waiting time of each frame grows fast.
-const BUSY_PERCENT: f64 = 70.0;
+pub(super) const BUSY_PERCENT: f64 = 70.0;
 /// Up to this number, each affected client of a device has its own finding. Above it, the
 /// device has one finding that names this many.
 const NAMED_CLIENTS: usize = 5;
@@ -296,7 +296,7 @@ fn radio_retry(report: &mut Report, device: &History) {
 }
 
 /// Airtime samples of each radio on the frequency and width of its newest sample.
-fn air_groups(track: &Track) -> BTreeMap<String, Vec<Airtime>> {
+pub(super) fn air_groups(track: &Track) -> BTreeMap<String, Vec<Airtime>> {
     let mut radios: BTreeMap<String, Vec<Airtime>> = BTreeMap::new();
     for sample in track.intervals().flat_map(|i| airtime(&i)) {
         radios.entry(sample.radio.clone()).or_default().push(sample);

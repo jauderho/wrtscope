@@ -233,6 +233,36 @@ Words used below:
 - A person can: agree on channels with the neighbor, move the AP, or use a smaller width.
 - Wrong if: a new scan shows no network at -72 dBm or more on these frequencies.
 
+## capacity.client_load_uneven
+
+- Looks at: two radios on air on different devices, same band and a common SSID, on their
+  present channels over 6 or more intervals. One is full: median busy 70% or more and a median
+  of 10 clients or more. The other is free: median busy below 40%, and the full one has 3 times
+  its clients or more (at least 3 times 1). Radios that do not hear each other are left out.
+- Info: one finding for each full radio, with each free radio. Not calibrated.
+- Warn: never.
+- INDET: radios not known, or a client list read in fewer than 6 of the intervals. Quiet with
+  less air time data: `capacity.radio_busy_sustained` says that.
+- Causes: clients prefer the first AP that they found, transmit power, the place of the APs.
+- Next: `wrtscope series clients`, `wrtscope series airtime`, `wrtscope inspect clients`.
+- A person can: change the power or place of an AP. A client selects its AP.
+- Wrong if: later intervals show this radio below 70% busy, or like numbers of clients.
+
+## capacity.wide_channel_in_crowded_air
+
+- Looks at: a radio on air, 40 MHz or wider, others measured at 40% or more of the air time
+  (not an upper bound, 6 or more intervals), and a scan of 24 hours at most. Transmitters of
+  others at -82 dBm or more, on the present span and on each narrower block with the primary
+  channel. Uplink radios are left out: the other device sets their channel.
+- Info: a narrower block has 2 fewer transmitters and half of them or fewer. Widest such block.
+- Warn: never.
+- INDET: only with the width and air time above: no scan, an empty scan or a row that cannot be
+  read, blocks not computed (80+80, 320 MHz, 6 GHz), or radios not known.
+- Causes: many networks near the AP and a wide channel.
+- Next: `wrtscope inspect radios`, `wrtscope series airtime`.
+- A person can: set a narrower width. A narrower channel has a lower top speed.
+- Wrong if: a new scan shows more than half of the transmitters in the narrower block.
+
 ## coverage.classification
 
 - Looks at: `uci.configs` of each device against the packages that wrtscope collects:
@@ -459,6 +489,19 @@ Words used below:
 - Next: `wrtscope inspect clients`, `wrtscope inspect radios`, `wrtscope events`.
 - A person can: move the device, or use a cable.
 - Wrong if: later reads have a median of 20 dB or more.
+
+## ap_health.memory_or_storage_low
+
+- Looks at: `system.info`: memory, root and tmp in the newest good read. The memory trend uses
+  24 or more reads over 6 hours or more since the last restart, without the first hour.
+- Info: root below 10% available. Or memory falls: the median of the last quarter of the reads
+  is 5% of the total below the first, and at that rate none is left in less than 14 days.
+- Warn: memory or tmp below 10% available, or root below 5%.
+- INDET: a part is not reported or its total is 0, too few reads for the trend, or no good read.
+- Causes: a leak, many services or packages, large files, a device without writable storage.
+- Next: `wrtscope history`, then read `top` and `df` on the device.
+- A person can: remove packages or files, stop a service, or restart the device.
+- Wrong if: later reads have each part above its threshold and memory does not fall.
 
 ## roaming.client_ping_pong
 

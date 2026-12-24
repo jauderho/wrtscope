@@ -22,7 +22,7 @@ const STRONG_DBM: i64 = -72;
 const NAMED: usize = 3;
 
 /// An own AP interface that can be on air has no known BSSID.
-fn own_bssid_unknown(nodes: &[Node]) -> bool {
+pub(super) fn own_bssid_unknown(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| {
         let Ok(radios) = &node.radios else {
             return true;

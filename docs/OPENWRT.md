@@ -422,6 +422,9 @@ These rules are new and are not among the 36:
 | `governance.country_differs` | UCI `country` of the enabled radios of all devices | 3 |
 | `governance.clock_wrong` | `system.info` `localtime` against the collector clock, without the time zone | 3 |
 | `capacity.uplink_shares_radio` | A radio with a client or mesh interface and an AP on air | 3 |
+| `capacity.client_load_uneven` | Survey deltas and client lists: one radio is 70% busy with 10 clients or more, another AP with a common SSID is below 40% with a third of them or fewer. Scans leave out APs that do not hear each other. Not calibrated | 3 |
+| `capacity.wide_channel_in_crowded_air` | A radio of 40 MHz or more with 40% or more air time of others, and a scan in which a narrower block with the primary channel has half of the transmitters or fewer | 3 |
+| `ap_health.memory_or_storage_low` | `system.info`: memory, root and tmp below 10% available, or available memory that falls to zero in less than 14 days | 3 |
 
 ### WAN (1)
 
@@ -810,8 +813,9 @@ Limits:
 
 ### Different sites
 
-The rules must be right in an apartment, in a large house and with many clients. There is no
-setting for the type of site: the rules use what was measured.
+The rules must be right in an apartment, in a large house, with many clients, on a stable network
+and on a mobile or satellite uplink. There is no setting for the type of site: the rules use what
+was measured.
 
 | Site | Problem | What wrtscope does |
 |---|---|---|
@@ -820,6 +824,18 @@ setting for the type of site: the rules use what was measured.
 | Large house | More APs than free channels, so channels must repeat | A scan shows how well two of our APs hear each other. When both have a scan and neither hears the other at -82 dBm or more, rule 15 is quiet and `propose` can use the channel again. When this is not proven, it is refused |
 | Many clients | Our own clients fill the channel, and rule 19 subtracts them | `capacity.radio_busy_sustained` |
 | Many clients | One finding for each client hides all else | More than 5 affected clients of a device give one finding with the 5 worst |
+| Apartment | A wide channel meets more networks of others | `capacity.wide_channel_in_crowded_air` |
+| Large house | One AP has a different password, network or 802.11r setting for the same SSID | `roaming.ssid_settings_differ` |
+| Many clients | One AP is full and another has room | `capacity.client_load_uneven` |
+| Stable | `check` prints the same findings each day | `check --new` shows only what is different from 24 hours before |
+| Stable | A device runs for months, and its memory or storage fills slowly | `ap_health.memory_or_storage_low` |
+| Unstable uplink | High latency and loss are usual there | `wan.health_degraded` compares with the usual values of this uplink. A value above the fixed limits stays visible as Info |
+| Unstable uplink | One of two uplinks is down | Info when another uplink carries the traffic |
+| Unstable uplink | The connection to a device breaks during a read | One more try after 500 ms. Never for a scan, a ping or a change |
+| Mobile | A scan from the last place is wrong here | It does not count when the BSSIDs of the Wi-Fi uplink changed |
+| Mobile | Another country has other channels and power limits | `governance.country_differs` compares the devices |
+| Mobile | A device without power loses its clock | `governance.clock_wrong` |
+| Mobile | The Wi-Fi uplink and our AP share one radio | `capacity.uplink_shares_radio` |
 
 Measured on a made-up site with 12 APs, 1800 clients and 100 snapshots: `check` went from
 49 240 lines, 22 s and 4.6 GB to 1402 lines, 5.5 s and 1.6 GB. With 4 APs and 240 clients it needs
@@ -829,7 +845,14 @@ Measured on a made-up site with 12 APs, 1800 clients and 100 snapshots: `check` 
   so a site with thousands of clients needs more memory than a small computer has.
 - `propose` never selects a channel that needs radar checks, a smaller width or 6 GHz. In a full
   building these can be the only good answers, and a person must choose them.
-- 70% busy time and 5 clients are not calibrated on real dense sites.
+- 70% busy time and 5 clients are not calibrated on real dense sites. The limits of the uneven
+  load, the wide channel and the memory trend are not calibrated either.
+- The usual values need 12 reads before the newest ones: about 4 hours of data for latency and 6
+  for loss. Until then a slow or lossy uplink warns.
+- With a cable or cellular uplink, wrtscope cannot see that the site moved, so an old scan counts.
+- wrtscope does not know in which country it is. A person must set the country after a border.
+- A password as text on one AP and as a 64-digit key on another shows as different.
+- Tested on made-up data only: large house, dense site, satellite, cellular and mobile uplinks.
 
 ## Not in scope
 
@@ -837,8 +860,7 @@ Measured on a made-up site with 12 APs, 1800 clients and 100 snapshots: `check` 
 - Unattended changes. See [Open decisions](#open-decisions).
 - A daemon, dashboards or alerts. Prometheus and `collectd` already do this on OpenWrt.
 - Supporting UniFi. Use uniscope.
-- New rules beyond the 35. OpenWrt offers good candidates, such as config committed but not
-  applied, or 802.11r with mismatched mobility domains. Consider them after parity.
+- A rule for config that is committed but not applied. It is a good candidate for later.
 
 ## Risks
 
