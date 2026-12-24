@@ -2,9 +2,11 @@
 
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+use crate::action::RadioName;
 use crate::events::LogRead;
 use crate::fingerprint::Fingerprinter;
 use crate::inventory::Device;
@@ -23,8 +25,15 @@ const ZONE_STEP_MS: i64 = 15 * 60 * 1000;
 /// Largest offset, +14:00, in steps.
 const MAX_ZONE_STEPS: u64 = 56;
 const MAX_SKEW_MS: u64 = 2 * 60 * 1000;
-/// Only one device scans at a time, so that clients find the others on their channels.
-static SCAN: Mutex<()> = Mutex::new(());
+/// Source name of the check that a radio still sends after its scan, before the interface name.
+pub const SCAN_CHECK: &str = "scan.check:";
+/// A radio needs some time after a scan to be back on its channel.
+const BACK: Duration = Duration::from_secs(2);
+/// About 30 beacons.
+const BEACONS: Duration = Duration::from_secs(3);
+/// Only one device scans at a time, so that clients find the others on their channels. The
+/// value is true after a scan stopped a radio: then nothing more is scanned.
+type Scans = Mutex<bool>;
 
 fn blank(device: &Device) -> DeviceSnapshot {
     DeviceSnapshot {
@@ -153,7 +162,7 @@ fn interfaces(status: Option<&Value>) -> Vec<IfName> {
 
 /// One AP interface of each radio that can scan. A scan on a radio with a client or mesh
 /// interface breaks that link.
-fn scan_targets(out: &DeviceSnapshot) -> Vec<IfName> {
+fn scan_targets(out: &DeviceSnapshot) -> Vec<(String, IfName)> {
     radios(out)
         .unwrap_or_default()
         .into_iter()
@@ -164,9 +173,81 @@ fn scan_targets(out: &DeviceSnapshot) -> Vec<IfName> {
                 .into_iter()
                 .filter(|i| i.mode == "ap")
                 .find_map(|i| i.ifname)
+                .map(|ifname| (radio.name, ifname))
         })
         .take(MAX_INTERFACES)
         .collect()
+}
+
+/// Whether the transmit time of the radio stands still while the channel is measured. A driver
+/// that does not count both gives false. A real ath10k radio stopped sending after a scan, and
+/// hostapd still said ENABLED.
+fn stopped(out: &DeviceSnapshot, fetcher: &impl Fetcher, ifname: &IfName) -> bool {
+    let Some(mhz) = reply(out, &Source::HostapdStatus(ifname.clone()))
+        .ok()
+        .and_then(|v| v.get("freq")?.as_u64())
+    else {
+        return false;
+    };
+    let times = || {
+        let survey = fetcher.fetch(&Source::IwinfoSurvey(ifname.clone())).body?;
+        let rows = survey.get("results")?.as_array()?;
+        let row = rows.iter().find(|r| r["mhz"].as_u64() == Some(mhz))?;
+        Some((
+            row.get("active_time")?.as_u64()?,
+            row.get("tx_time")?.as_u64()?,
+        ))
+    };
+    fetcher.wait(BACK);
+    let before = times();
+    fetcher.wait(BEACONS);
+    before
+        .zip(times())
+        .is_some_and(|((active, tx), (active2, tx2))| active2 > active && tx > 0 && tx2 == tx)
+}
+
+fn scan_all(
+    out: &mut DeviceSnapshot,
+    fetcher: &impl Fetcher,
+    secrets: &Fingerprinter,
+    scans: &Scans,
+) {
+    let mut halt = scans.lock().unwrap_or_else(PoisonError::into_inner);
+    let fail = |out: &mut DeviceSnapshot, source: String, reason: String| {
+        out.planned.push(source.clone());
+        out.records.push(FetchRecord {
+            source,
+            outcome: FetchOutcome::Failed { reason },
+            sent_ms: None,
+            elapsed_ms: 0,
+        });
+    };
+    for (radio, ifname) in scan_targets(out) {
+        let source = Source::IwinfoScan(ifname.clone());
+        if *halt {
+            let reason = "not scanned: a radio stopped sending after its scan";
+            fail(out, source.name(), reason.to_string());
+            continue;
+        }
+        out.planned.push(source.name());
+        fetch_into(out, fetcher, &source, secrets);
+        // A scan that failed here can still have run on the device.
+        let ran = out.records.last().is_some_and(|r| {
+            r.sent_ms.is_some()
+                && matches!(r.outcome, FetchOutcome::Ok | FetchOutcome::Failed { .. })
+        });
+        if ran && stopped(out, fetcher, &ifname) {
+            *halt = true;
+            // The name comes from the device and is shown as part of a command.
+            let radio = RadioName::parse(&radio);
+            let radio = radio.as_ref().map_or("<radio>", RadioName::as_str);
+            let reason = format!(
+                "the radio sends nothing since the scan. To restart it, run on the device: \
+                 wifi down {radio}; wifi up {radio}"
+            );
+            fail(out, format!("{SCAN_CHECK}{}", ifname.as_str()), reason);
+        }
+    }
 }
 
 /// MAC of `br-lan`, else of the first physical port that has one.
@@ -206,6 +287,16 @@ pub fn collect_device<F: Fetcher>(
     secrets: &Fingerprinter,
     neighbors: bool,
 ) -> DeviceSnapshot {
+    let scans = Scans::default();
+    collect_with(device, connect, secrets, neighbors.then_some(&scans))
+}
+
+fn collect_with<F: Fetcher>(
+    device: &Device,
+    connect: impl FnOnce() -> Result<F, ConnectError>,
+    secrets: &Fingerprinter,
+    scans: Option<&Scans>,
+) -> DeviceSnapshot {
     let mut out = blank(device);
     let fetcher = match connect() {
         Ok(fetcher) => fetcher,
@@ -230,13 +321,8 @@ pub fn collect_device<F: Fetcher>(
         fetch_into(&mut out, &fetcher, &source, secrets);
     }
     // Last, and one radio after the other: a scan disturbs the radio that does it.
-    if neighbors {
-        let _turn = SCAN.lock().unwrap_or_else(PoisonError::into_inner);
-        for ifname in scan_targets(&out) {
-            let source = Source::IwinfoScan(ifname);
-            out.planned.push(source.name());
-            fetch_into(&mut out, &fetcher, &source, secrets);
-        }
+    if let Some(scans) = scans {
+        scan_all(&mut out, &fetcher, secrets, scans);
     }
     out.id = device_mac(out.responses.get(&Source::DeviceStatus.name()));
     out.clock_skew_ms = clock_skew(&out);
@@ -312,12 +398,14 @@ pub fn collect_site<F: Fetcher>(
     neighbors: bool,
 ) -> Snapshot {
     let connect = &connect;
+    let scans = Scans::default();
+    let scans = neighbors.then_some(&scans);
     let devices = std::thread::scope(|scope| {
         let threads: Vec<_> = devices
             .iter()
             .map(|device| {
-                let thread = scope
-                    .spawn(move || collect_device(device, || connect(device), secrets, neighbors));
+                let thread =
+                    scope.spawn(move || collect_with(device, || connect(device), secrets, scans));
                 (device, thread)
             })
             .collect();

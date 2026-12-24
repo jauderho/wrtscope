@@ -406,6 +406,153 @@ mod t {
         assert_eq!(out.planned.len(), out.records.len());
     }
 
+    /// Radios whose counters grow with the time that was waited.
+    struct Radios {
+        /// Transmit ms in a second before the scan, and after it.
+        tx: (u64, u64),
+        /// The survey is updated.
+        fresh: bool,
+        scan: FetchOutcome,
+        scanned: std::cell::Cell<bool>,
+        ms: std::cell::Cell<u64>,
+    }
+
+    impl Radios {
+        fn new(before: u64, after: u64) -> Self {
+            Radios {
+                tx: (before, after),
+                fresh: true,
+                scan: FetchOutcome::Ok,
+                scanned: false.into(),
+                ms: 0.into(),
+            }
+        }
+    }
+
+    impl Fetcher for Radios {
+        fn fetch(&self, source: &Source) -> Fetched {
+            let status = |name: &str| json!({"ifname": name, "config": {"mode": "ap"}});
+            let ms = self.ms.get();
+            let fake = match source {
+                Source::WirelessStatus => Fake::default().ok(
+                    source,
+                    json!({"radio0": {"interfaces": [status("w0")]},
+                        "radio1": {"interfaces": [status("w1")]}}),
+                ),
+                Source::HostapdStatus(_) => Fake::default().ok(source, json!({"freq": 5180})),
+                Source::IwinfoSurvey(_) => {
+                    let rate = if self.scanned.get() {
+                        self.tx.1
+                    } else {
+                        self.tx.0
+                    };
+                    let active = if self.fresh { 10_000 + ms } else { 10_000 };
+                    let row = |mhz: u64, tx: u64| json!({"mhz": mhz, "active_time": active, "tx_time": tx});
+                    // Another frequency always stands still.
+                    Fake::default().ok(
+                        source,
+                        json!({"results": [row(5200, 7),
+                            row(5180, self.tx.0 * 100 + rate * ms / 1000)]}),
+                    )
+                }
+                Source::IwinfoScan(_) => {
+                    self.scanned.set(true);
+                    match &self.scan {
+                        FetchOutcome::Ok => Fake::default().ok(source, json!({"results": []})),
+                        other => Fake::default().outcome(source, other.clone()),
+                    }
+                }
+                _ => Fake::default(),
+            };
+            fake.fetch(source)
+        }
+
+        fn wait(&self, time: std::time::Duration) {
+            self.ms
+                .set(self.ms.get() + u64::try_from(time.as_millis()).expect("short"));
+        }
+    }
+
+    /// The failures of a collect with a scan: source and reason.
+    fn after_scan(radios: Radios) -> Vec<(String, String)> {
+        let out = collect_device(&device("ap"), || Ok(radios), &secrets(), true);
+        assert_eq!(out.planned.len(), out.records.len());
+        failures(&out)
+    }
+
+    fn failures(out: &DeviceSnapshot) -> Vec<(String, String)> {
+        out.records
+            .iter()
+            .filter_map(|r| match &r.outcome {
+                FetchOutcome::Failed { reason } => Some((r.source.clone(), reason.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_radio_that_stops_after_its_scan_ends_all_scans() {
+        let found = after_scan(Radios::new(4, 0));
+        let [(check, why), (next, skipped)] = &found[..] else {
+            panic!("{found:?}");
+        };
+        assert_eq!(
+            (check.as_str(), next.as_str()),
+            ("scan.check:w0", "iwinfo.scan:w1")
+        );
+        assert!(why.ends_with("wifi down radio0; wifi up radio0"), "{why}");
+        assert!(skipped.starts_with("not scanned"), "{skipped}");
+        // The answer was lost, but the scan ran.
+        let mut lost = Radios::new(4, 0);
+        lost.scan = FetchOutcome::Failed {
+            reason: "timeout".to_string(),
+        };
+        assert!(after_scan(lost).iter().any(|(s, _)| s == "scan.check:w0"));
+    }
+
+    #[test]
+    fn no_warning_for_a_radio_that_sends_or_cannot_be_judged() {
+        assert_eq!(after_scan(Radios::new(4, 4)), []);
+        // Less than before, but it sends.
+        assert_eq!(after_scan(Radios::new(4, 1)), []);
+        // The driver never counts transmit time.
+        assert_eq!(after_scan(Radios::new(0, 0)), []);
+        // The survey itself stands still.
+        let mut old = Radios::new(4, 0);
+        old.fresh = false;
+        assert_eq!(after_scan(old), []);
+        // The scan was refused, so it cannot be the reason.
+        let mut refused = Radios::new(4, 0);
+        refused.scan = FetchOutcome::Denied;
+        assert_eq!(after_scan(refused), []);
+    }
+
+    #[test]
+    fn a_stopped_radio_ends_the_scans_of_the_other_devices() {
+        let devices = [device("one"), device("two")];
+        let snapshot = collect_site(
+            &Site::parse("home").expect("site"),
+            5,
+            &devices,
+            |_| Ok(Radios::new(4, 0)),
+            &secrets(),
+            true,
+        );
+        let mut found: Vec<usize> = snapshot
+            .devices
+            .iter()
+            .map(|d| {
+                failures(d)
+                    .iter()
+                    .filter(|f| f.1.starts_with("not scanned"))
+                    .count()
+            })
+            .collect();
+        // Either device can be the first one.
+        found.sort_unstable();
+        assert_eq!(found, [1, 2]);
+    }
+
     #[test]
     fn a_hostile_status_cannot_ask_for_endless_scans() {
         let radios: serde_json::Map<String, Value> = (0..100)

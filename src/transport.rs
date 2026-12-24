@@ -146,6 +146,10 @@ pub struct Fetched {
 /// Lets tests replace the network.
 pub trait Fetcher {
     fn fetch(&self, source: &Source) -> Fetched;
+
+    fn wait(&self, time: Duration) {
+        std::thread::sleep(time);
+    }
 }
 
 /// A logged-in ubus session. `Drop` makes a best effort to call `session.destroy`.

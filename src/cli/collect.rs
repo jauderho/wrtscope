@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use wrtscope::collect::{EventRead, collect_site, read_events};
+use wrtscope::collect::{EventRead, SCAN_CHECK, collect_site, read_events};
 use wrtscope::events::{Batch, Gap, advance};
 use wrtscope::fingerprint::Fingerprinter;
 use wrtscope::inventory::{Device, Inventory};
@@ -307,6 +307,15 @@ fn record(
                 "warning: a scan was refused: `wrtscope config acl --neighbors` prints the ACL \
                  that permits it",
             );
+        }
+        for device in &snapshot.devices {
+            for record in &device.records {
+                if let (Some(ifname), FetchOutcome::Failed { reason }) =
+                    (record.source.strip_prefix(SCAN_CHECK), &record.outcome)
+                {
+                    warn(&format!("WARNING: {} {ifname}: {reason}", device.name));
+                }
+            }
         }
         if snapshot
             .devices

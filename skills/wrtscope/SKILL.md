@@ -106,8 +106,14 @@ Then say what to collect next, and for how long.
 problem, a limit that the owner set, and a scan of the last 24 hours. "no proposal" is a normal
 answer. Say the reason that it prints. Do not work around it.
 
+It counts transmitters of others, not networks. The grouping is an estimate from the addresses.
+It can propose a channel that another AP of yours uses, only when the scans of both show that
+they do not hear each other. The evidence names that AP.
+
 A scan (`wrtscope collect --neighbors --device <NAME>`) disturbs the clients of that device. Ask
-first, and scan one device at a time.
+first, and scan one device at a time. A scan can stop a radio. When the output has a WARNING that a
+radio sends nothing since the scan, tell the owner at once and give the restart command. Do not
+run it without their approval.
 
 `wrtscope apply` records the predictions, makes the change, and watches the radio. When a check
 fails, the device gets the old config back. Then report the result line:
