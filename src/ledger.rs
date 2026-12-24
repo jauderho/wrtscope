@@ -298,7 +298,8 @@ fn touches(claim: &Claim, change: &Change, id: Option<&Mac>) -> bool {
 }
 
 /// The prediction that claims `change`, which happened between the reads at `from` and `to`.
-/// `id` is the MAC of the device. The oldest prediction wins.
+/// `id` is the MAC of the device. The newest one wins: an older one can
+/// belong to an attempt that was rolled back.
 #[must_use]
 pub fn attributed<'a>(
     ledger: &'a [Entry],
@@ -307,7 +308,7 @@ pub fn attributed<'a>(
     from: u64,
     to: u64,
 ) -> Option<&'a Entry> {
-    ledger.iter().find(|entry| {
+    ledger.iter().rev().find(|entry| {
         let p = &entry.prediction;
         // The older value was read after the snapshot that the prediction was based on, and
         // the newer one after the prediction. So the change is not older than the prediction,

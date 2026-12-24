@@ -7,6 +7,7 @@ use std::mem;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
+use wrtscope::apply::current;
 use wrtscope::diff::{WHOLE_PACKAGE, addresses};
 use wrtscope::ledger::{
     self, Baseline, Claim, ClaimState, Entry, Graded, LEDGER_SCHEMA, Prediction, Verdict,
@@ -371,6 +372,9 @@ struct Settled {
     #[serde(flatten)]
     entry: Entry,
     grade: Graded,
+    /// The change that `apply` made for this prediction, when it is not in effect any more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change_is_over: Option<String>,
 }
 
 fn claim_line(claim: &Claim, state: &ClaimState, pending: bool) -> String {
@@ -395,7 +399,11 @@ fn claim_line(claim: &Claim, state: &ClaimState, pending: bool) -> String {
 }
 
 fn print_settled(out: &mut String, settled: &Settled) -> Result<()> {
-    let Settled { entry, grade } = settled;
+    let Settled {
+        entry,
+        grade,
+        change_is_over,
+    } = settled;
     let p = &entry.prediction;
     let pending = grade.verdict == Verdict::Pending;
     let head = format!("{} {} {}", grade.verdict.label(), entry.id, p.hypothesis);
@@ -417,6 +425,11 @@ fn print_settled(out: &mut String, settled: &Settled) -> Result<()> {
             .zip(&grade.claims)
             .map(|(claim, state)| claim_line(claim, state, pending)),
     );
+    if let Some(change) = change_is_over {
+        lines.push(format!(
+            "the change is {change}, so the result says nothing about it"
+        ));
+    }
     if let Some(id) = &p.control_of {
         lines.push(format!("control of {id}"));
     }
@@ -448,6 +461,7 @@ pub(super) fn grade(ctx: &Ctx, out: &mut String, id: Option<&str>, as_json: bool
     let mut settled = Vec::new();
     if let Some(store) = store.filter(|_| !entries.is_empty()) {
         let list = store.list()?;
+        let changes = current(store.changes()?.0);
         // The same data must give the same result on any day, so this is the clock.
         let mut now = None;
         for reference in list.iter().rev() {
@@ -531,7 +545,17 @@ pub(super) fn grade(ctx: &Ctx, out: &mut String, id: Option<&str>, as_json: bool
             if grade.verdict == Verdict::Pending {
                 grade.same_hours_before = None;
             }
-            settled.push(Settled { entry, grade });
+            // A control belongs to the change of its main prediction.
+            let main = p.control_of.as_ref().unwrap_or(&entry.id);
+            let change_is_over = changes
+                .iter()
+                .find(|c| c.prediction.as_ref() == Some(main) && c.state.is_over())
+                .map(|c| format!("{} ({})", c.state.label(), c.id));
+            settled.push(Settled {
+                entry,
+                grade,
+                change_is_over,
+            });
         }
     }
     // The newest snapshot can be damaged and also be in a window.

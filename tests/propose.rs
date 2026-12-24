@@ -1,0 +1,630 @@
+//! Proposals: each reason for none, and the one that is made. Also the commands around them,
+//! and a guard on who can use the login that writes.
+
+#[cfg(test)]
+mod t {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    use serde_json::{Value, json};
+    use wrtscope::action::{Channel, RadioName};
+    use wrtscope::apply::{CHANGE_SCHEMA, Change, State};
+    use wrtscope::inventory::Inventory;
+    use wrtscope::propose::{MAX_SCAN_AGE_MS, Outcome, propose};
+    use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
+    use wrtscope::store::Store;
+    use wrtscope::types::{Mac, Site, now_unix_millis};
+
+    const T0: u64 = 1_768_046_400_000;
+    const QUARTER: u64 = 900_000;
+    const LIMIT: Option<f64> = Some(40.0);
+
+    /// How an AP is, for all of its reads.
+    #[derive(Clone)]
+    struct Ap {
+        name: &'static str,
+        number: u64,
+        mhz: u64,
+        channel: u64,
+        center: u64,
+        htmode: &'static str,
+        /// Percent of the time that others use.
+        others: u64,
+        client_airtime: bool,
+    }
+
+    const ONE: Ap = Ap {
+        name: "ap-one",
+        number: 1,
+        mhz: 5180,
+        channel: 36,
+        center: 42,
+        htmode: "HE80",
+        others: 60,
+        client_airtime: true,
+    };
+    const TWO: Ap = Ap {
+        name: "ap-two",
+        number: 2,
+        mhz: 5500,
+        channel: 100,
+        center: 106,
+        htmode: "HE80",
+        others: 10,
+        client_airtime: true,
+    };
+
+    fn mac(number: u64) -> String {
+        format!("02:00:00:00:00:{number:02x}")
+    }
+
+    fn read(ap: &Ap, start: u64, n: u64) -> DeviceSnapshot {
+        let list: Vec<Value> = [36, 40, 44, 48, 52, 100, 149, 153, 157, 161, 165]
+            .iter()
+            .map(|c| json!({"channel": c, "mhz": 5000 + 5 * c, "restricted": false}))
+            .collect();
+        let mut bodies = vec![
+            ("system.info", json!({"uptime": 1000 + n * 900})),
+            (
+                "uci.wireless",
+                json!({"values": {
+                    "radio0": {".type": "wifi-device", ".anonymous": false, ".index": 0,
+                        "channel": ap.channel.to_string(), "htmode": ap.htmode},
+                    "main": {".type": "wifi-iface", ".anonymous": false, ".index": 1,
+                        "device": "radio0"}}}),
+            ),
+            (
+                "network.wireless.status",
+                json!({"radio0": {"interfaces": [{"ifname": "w0", "config": {"mode": "ap"}}]}}),
+            ),
+            (
+                "hostapd.get_status:w0",
+                json!({"status": "ENABLED", "freq": ap.mhz, "channel": ap.channel}),
+            ),
+            (
+                "iwinfo.info:w0",
+                json!({"htmode": ap.htmode, "center_chan1": ap.center,
+                    "bssid": mac(0x10 + ap.number)}),
+            ),
+            (
+                "iwinfo.assoclist:w0",
+                json!({"results": [{"mac": mac(0x20 + ap.number), "signal": -60}]}),
+            ),
+            ("iwinfo.freqlist:w0", json!({"results": list})),
+            (
+                "iwinfo.survey:w0",
+                json!({"results": [{"mhz": ap.mhz, "active_time": 1 + n * 900_000,
+                    "busy_time": n * 9000 * (ap.others + 5) + n, "tx_time": n * 9000 * 5}]}),
+            ),
+        ];
+        let mut client = json!({"packets": {"rx": 1 + n}});
+        if ap.client_airtime {
+            client["airtime"] = json!({"rx": n * 1000});
+        }
+        bodies.push((
+            "hostapd.get_clients:w0",
+            json!({"clients": {mac(0x20 + ap.number): client}}),
+        ));
+        DeviceSnapshot {
+            name: ap.name.to_string(),
+            id: Some(Mac::parse(&mac(ap.number)).unwrap()),
+            role: "ap".to_string(),
+            connect_error: None,
+            clock_skew_ms: None,
+            planned: Vec::new(),
+            records: bodies
+                .iter()
+                .map(|(source, _)| FetchRecord {
+                    source: (*source).to_string(),
+                    outcome: FetchOutcome::Ok,
+                    sent_ms: Some(start + n * QUARTER),
+                    elapsed_ms: 0,
+                })
+                .collect(),
+            responses: bodies
+                .into_iter()
+                .map(|(source, body)| (source.to_string(), body))
+                .collect(),
+        }
+    }
+
+    fn put(device: &mut DeviceSnapshot, source: &str, body: Value) {
+        if !device.records.iter().any(|r| r.source == source) {
+            device.records.push(FetchRecord {
+                source: source.to_string(),
+                outcome: FetchOutcome::Ok,
+                sent_ms: None,
+                elapsed_ms: 0,
+            });
+        }
+        device.responses.insert(source.to_string(), body);
+    }
+
+    fn heard(number: u64, channel: u64, signal: i64) -> Value {
+        json!({"bssid": mac(number), "mhz": 5000 + 5 * channel, "channel": channel,
+            "signal": signal})
+    }
+
+    /// Three networks on our channel, one of them ours, and one far away on 149.
+    fn rows() -> Vec<Value> {
+        vec![
+            heard(0x31, 36, -60),
+            heard(0x32, 44, -70),
+            heard(0x12, 36, -40),
+            heard(0x33, 149, -80),
+        ]
+    }
+
+    /// 13 reads, the scan of ap-one in the first one.
+    fn site(aps: &[Ap], start: u64) -> Vec<Snapshot> {
+        let mut out: Vec<Snapshot> = (0..13)
+            .map(|n| Snapshot {
+                schema: SCHEMA,
+                collector: "c".to_string(),
+                site: "home".to_string(),
+                taken_ms: start + n * QUARTER,
+                devices: aps.iter().map(|ap| read(ap, start, n)).collect(),
+            })
+            .collect();
+        scan(&mut out, rows());
+        out
+    }
+
+    fn scan(site: &mut [Snapshot], rows: Vec<Value>) {
+        put(
+            &mut site[0].devices[0],
+            "iwinfo.scan:w0",
+            json!({"results": rows}),
+        );
+    }
+
+    fn reason(found: &Outcome, subject: &str) -> String {
+        assert!(!found.proposals.iter().any(|p| p.subject() == subject));
+        let skipped = found.skipped.iter().find(|s| s.subject == subject);
+        skipped.expect(subject).reason.clone()
+    }
+
+    #[test]
+    fn the_better_channel_is_proposed() {
+        let found = propose(&site(&[ONE, TWO], T0), LIMIT);
+        assert_eq!(found.proposals.len(), 1, "{found:?}");
+        let p = &found.proposals[0];
+        assert_eq!(p.address(), "wireless.radio0.channel");
+        assert_eq!((p.from, p.to), (Channel::Fixed(36), Channel::Fixed(149)));
+        assert_eq!(p.clients, [Mac::parse(&mac(0x21)).unwrap()]);
+        assert!((p.below - 40.0).abs() < 1e-9);
+        assert!((p.baseline.median - 60.0).abs() < 1e-9);
+        // The other AP on this band must not get worse.
+        assert_eq!(p.guards, [("ap-two/radio0".to_string(), 40.0)]);
+        let text = p.evidence.join("\n");
+        for part in [
+            "60.0% of the airtime (median of 12 intervals",
+            "present channel: 2 networks of others, the strongest at -60 dBm and 0 of our",
+            "channel 149: 1 networks of others, the strongest at -80 dBm and none",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(reason(&found, "ap-two/radio0").contains("no measured problem"));
+
+        // The same evidence gives the same id. New counters do not change it, an edit does.
+        let mut later = site(&[ONE, TWO], T0 + 5 * QUARTER);
+        assert_eq!(propose(&later, LIMIT).proposals[0].id, p.id);
+        let uci = &mut later[12].devices[0].responses["uci.wireless"];
+        uci["values"]["main"]["isolate"] = json!("1");
+        assert_ne!(propose(&later, LIMIT).proposals[0].id, p.id);
+    }
+
+    #[test]
+    fn no_limit_no_proposal() {
+        let found = propose(&site(&[ONE, TWO], T0), None);
+        assert!(reason(&found, "site").contains("airtime_not_self_pct"));
+        assert!(reason(&propose(&[], LIMIT), "site").contains("no snapshot"));
+        assert!(
+            reason(&propose(&site(&[ONE], T0), Some(60.1)), "ap-one/radio0")
+                .contains("no measured problem")
+        );
+        assert_eq!(propose(&site(&[ONE], T0), Some(60.0)).proposals.len(), 1);
+    }
+
+    #[test]
+    fn each_gap_is_a_reason_for_none() {
+        type Edit = fn(&mut Vec<Snapshot>);
+        fn last(s: &mut [Snapshot]) -> &mut DeviceSnapshot {
+            &mut s[12].devices[0]
+        }
+        let cases: [(&str, Edit); 17] = [
+            ("intervals", |s| {
+                s.remove(1);
+            }),
+            ("no scan", |s| {
+                s[0].devices[0].responses.remove("iwinfo.scan:w0");
+            }),
+            ("no scan", |s| {
+                s[0].taken_ms = s[12].taken_ms - MAX_SCAN_AGE_MS - 1
+            }),
+            ("no other network", |s| scan(s, Vec::new())),
+            ("no other network", |s| scan(s, vec![heard(0x31, 36, -83)])),
+            ("cannot be read", |s| {
+                scan(s, vec![heard(0x31, 36, -60), json!({})])
+            }),
+            ("has fewer", |s| {
+                scan(s, vec![heard(0x31, 36, -60), heard(0x32, 149, -60)]);
+            }),
+            ("permitted channels", |s| {
+                last(s).responses.remove("iwinfo.freqlist:w0");
+            }),
+            ("has fewer", |s| {
+                // One part of the 80 MHz block is not permitted.
+                last(s).responses["iwinfo.freqlist:w0"]["results"][8]["restricted"] = json!(true);
+            }),
+            ("has fewer", |s| {
+                last(s).responses["iwinfo.freqlist:w0"]["results"]
+                    .as_array_mut()
+                    .unwrap()
+                    .remove(9);
+            }),
+            ("has fewer", |s| {
+                // No statement is not a permission.
+                last(s).responses["iwinfo.freqlist:w0"]["results"][8]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("restricted");
+            }),
+            ("channel option", |s| {
+                last(s).responses["uci.wireless"]["values"]["radio0"]["channel"] = json!("x");
+            }),
+            ("width in the config", |s| {
+                last(s).responses["uci.wireless"]["values"]["radio0"]["htmode"] = json!("HE40");
+            }),
+            ("client or mesh", |s| {
+                last(s).responses["network.wireless.status"]["radio0"]["interfaces"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"ifname": "w1", "config": {"mode": "mesh"}}));
+            }),
+            ("not known to be on air", |s| {
+                last(s).responses["hostapd.get_status:w0"]["status"] = json!("DISABLED");
+            }),
+            ("MAC address", |s| last(s).id = None),
+            ("frequencies of ap-two/radio0", |s| {
+                s[12].devices[1].responses.remove("iwinfo.info:w0");
+            }),
+        ];
+        for (part, edit) in cases {
+            let mut all = site(&[ONE, TWO], T0);
+            edit(&mut all);
+            let why = reason(&propose(&all, LIMIT), "ap-one/radio0");
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        let bound = Ap {
+            client_airtime: false,
+            ..ONE
+        };
+        let why = reason(&propose(&site(&[bound], T0), LIMIT), "ap-one/radio0");
+        assert!(why.contains("upper bound"), "{why}");
+        // At the edge of the age, a scan still counts.
+        let mut all = site(&[ONE, TWO], T0);
+        all[0].taken_ms = all[12].taken_ms - MAX_SCAN_AGE_MS;
+        assert_eq!(propose(&all, LIMIT).proposals.len(), 1);
+    }
+
+    #[test]
+    fn our_own_radios_and_wide_networks_count() {
+        // Our second AP is on 149, so there is no free block.
+        let near = Ap {
+            mhz: 5745,
+            channel: 149,
+            center: 155,
+            ..TWO
+        };
+        let why = reason(&propose(&site(&[ONE, near], T0), LIMIT), "ap-one/radio0");
+        assert!(why.contains("none of ours"), "{why}");
+        // With 20 MHz: an 80 MHz network covers 36 to 48, an HT40 one covers 157 and 161.
+        let narrow = Ap {
+            center: 36,
+            htmode: "HE20",
+            ..ONE
+        };
+        let mut all = site(&[narrow], T0);
+        let mut wide = heard(0x31, 36, -60);
+        wide["vht_operation"] = json!({"channel_width": 80, "center_freq_1": 42});
+        let mut pair = heard(0x32, 161, -60);
+        pair["ht_operation"] = json!({"secondary_channel_offset": "below"});
+        scan(&mut all, vec![wide, pair, heard(0x33, 149, -70)]);
+        assert_eq!(propose(&all, LIMIT).proposals[0].to, Channel::Fixed(153));
+    }
+
+    #[test]
+    fn at_24_only_1_6_and_11() {
+        let two = Ap {
+            mhz: 2412,
+            channel: 1,
+            center: 1,
+            htmode: "HT20",
+            ..ONE
+        };
+        let mut all = site(&[two], T0);
+        let row = |number, channel: u64| json!({"bssid": mac(number), "mhz": 2407 + 5 * channel, "signal": -60});
+        scan(
+            &mut all,
+            vec![row(0x31, 1), row(0x32, 1), row(0x33, 3), row(0x34, 8)],
+        );
+        let list: Vec<Value> = (1..=13u64)
+            .map(|c| json!({"mhz": 2407 + 5 * c, "restricted": false}))
+            .collect();
+        put(
+            &mut all[12].devices[0],
+            "iwinfo.freqlist:w0",
+            json!({"results": list}),
+        );
+        // 3 and 8 touch 6. 8 touches 11 too, so 11 has one and 6 has two.
+        assert_eq!(propose(&all, LIMIT).proposals[0].to, Channel::Fixed(11));
+    }
+
+    // --- The commands ---
+
+    struct Home(tempfile::TempDir);
+
+    impl Home {
+        fn new(extra: &str, snapshots: &[Snapshot]) -> Self {
+            let home = Home(tempfile::tempdir().unwrap());
+            // Port 1 of this computer: nothing answers there.
+            let text = format!(
+                "site = \"home\"\ndata_dir = \"data\"\n[improve]\nairtime_not_self_pct = 40\n\
+                 [[device]]\nname = \"ap-one\"\nurl = \"https://127.0.0.1:1\"\nrole = \"ap\"\n{extra}\n\
+                 [[device]]\nname = \"ap-two\"\nurl = \"https://127.0.0.1:2\"\nrole = \"ap\"\n"
+            );
+            let config = home.0.path().join("config.toml");
+            std::fs::write(&config, text).unwrap();
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let store = home.store();
+            for snapshot in snapshots {
+                store.append(snapshot).unwrap();
+            }
+            home
+        }
+
+        fn store(&self) -> Store {
+            Store::create(&self.0.path().join("data"), &Site::parse("home").unwrap()).unwrap()
+        }
+
+        fn run(&self, args: &[&str]) -> (i32, String, String) {
+            let output = Command::new(env!("CARGO_BIN_EXE_wrtscope"))
+                .env_clear()
+                .env("HOME", self.0.path())
+                .env("WRTSCOPE_CONFIG", self.0.path().join("config.toml"))
+                .env("WRTSCOPE_PASSWORD", "x")
+                .env("WRTSCOPE_APPLY_PASSWORD", "y")
+                .current_dir(self.0.path())
+                .args(args)
+                .output()
+                .unwrap();
+            let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+            (
+                output.status.code().unwrap(),
+                text(output.stdout),
+                text(output.stderr),
+            )
+        }
+    }
+
+    const ASK: &str = "changes = \"ask\"";
+
+    fn fresh() -> Vec<Snapshot> {
+        site(
+            &[ONE, TWO],
+            now_unix_millis().unwrap() - 12 * QUARTER - 60_000,
+        )
+    }
+
+    fn change(id: &str, state: State) -> Change {
+        Change {
+            schema: CHANGE_SCHEMA,
+            id: id.to_string(),
+            at_ms: T0,
+            state,
+            why: "because".to_string(),
+            device: "ap-one".to_string(),
+            mac: Mac::parse(&mac(1)).unwrap(),
+            radio: RadioName::parse("radio0").unwrap(),
+            from: Channel::Fixed(36),
+            to: Channel::Fixed(149),
+            approved: "--approve".to_string(),
+            evidence: Vec::new(),
+            prediction: None,
+            undoes: None,
+        }
+    }
+
+    #[test]
+    fn propose_and_dryrun_send_nothing() {
+        let snapshots = fresh();
+        let id = propose(&snapshots, LIMIT).proposals[0].id.clone();
+        let home = Home::new(ASK, &snapshots);
+        let (code, out, _) = home.run(&["propose"]);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.starts_with(&format!(
+            "{id} ap-one\n  wireless.radio0.channel: 36 -> 149\n"
+        )));
+        assert!(
+            out.contains("1 clients lose the connection for some seconds"),
+            "{out}"
+        );
+        let (code, out, err) = home.run(&["apply", &id, "--dryrun"]);
+        assert_eq!(code, 0, "{err}");
+        for call in [
+            "uci set ",
+            "uci apply {\"rollback\":true,\"timeout\":90}",
+            "uci confirm",
+        ] {
+            assert!(out.contains(call), "{out}");
+        }
+        assert!(home.store().changes().unwrap().0.is_empty());
+        assert!(home.store().ledger().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn apply_needs_a_person_and_permission() {
+        let snapshots = fresh();
+        let id = propose(&snapshots, LIMIT).proposals[0].id.clone();
+        let home = Home::new(ASK, &snapshots);
+        let refused = |home: &Home, args: &[&str], part: &str| {
+            let (code, out, err) = home.run(args);
+            assert_eq!(code, 2, "{out}");
+            assert!(err.contains(part), "{part}: {err}");
+            assert!(home.store().changes().unwrap().0.iter().all(|c| c.id != id));
+            assert!(home.store().ledger().unwrap().0.is_empty());
+        };
+        // No terminal, and no approval.
+        refused(&home, &["apply", &id], "a person must approve");
+        refused(&home, &["apply", &id, "--approve", "c-0"], "another id");
+        refused(
+            &home,
+            &["apply", "c-0", "--approve", "c-0"],
+            "no proposal c-0 now",
+        );
+        // Approved, and the device does not answer. Nothing is written down.
+        refused(&home, &["apply", &id, "--approve", &id], "write login");
+
+        let never = Home::new("", &snapshots);
+        refused(
+            &never,
+            &["apply", &id, "--approve", &id],
+            "not permitted on ap-one",
+        );
+        for (state, part) in [
+            (State::Open, "not settled"),
+            (State::Started, "not settled"),
+            (State::RolledBack, "was rolled back"),
+        ] {
+            let home = Home::new(ASK, &snapshots);
+            let line = change("c-1@1", state);
+            home.store()
+                .append_change(&line, |_, _| None)
+                .unwrap()
+                .unwrap();
+            refused(&home, &["apply", &id, "--approve", &id], part);
+        }
+        let old = Home::new(ASK, &site(&[ONE, TWO], T0));
+        refused(
+            &old,
+            &["apply", &id, "--approve", &id],
+            "older than 30 minutes",
+        );
+    }
+
+    #[test]
+    fn undo_and_changes() {
+        let home = Home::new(ASK, &fresh());
+        let (code, out, _) = home.run(&["changes"]);
+        assert_eq!((code, out.as_str()), (0, "no change is recorded\n"));
+        let add = |c: &Change| {
+            let added = home.store().append_change(c, |_, _| None);
+            added.unwrap().unwrap();
+        };
+        add(&change("c-1@1", State::Kept));
+        add(&change("c-2@2", State::RolledBack));
+        let (code, out, _) = home.run(&["undo", "c-1@1", "--dryrun"]);
+        assert_eq!(code, 0);
+        assert!(out.contains("wireless.radio0.channel: 149 -> 36"), "{out}");
+        assert!(out.contains("\"values\":{\"channel\":\"36\"}"), "{out}");
+        for (args, part) in [
+            (&["undo", "c-1@1"][..], "a person must approve"),
+            (&["undo", "c-2@2", "--dryrun"], "kept or open"),
+            (&["undo", "c-9@9"], "no change c-9@9"),
+            (&["changes", "--clear", "c-1@1"], "can be cleared"),
+            (&["changes", "--resolve", "c-1@1"], "settled"),
+        ] {
+            let (code, _, err) = home.run(args);
+            assert_eq!(code, 2, "{args:?}");
+            assert!(err.contains(part), "{args:?}: {err}");
+        }
+        let (code, out, _) = home.run(&["changes", "--clear", "c-2@2"]);
+        assert_eq!(code, 0);
+        assert!(out.starts_with("CLEARED c-2@2 ap-one"), "{out}");
+        assert_eq!(home.run(&["changes"]).0, 0);
+        add(&change("c-3@3", State::Started));
+        let (code, out, _) = home.run(&["changes"]);
+        assert_eq!(code, 1, "an open change needs attention");
+        assert_eq!(out.matches("wireless.radio0.channel: 36 -> 149").count(), 3);
+    }
+
+    #[test]
+    fn the_write_login_needs_care_in_the_config() {
+        let snapshots = fresh();
+        for (extra, part) in [
+            ("changes = \"yes\"", "never or ask"),
+            (
+                "changes = \"ask\"\napply_username = \"wrtscope\"",
+                "another login",
+            ),
+            (
+                "changes = \"ask\"\ntls_insecure = true",
+                "checked certificate",
+            ),
+            ("apply_username = \"x\"", "needs changes"),
+        ] {
+            let home = Home::new(extra, &snapshots);
+            let (code, _, err) = home.run(&["propose"]);
+            assert_eq!(code, 2, "{extra}");
+            assert!(err.contains(part), "{extra}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_write_login_has_its_own_password() {
+        let home = Home::new(ASK, &[]);
+        let inventory = Inventory::load(&home.0.path().join("config.toml")).unwrap();
+        let time = inventory.timeout;
+        let only = |name: &'static str| move |v: &str| (v == name).then(|| name.to_string());
+        let [one, two] = &inventory.devices[..] else {
+            panic!("two devices");
+        };
+        let error = one
+            .apply_access(time, &only("WRTSCOPE_PASSWORD"))
+            .unwrap_err();
+        assert!(error.to_string().contains("WRTSCOPE_APPLY_PASSWORD_AP_ONE"));
+        assert!(one.access(time, &only("WRTSCOPE_APPLY_PASSWORD")).is_err());
+        for name in ["WRTSCOPE_APPLY_PASSWORD", "WRTSCOPE_APPLY_PASSWORD_AP_ONE"] {
+            let access = one.apply_access(time, &only(name)).unwrap();
+            assert_eq!(
+                (access.username.as_str(), access.password.as_str()),
+                ("wrtscope-apply", name)
+            );
+        }
+        let error = two
+            .apply_access(time, &only("WRTSCOPE_APPLY_PASSWORD"))
+            .unwrap_err();
+        assert!(error.to_string().contains("not permitted on ap-two"));
+    }
+
+    /// `src/**/*.rs`, without `src/transport.rs`, that name the session that can write.
+    #[test]
+    fn only_apply_and_undo_can_write() {
+        fn walk(dir: &Path, out: &mut BTreeSet<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    if text.contains("WriteSession") || text.contains("apply_access(") {
+                        out.insert(path.file_name().unwrap().to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = BTreeSet::new();
+        walk(&src, &mut found);
+        // `inventory` makes the login, and `doctor` lists what it may do with a read session.
+        let want = ["change.rs", "doctor.rs", "inventory.rs", "transport.rs"];
+        assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), want);
+        let change = std::fs::read_to_string(src.join("cli/change.rs")).unwrap();
+        assert_eq!(change.matches("WriteSession::connect").count(), 1);
+        let doctor = std::fs::read_to_string(src.join("cli/doctor.rs")).unwrap();
+        assert!(!doctor.contains("WriteSession"));
+    }
+}

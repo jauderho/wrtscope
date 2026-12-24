@@ -41,6 +41,7 @@ $ wrtscope config acl
         ],
         "iwinfo": [
           "assoclist",
+          "freqlist",
           "info",
           "survey",
           "txpowerlist"
@@ -258,6 +259,7 @@ Manual steps on each device. wrtscope does not install any of them.
 
 Reads the devices and adds a snapshot and the new log entries to the local record.
 `--snapshot` or `--events` does one part only. `--dryrun` prints each call and makes none.
+Ask the owner before you use `--neighbors`: each radio leaves its channel to scan, and this disturbs clients.
 
 ```console
 $ wrtscope collect --events --device ap-one --dryrun
@@ -495,6 +497,46 @@ REFUTED p-b9443e1853a2 less power lowers the airtime of others
   change ap-one:wireless.radio0.txpower was seen between 2026-01-01T02:45:00Z and 2026-01-01T03:00:00Z
   due 2026-01-01T03:00:00Z
 0 confirmed, 1 refuted, 0 INDET, 0 pending
+```
+
+## propose
+
+The changes that the evidence supports, and for each other radio the reason for none. It reads
+the record only. Exit `1` when there is a proposal.
+
+```console
+$ wrtscope propose
+no proposal
+site: no limit is set. The limits of `check` are not calibrated, so they do not lead to a change. Set airtime_not_self_pct under [improve] in the config
+```
+
+## apply
+
+Makes one proposed change, after a person approved it. `--dryrun` shows the calls and sends
+none. Without a terminal, `--approve` with the same id is the approval of the person. Exit `0`
+when the change was kept, `1` when it was rolled back or is open, `2` when nothing was sent.
+
+```sh
+wrtscope apply c-0123456789ab --dryrun
+```
+
+## undo
+
+Puts back the value from before a change. It needs an approval too.
+
+```sh
+wrtscope undo c-0123456789ab@1767225600000 --dryrun
+```
+
+## changes
+
+The changes that wrtscope made, and how each one ended. `--resolve` reads the device to settle an
+open change. `--clear` permits new changes on a radio after a rollback, and is for a person.
+Exit `1` while a change is open.
+
+```console
+$ wrtscope changes
+no change is recorded
 ```
 
 ## prune

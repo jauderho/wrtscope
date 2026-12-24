@@ -164,6 +164,28 @@ impl Lines<'_> {
                     self.add("FAIL", &format!("{name}: the login can write: {list}"))
                 }
             }
+        }?;
+        self.write_login(inventory, device)
+    }
+
+    fn write_login(&mut self, inventory: &Inventory, device: &Device) -> Result<()> {
+        if device.apply_username.is_none() {
+            return Ok(());
+        }
+        let name = &device.name;
+        match device.apply_access(inventory.timeout, &env) {
+            // Normal: the scheduled job must not have this password.
+            Err(_) => self.add(
+                "ok",
+                &format!("{name}: write login: not checked, no password"),
+            ),
+            Ok(access) => match Session::connect(&access) {
+                Err(e) => self.add("FAIL", &format!("{name}: write login: {e}")),
+                Ok(session) => {
+                    let list = session.write_grants().join(", ");
+                    self.add("ok", &format!("{name}: the write login may use: {list}"))
+                }
+            },
         }
     }
 }

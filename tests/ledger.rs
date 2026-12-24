@@ -261,6 +261,12 @@ mod t {
             by(&all, Some(&id), window.0, window.1),
             Some(all[0].id.clone())
         );
+        // Of two attempts, the newer one made the change.
+        let two = [entry(|_| {}), entry(|p| p.hypothesis = "again".to_string())];
+        assert_eq!(
+            by(&two, Some(&id), window.0, window.1),
+            Some(two[1].id.clone())
+        );
         // The option was not set before.
         assert!(
             attributed(

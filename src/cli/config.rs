@@ -6,6 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use wrtscope::action;
 use wrtscope::registry;
 use wrtscope::terminal::sanitize;
 
@@ -22,6 +23,12 @@ pub(super) enum ConfigCommand {
         /// Print only the ACL JSON
         #[arg(long)]
         json: bool,
+        /// Also permit the scan of `collect --neighbors`
+        #[arg(long)]
+        neighbors: bool,
+        /// Print the separate login that can write, for `apply` and `undo`
+        #[arg(long, conflicts_with = "neighbors")]
+        apply: bool,
     },
 }
 
@@ -42,6 +49,11 @@ site = "home"
 # tls_pin = "sha256:<64 hex digits>"   # for a self-signed certificate
 # tls_insecure = false      # no certificate check
 # allow_http = false
+# changes = "ask"           # never (default) | ask: `apply` can change it after your approval
+# apply_username = "wrtscope-apply"
+
+# [improve]
+# airtime_not_self_pct = 40 # share of airtime used by others that you call a problem, 1 to 100
 "#;
 
 const LOGIN_STEPS: &str = r"Add to /etc/config/rpcd (there is no write list):
@@ -58,6 +70,24 @@ Manual steps on each device. wrtscope does not install any of them.
 4. Set the password. '$p$wrtscope' uses the password of a system user named wrtscope.
    To have no system user, replace it with the hash that `uhttpd -m <password>` prints.
 5. Run: /etc/init.d/rpcd restart
+";
+
+const APPLY_STEPS: &str = r"Add to /etc/config/rpcd:
+
+config login
+	option username 'wrtscope-apply'
+	option password '$p$wrtscope-apply'
+	list read 'wrtscope-apply'
+	list write 'wrtscope-apply'
+
+This login can change every setting in /etc/config/wireless, also the Wi-Fi password: rpcd
+limits writes by file and not by option. Only wrtscope itself limits them to its own actions.
+1. Put the JSON above in /usr/share/rpcd/acl.d/wrtscope-apply.json.
+2. Add the login section. Use another password than for the read-only login.
+3. Run: /etc/init.d/rpcd restart
+4. Set changes = ask in quotes for the device in the wrtscope config.
+5. Keep the password in the keychain of your computer, and give it to one command only, in
+   WRTSCOPE_APPLY_PASSWORD. The scheduled job must never have it.
 ";
 
 pub(super) fn run(ctx: &Ctx, out: &mut String, command: &ConfigCommand) -> Result<u8> {
@@ -81,8 +111,19 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, command: &ConfigCommand) -> Resul
                 .with_context(|| format!("cannot create {}", path.display()))?;
             writeln!(out, "wrote {}", sanitize(&path.display().to_string()))?;
         }
-        ConfigCommand::Acl { json } => {
-            writeln!(out, "{}", serde_json::to_string_pretty(&registry::acl())?)?;
+        ConfigCommand::Acl {
+            json, apply: true, ..
+        } => {
+            writeln!(out, "{}", serde_json::to_string_pretty(&action::acl())?)?;
+            if !json {
+                write!(out, "\n{APPLY_STEPS}")?;
+            }
+        }
+        ConfigCommand::Acl {
+            json, neighbors, ..
+        } => {
+            let acl = registry::acl(*neighbors);
+            writeln!(out, "{}", serde_json::to_string_pretty(&acl)?)?;
             if !json {
                 write!(out, "\n{LOGIN_STEPS}")?;
             }

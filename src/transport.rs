@@ -24,6 +24,8 @@ use ureq::unversioned::transport::{
     TransportAdapter,
 };
 
+use crate::action::WriteCall;
+use crate::apply::{WriteError, Writer};
 use crate::record::{FetchOutcome, FetchRecord};
 use crate::registry::{self, Source};
 use crate::types::now_unix_millis;
@@ -33,6 +35,8 @@ pub const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const NO_SESSION: &str = "00000000000000000000000000000000";
 const SESSION_SECONDS: u32 = 300;
 const DROP_TIMEOUT: Duration = Duration::from_secs(2);
+/// A scan takes some seconds, so a shorter limit is not applied to it.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const PIN_MISMATCH: &str = "pin mismatch, device certificate SHA-256 is ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +232,13 @@ impl Drop for Session {
     }
 }
 
+fn request_timeout(source: &Source, configured: Duration) -> Duration {
+    match source {
+        Source::IwinfoScan(_) => configured.max(SCAN_TIMEOUT),
+        _ => configured,
+    }
+}
+
 impl Fetcher for Session {
     fn fetch(&self, source: &Source) -> Fetched {
         let sent_ms = now_unix_millis();
@@ -239,7 +250,7 @@ impl Fetcher for Session {
             &call.object,
             call.method,
             &call.args,
-            self.client.timeout,
+            request_timeout(source, self.client.timeout),
         ) {
             Ok(Reply::Data(data)) => (FetchOutcome::Ok, Some(data)),
             Ok(Reply::Status(3..=5) | Reply::RpcError(-32000)) => (FetchOutcome::Absent, None),
@@ -258,6 +269,44 @@ impl Fetcher for Session {
                 elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             },
             body,
+        }
+    }
+}
+
+/// A session of the write login. Only `cli::apply` may use it.
+pub struct WriteSession(Session);
+
+impl WriteSession {
+    pub fn connect(access: &DeviceAccess) -> Result<Self, ConnectError> {
+        Session::connect(access).map(Self)
+    }
+
+    pub fn close(self) {
+        self.0.close();
+    }
+}
+
+impl Fetcher for WriteSession {
+    fn fetch(&self, source: &Source) -> Fetched {
+        self.0.fetch(source)
+    }
+}
+
+impl Writer for WriteSession {
+    fn write(&self, call: &WriteCall) -> Result<(), WriteError> {
+        let session = &self.0;
+        let call = call.call();
+        let sid = session.sid.as_deref().unwrap_or(NO_SESSION);
+        let client = &session.client;
+        match client.call(sid, &call.object, call.method, &call.args, client.timeout) {
+            Ok(Reply::Data(_)) => Ok(()),
+            Ok(Reply::Status(5)) => Err(WriteError::NoData),
+            Ok(Reply::Status(6) | Reply::RpcError(-32002)) => Err(WriteError::Refused),
+            Ok(Reply::Status(code)) => Err(WriteError::Failed(format!("ubus status {code}"))),
+            Ok(Reply::RpcError(code)) => Err(WriteError::Failed(format!("JSON-RPC error {code}"))),
+            Err(CallError::Certificate(why) | CallError::Other(why)) => {
+                Err(WriteError::Failed(why))
+            }
         }
     }
 }
@@ -450,7 +499,7 @@ fn read_allow_list() -> BTreeSet<(String, String)> {
     let mut allowed: BTreeSet<(String, String)> = ["access", "destroy", "login", "get", "list"]
         .map(|f| ("session".into(), f.into()))
         .into();
-    let acl = registry::acl();
+    let acl = registry::acl(true);
     for (object, methods) in acl["wrtscope"]["read"]["ubus"]
         .as_object()
         .into_iter()
@@ -665,5 +714,26 @@ impl Transport for PinTransport {
 
     fn is_tls(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::IfName;
+
+    #[test]
+    fn only_a_scan_gets_a_longer_limit() {
+        let ifname = IfName::parse("phy0-ap0").ok();
+        let (Some(scan), info) = (
+            ifname.clone().map(Source::IwinfoScan),
+            ifname.map(Source::IwinfoInfo),
+        ) else {
+            panic!("valid name");
+        };
+        let seconds = Duration::from_secs;
+        assert_eq!(request_timeout(&scan, seconds(10)), seconds(30));
+        assert_eq!(request_timeout(&scan, seconds(120)), seconds(120));
+        assert!(info.is_some_and(|i| request_timeout(&i, seconds(10)) == seconds(10)));
     }
 }

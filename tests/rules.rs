@@ -1212,9 +1212,10 @@ mod t {
                 username: "wrtscope".to_string(),
                 tls: TlsPolicy::Verify,
                 uplink_port: None,
+                apply_username: None,
             };
             let secrets = Fingerprinter::from_key([1; 32]);
-            collect_device(&device, || Ok(Recorded { tag }), &secrets)
+            collect_device(&device, || Ok(Recorded { tag }), &secrets, false)
         });
         let report = check_devices(devices.into());
         let found: Vec<(&str, Severity, &str)> = report

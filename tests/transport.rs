@@ -2,6 +2,8 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,6 +22,7 @@ use wrtscope::registry::Source;
 use wrtscope::transport::{
     ConnectError, DeviceAccess, Fetcher, MAX_RESPONSE_BYTES, Session, TlsPolicy, parse_base_url,
 };
+use wrtscope::types::IfName;
 
 const SID: &str = "0123456789abcdef0123456789abcdef";
 const PASSWORD: &str = "hunter2-very-secret";
@@ -396,7 +399,7 @@ fn grants(acls: Value) -> Vec<String> {
 
 #[test]
 fn own_acl_and_session_functions_are_read_only() {
-    let mut ubus = wrtscope::registry::acl()["wrtscope"]["read"]["ubus"].clone();
+    let mut ubus = wrtscope::registry::acl(true)["wrtscope"]["read"]["ubus"].clone();
     ubus["session"] = json!(["access", "destroy", "login", "get", "list"]);
     ubus["hostapd.phy0-ap0"] = json!(["get_status", "get_clients"]);
     assert!(
@@ -622,4 +625,85 @@ fn pin_over_plain_http_is_refused() {
     let error = Session::connect(&access(&mock.url, TlsPolicy::Pin([0; 32]))).unwrap_err();
     assert!(matches!(error, ConnectError::Unreachable(_)));
     assert!(mock.seen.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_scan_outlasts_the_configured_limit() {
+    let mock = serve(
+        None,
+        device(|| {
+            thread::sleep(Duration::from_millis(600));
+            result(json!([0, {"results": []}]))
+        }),
+    );
+    let mut short = access(&mock.url, TlsPolicy::Verify);
+    short.timeout = Duration::from_millis(300);
+    let session = Session::connect(&short).unwrap();
+    let ifname = IfName::parse("w0").unwrap();
+    let scan = session.fetch(&Source::IwinfoScan(ifname.clone()));
+    assert_eq!(scan.record.outcome, FetchOutcome::Ok);
+    let info = session.fetch(&Source::IwinfoInfo(ifname));
+    assert!(matches!(info.record.outcome, FetchOutcome::Failed { .. }));
+}
+
+#[test]
+fn a_refused_scan_gives_one_warning_and_a_normal_collect_sends_none() {
+    let refuse = Arc::new(AtomicBool::new(false));
+    let refused = refuse.clone();
+    let mock = serve(
+        None,
+        Arc::new(
+            move |r| match (r["params"][2].as_str(), r["params"][1].as_str()) {
+                (Some("login"), _) => login_ok(json!({})),
+                (Some("status"), Some("network.wireless")) => result(json!([0, {
+                    "radio0": {"interfaces": [{"ifname": "a0", "config": {"mode": "ap"}}]},
+                    "radio1": {"interfaces": [{"ifname": "b0", "config": {"mode": "ap"}}]},
+                }])),
+                (Some("board"), _) => result(json!([6])),
+                (Some("scan"), _) if refused.load(Ordering::SeqCst) => result(json!([6])),
+                _ => result(json!([0])),
+            },
+        ),
+    );
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config.toml");
+    let text = format!(
+        "site = \"home\"\ndata_dir = \"{}\"\n[[device]]\nname = \"ap\"\nurl = \"{}\"\n\
+         role = \"ap\"\nallow_http = true\n",
+        home.path().join("data").display(),
+        mock.url
+    );
+    std::fs::write(&config, text).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let collect = |flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_wrtscope"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("WRTSCOPE_CONFIG", &config)
+            .env("WRTSCOPE_PASSWORD", PASSWORD)
+            .args(["collect", "--snapshot"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    let quiet = collect(&[]);
+    assert_eq!(mock.seen.count("scan"), 0);
+    assert!(!quiet.contains("scan"), "{quiet}");
+
+    // Another refused call, and a scan that is permitted: no warning.
+    let permitted = collect(&["--neighbors"]);
+    assert_eq!(mock.seen.count("scan"), 2);
+    assert!(!permitted.contains("scan"), "{permitted}");
+
+    refuse.store(true, Ordering::SeqCst);
+    let warned = collect(&["--neighbors"]);
+    assert_eq!(mock.seen.count("scan"), 4);
+    assert_eq!(warned.matches("a scan was refused").count(), 1, "{warned}");
+    assert!(
+        warned.contains("`wrtscope config acl --neighbors`"),
+        "{warned}"
+    );
 }

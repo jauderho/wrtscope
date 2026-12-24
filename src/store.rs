@@ -1,6 +1,7 @@
 //! The append-only log on disk:
 //! `<root>/sites/<site>/snapshots/<UTC stamp>-<sha256 prefix>.json.zst` and
-//! `<root>/sites/<site>/collector_runs.jsonl`, `<root>/sites/<site>/ledger.jsonl`, and
+//! `<root>/sites/<site>/collector_runs.jsonl`, `<root>/sites/<site>/ledger.jsonl`,
+//! `<root>/sites/<site>/changes.jsonl` and
 //! `<root>/sites/<site>/events/<device MAC>/<UTC day>.jsonl`.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::apply::Change;
 use crate::events::{Batch, EVENT_SCHEMA};
 use crate::ledger::Entry;
 use crate::record::{SCHEMA, Snapshot};
@@ -21,6 +23,7 @@ use crate::types::{Mac, Site, utc_date, utc_midnight};
 /// Largest uncompressed snapshot that is written or read.
 pub const MAX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
 
+const CHANGES: &str = "changes.jsonl";
 const SUFFIX: &str = ".json.zst";
 const STAMP_LEN: usize = "YYYYMMDDTHHMMSS.mmmZ".len();
 const HASH_LEN: usize = 16;
@@ -296,6 +299,28 @@ impl Store {
     pub fn ledger(&self) -> Result<(Vec<Entry>, usize), StoreError> {
         let _lock = self.lock(false)?;
         read_lines(&self.dir.join("ledger.jsonl"))
+    }
+
+    /// Adds a line about a change. `check` gets all lines and the number of unreadable ones under
+    /// the same lock, and nothing is written when it finds a reason. So two runs cannot both start.
+    pub fn append_change(
+        &self,
+        change: &Change,
+        check: impl FnOnce(Vec<Change>, usize) -> Option<String>,
+    ) -> Result<Result<(), String>, StoreError> {
+        let _lock = self.lock(true)?;
+        let (lines, unreadable) = read_lines(&self.dir.join(CHANGES))?;
+        if let Some(why) = check(lines, unreadable) {
+            return Ok(Err(why));
+        }
+        append_line(&self.dir, CHANGES, change)?;
+        Ok(Ok(()))
+    }
+
+    /// All lines, oldest first, plus the number of lines that could not be read.
+    pub fn changes(&self) -> Result<(Vec<Change>, usize), StoreError> {
+        let _lock = self.lock(false)?;
+        read_lines(&self.dir.join(CHANGES))
     }
 
     /// Files with data from before `before_ms` only. The two newest snapshots, the newest log

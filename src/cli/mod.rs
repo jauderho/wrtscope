@@ -1,5 +1,6 @@
 //! Command definitions and dispatch.
 
+mod change;
 mod collect;
 mod config;
 mod diff;
@@ -60,6 +61,9 @@ enum Command {
         /// Read only the logs. Run this every two minutes
         #[arg(long)]
         events: bool,
+        /// Also scan for other networks. Each radio leaves its channel for some seconds, so clients can notice it
+        #[arg(long, conflicts_with = "events")]
+        neighbors: bool,
         /// Collect only this device (repeatable)
         #[arg(long, value_name = "NAME")]
         device: Vec<String>,
@@ -170,6 +174,46 @@ enum Command {
         /// Show only this prediction
         #[arg(long, value_name = "ID")]
         id: Option<String>,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the changes that the evidence supports. Reads the record only
+    Propose {
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make one proposed change on one device, after a person approved it
+    Apply {
+        /// The id that `wrtscope propose` shows
+        id: String,
+        /// The approval of a person, without a terminal: the same id again
+        #[arg(long, value_name = "ID")]
+        approve: Option<String>,
+        /// Show the calls, and send none
+        #[arg(long)]
+        dryrun: bool,
+    },
+    /// Put back the value from before a change, after a person approved it
+    Undo {
+        /// The id that `wrtscope changes` shows
+        id: String,
+        /// The approval of a person, without a terminal: the same id again
+        #[arg(long, value_name = "ID")]
+        approve: Option<String>,
+        /// Show the calls, and send none
+        #[arg(long)]
+        dryrun: bool,
+    },
+    /// Show the changes that wrtscope made, and settle an open one
+    Changes {
+        /// Read the device, and record what an open change turned into
+        #[arg(long, value_name = "ID", conflicts_with = "clear")]
+        resolve: Option<String>,
+        /// Permit new changes after a rollback. For a person who looked at the device
+        #[arg(long, value_name = "ID")]
+        clear: Option<String>,
         /// Print the result as JSON
         #[arg(long)]
         json: bool,
@@ -422,6 +466,7 @@ fn dispatch(ctx: &Ctx, command: Command, out: &mut String) -> Result<u8> {
         Command::Collect {
             snapshot,
             events,
+            neighbors,
             device,
             dryrun,
             json,
@@ -430,6 +475,7 @@ fn dispatch(ctx: &Ctx, command: Command, out: &mut String) -> Result<u8> {
             let what = collect::What {
                 snapshot: !events,
                 events: !snapshot,
+                neighbors,
             };
             collect::run(ctx, out, &device, what, dryrun, json)
         }
@@ -485,6 +531,22 @@ fn dispatch(ctx: &Ctx, command: Command, out: &mut String) -> Result<u8> {
         ),
         Command::Predict(args) => predict::predict(ctx, out, &args),
         Command::Grade { id, json } => predict::grade(ctx, out, id.as_deref(), json),
+        Command::Propose { json } => change::propose_command(ctx, out, json),
+        Command::Apply {
+            id,
+            approve,
+            dryrun,
+        } => change::apply_command(ctx, out, &id, approve.as_deref(), dryrun),
+        Command::Undo {
+            id,
+            approve,
+            dryrun,
+        } => change::undo_command(ctx, out, &id, approve.as_deref(), dryrun),
+        Command::Changes {
+            resolve,
+            clear,
+            json,
+        } => change::changes_command(ctx, out, resolve.as_deref(), clear.as_deref(), json),
         Command::Prune { keep, apply, json } => prune::run(ctx, out, &keep, apply, json),
         Command::Doctor { device } => doctor::run(ctx, out, device.as_deref()),
         Command::Config { command } => config::run(ctx, out, &command),

@@ -61,6 +61,7 @@ mod t {
             username: "wrtscope".to_string(),
             tls: TlsPolicy::Verify,
             uplink_port: None,
+            apply_username: None,
         }
     }
 
@@ -69,7 +70,7 @@ mod t {
     }
 
     fn collect(fake: Fake) -> DeviceSnapshot {
-        collect_device(&device("ap"), || Ok(fake), &secrets())
+        collect_device(&device("ap"), || Ok(fake), &secrets(), false)
     }
 
     fn ifname(name: &str) -> IfName {
@@ -311,6 +312,7 @@ mod t {
                 _ => Ok(Fake::default()),
             },
             &secrets(),
+            false,
         );
         let [up, down, bug] = snapshot.devices.as_slice() else {
             panic!("three devices");
@@ -345,6 +347,118 @@ mod t {
         assert_eq!(sent(&plan[3..7]), plan.len());
     }
 
+    /// A `Fake` that keeps the order of what was asked.
+    struct Recording<'a>(Fake, &'a std::cell::RefCell<Vec<Source>>);
+
+    impl Fetcher for Recording<'_> {
+        fn fetch(&self, source: &Source) -> Fetched {
+            self.1.borrow_mut().push(source.clone());
+            self.0.fetch(source)
+        }
+    }
+
+    fn collect_asking(fake: Fake, neighbors: bool) -> (DeviceSnapshot, Vec<Source>) {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let fetcher = Recording(fake, &asked);
+        let out = collect_device(&device("ap"), || Ok(fetcher), &secrets(), neighbors);
+        (out, asked.into_inner())
+    }
+
+    fn scanned(asked: &[Source]) -> Vec<String> {
+        asked
+            .iter()
+            .filter(|s| matches!(s, Source::IwinfoScan(_)))
+            .map(Source::name)
+            .collect()
+    }
+
+    fn radio_status() -> Value {
+        let iface = |mode: &str, ifname: &str| json!({"ifname": ifname, "config": {"mode": mode}});
+        json!({
+            "radio0": {"disabled": false, "interfaces":
+                [{"config": {"mode": "ap"}}, {"ifname": "../x", "config": {"mode": "ap"}},
+                 iface("monitor", "mon0"), iface("ap", "a0"), iface("ap", "a1")]},
+            "radio1": {"disabled": true, "interfaces": [iface("ap", "b0")]},
+            "radio2": {"disabled": false, "interfaces": [iface("ap", "c0"), iface("sta", "c1")]},
+            "radio3": {"disabled": false, "interfaces": [iface("ap", "d0"), iface("mesh", "d1")]},
+            "radio4": {"disabled": false, "interfaces": [iface("ap", "e0")]},
+        })
+    }
+
+    #[test]
+    fn a_normal_collect_never_scans() {
+        let fake = Fake::default().ok(&Source::WirelessStatus, radio_status());
+        let (out, asked) = collect_asking(fake, false);
+        assert_eq!(scanned(&asked), Vec::<String>::new());
+        assert!(!out.planned.iter().any(|p| p.contains("scan")));
+    }
+
+    #[test]
+    fn a_scan_is_last_and_once_for_each_radio_that_can() {
+        let fake = Fake::default().ok(&Source::WirelessStatus, radio_status());
+        let (out, asked) = collect_asking(fake, true);
+        let expected = ["iwinfo.scan:a0", "iwinfo.scan:e0"];
+        assert_eq!(scanned(&asked), expected);
+        let last: Vec<String> = asked[asked.len() - 2..].iter().map(Source::name).collect();
+        assert_eq!(last, expected);
+        assert_eq!(out.planned[out.planned.len() - 2..], expected);
+        assert_eq!(out.planned.len(), out.records.len());
+    }
+
+    #[test]
+    fn a_hostile_status_cannot_ask_for_endless_scans() {
+        let radios: serde_json::Map<String, Value> = (0..100)
+            .map(|i| {
+                let iface = json!({"ifname": format!("w{i}"), "config": {"mode": "ap"}});
+                (format!("radio{i}"), json!({"interfaces": [iface]}))
+            })
+            .collect();
+        let fake = Fake::default().ok(&Source::WirelessStatus, Value::Object(radios));
+        let (_, asked) = collect_asking(fake, true);
+        assert_eq!(scanned(&asked).len(), 32);
+    }
+
+    #[test]
+    fn a_scan_reply_keeps_radio_data_only() {
+        let scan = Source::IwinfoScan(ifname("w0"));
+        let row = json!({"ssid": "stranger", "bssid": "02:00:00:00:00:10", "mode": "Master",
+            "band": 5, "channel": 36, "mhz": 5180, "signal": -70, "quality": 40,
+            "ht_operation": {"primary_channel": 36, "secondary_channel_offset": "above",
+                "channel_width": 2040, "ssid": "stranger"},
+            "vht_operation": {"channel_width": 80, "center_freq_1": 42, "center_freq_2": 0},
+            "he_operation": {"channel_width": 80}, "eht_operation": {"channel_width": 160},
+            "encryption": {"enabled": true}});
+        let wrong = json!({"bssid": "stranger", "band": "stranger", "channel": ["stranger"],
+            "mhz": {"ssid": "stranger"}, "signal": null, "ht_operation": "stranger",
+            "vht_operation": {"channel_width": "stranger", "secondary_channel_offset": "stranger"}});
+        let kept = |body: Value| {
+            let fake = Fake::default()
+                .ok(&Source::WirelessStatus, wireless(&["w0"]))
+                .ok(&scan, body);
+            collect_asking(fake, true).0.responses[&scan.name()].clone()
+        };
+        let body =
+            json!({"results": [row, "stranger", 7, ["stranger"], wrong], "ssid": "stranger"});
+        assert_eq!(
+            kept(body),
+            json!({"results": [
+                {"bssid": "02:00:00:00:00:10", "band": 5, "channel": 36, "mhz": 5180,
+                 "signal": -70,
+                 "ht_operation": {"primary_channel": 36, "secondary_channel_offset": "above",
+                     "channel_width": 2040},
+                 "vht_operation": {"channel_width": 80, "center_freq_1": 42, "center_freq_2": 0},
+                 "he_operation": {"channel_width": 80},
+                 "eht_operation": {"channel_width": 160}},
+                {"vht_operation": {}},
+            ]})
+        );
+        // No list is not an empty list.
+        assert_eq!(
+            kept(json!({"results": "stranger", "x": "stranger"})),
+            json!({})
+        );
+    }
+
     /// Redacted replies of real devices. `tag` is the Wi-Fi driver family.
     struct Recorded {
         tag: &'static str,
@@ -375,9 +489,13 @@ mod t {
             ("ath", ["phy0-ap0", "phy1-ap0"], 1),
             ("mt76", ["wl0-ap0", "wl1-ap0"], 0),
         ] {
-            let out = collect_device(&device(tag), || Ok(Recorded { tag }), &secrets());
+            let out = collect_device(&device(tag), || Ok(Recorded { tag }), &secrets(), false);
             for ifname in ifnames.map(ifname) {
                 for source in registry::interface_plan(&ifname) {
+                    // No reply of a real device is recorded for this one yet.
+                    if matches!(source, Source::IwinfoFreqlist(_)) {
+                        continue;
+                    }
                     assert_eq!(
                         record(&out, &source).outcome,
                         FetchOutcome::Ok,

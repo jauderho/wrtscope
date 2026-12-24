@@ -200,11 +200,13 @@ mod t {
             username: "wrtscope".to_string(),
             tls: TlsPolicy::Verify,
             uplink_port: None,
+            apply_username: None,
         };
         collect_device(
             &device,
             || Ok(Recorded(tag)),
             &Fingerprinter::from_key([1; 32]),
+            false,
         )
     }
 

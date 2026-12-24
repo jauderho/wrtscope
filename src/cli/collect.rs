@@ -47,6 +47,8 @@ pub(super) fn select(inventory: &Inventory, names: &[String]) -> Result<Vec<Devi
 pub(super) struct What {
     pub snapshot: bool,
     pub events: bool,
+    /// Scan for other networks, in the snapshot.
+    pub neighbors: bool,
 }
 
 fn dryrun_text(out: &mut String, devices: &[Device], what: What) -> Result<()> {
@@ -62,6 +64,8 @@ fn dryrun_text(out: &mut String, devices: &[Device], what: What) -> Result<()> {
         if what.snapshot {
             let mut plan = registry::device_plan();
             plan.extend(registry::interface_plan(&placeholder));
+            let scan = what.neighbors.then(|| placeholder.clone());
+            plan.extend(scan.map(registry::Source::IwinfoScan));
             plans.push(plan);
         }
         if what.events {
@@ -110,6 +114,13 @@ impl DeviceLine {
         }
         line
     }
+}
+
+fn scan_refused(device: &DeviceSnapshot) -> bool {
+    device
+        .records
+        .iter()
+        .any(|r| r.outcome == FetchOutcome::Denied && r.source.starts_with("iwinfo.scan:"))
 }
 
 /// What a read of the log of one device gave.
@@ -282,7 +293,20 @@ fn record(
     let login = |device: &Device| connect(ctx, &accesses, &writers, device);
     let mut out = Collected::default();
     if what.snapshot {
-        let snapshot = collect_site(&inventory.site, taken_ms, devices, login, &secrets);
+        let snapshot = collect_site(
+            &inventory.site,
+            taken_ms,
+            devices,
+            login,
+            &secrets,
+            what.neighbors,
+        );
+        if snapshot.devices.iter().any(scan_refused) {
+            warn(
+                "warning: a scan was refused: `wrtscope config acl --neighbors` prints the ACL \
+                 that permits it",
+            );
+        }
         for device in &snapshot.devices {
             if device.connect_error.is_some() {
                 out.failed(&device.name);

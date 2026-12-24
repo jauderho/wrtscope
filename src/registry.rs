@@ -189,6 +189,9 @@ pub enum Source {
     IwinfoAssoc(IfName),
     IwinfoSurvey(IfName),
     IwinfoTxPower(IfName),
+    IwinfoFreqlist(IfName),
+    /// The radio leaves its channel for some seconds, so this is in no plan.
+    IwinfoScan(IfName),
     HostapdStatus(IfName),
     HostapdClients(IfName),
 }
@@ -233,6 +236,8 @@ impl Source {
             Self::IwinfoAssoc(i) => iwinfo("assoclist", i),
             Self::IwinfoSurvey(i) => iwinfo("survey", i),
             Self::IwinfoTxPower(i) => iwinfo("txpowerlist", i),
+            Self::IwinfoFreqlist(i) => iwinfo("freqlist", i),
+            Self::IwinfoScan(i) => iwinfo("scan", i),
             Self::HostapdStatus(i) => (format!("hostapd.{i}"), "get_status", json!({})),
             Self::HostapdClients(i) => (format!("hostapd.{i}"), "get_clients", json!({})),
         };
@@ -253,7 +258,9 @@ impl Source {
             Self::IwinfoInfo(i)
             | Self::IwinfoAssoc(i)
             | Self::IwinfoSurvey(i)
-            | Self::IwinfoTxPower(i) => format!("iwinfo.{}:{i}", self.call().method),
+            | Self::IwinfoTxPower(i)
+            | Self::IwinfoFreqlist(i)
+            | Self::IwinfoScan(i) => format!("iwinfo.{}:{i}", self.call().method),
             Self::HostapdStatus(i) | Self::HostapdClients(i) => {
                 format!("hostapd.{}:{i}", self.call().method)
             }
@@ -322,20 +329,23 @@ pub fn interface_plan(ifname: &IfName) -> Vec<Source> {
         Source::IwinfoAssoc(i()),
         Source::IwinfoSurvey(i()),
         Source::IwinfoTxPower(i()),
+        Source::IwinfoFreqlist(i()),
         Source::HostapdStatus(i()),
         Source::HostapdClients(i()),
     ]
 }
 
 /// Contents of `/usr/share/rpcd/acl.d/wrtscope.json`, built from the sources above. It has
-/// one `wrtscope` group with a `read` part and no `write` part.
+/// one `wrtscope` group with a `read` part and no `write` part. `neighbors` also permits
+/// the scan of `collect --neighbors`.
 #[must_use]
-pub fn acl() -> Value {
+pub fn acl(neighbors: bool) -> Value {
     let mut plan = device_plan();
     plan.extend(event_plan());
     // Stands for every interface: its hostapd object becomes `hostapd.*` below.
     if let Ok(any) = IfName::parse("any") {
         plan.extend(interface_plan(&any));
+        plan.extend(neighbors.then_some(Source::IwinfoScan(any)));
     }
 
     let mut ubus: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
@@ -391,7 +401,7 @@ mod tests {
     #[test]
     fn plans_start_with_system_info_and_names_are_unique() {
         let plan = all_sources();
-        assert_eq!(plan.len(), device_plan().len() + 6);
+        assert_eq!(plan.len(), device_plan().len() + 7);
         assert_eq!(plan[0], Source::SystemInfo);
         let names: BTreeSet<String> = plan.iter().map(Source::name).collect();
         assert_eq!(names.len(), plan.len());
@@ -412,7 +422,13 @@ mod tests {
 
     #[test]
     fn acl_matches_the_plans_exactly() {
-        let acl = acl();
+        for neighbors in [false, true] {
+            check_acl(neighbors);
+        }
+    }
+
+    fn check_acl(neighbors: bool) {
+        let acl = acl(neighbors);
         assert_eq!(acl.as_object().map(Map::len), Some(1));
         let group = &acl["wrtscope"];
         assert!(group.get("write").is_none());
@@ -437,7 +453,16 @@ mod tests {
         let mut needed: BTreeSet<String> = ["access", "destroy"]
             .map(|m| format!("ubus session {m}"))
             .into();
-        for s in all_sources().into_iter().chain(event_plan()) {
+        let scan = IfName::parse("phy0-ap0")
+            .ok()
+            .filter(|_| neighbors)
+            .map(Source::IwinfoScan);
+        assert_eq!(
+            granted.contains("ubus iwinfo scan"),
+            neighbors,
+            "{granted:?}"
+        );
+        for s in all_sources().into_iter().chain(event_plan()).chain(scan) {
             let c = s.call();
             needed.insert(format!("ubus {} {}", acl_object(&c.object), c.method));
             if let Some(p) = c.args.get("config").and_then(Value::as_str) {
@@ -495,9 +520,10 @@ mod tests {
             "sendframe",
             "manage",
         ];
-        for (_, methods) in acl()["wrtscope"]["read"]["ubus"]
-            .as_object()
-            .into_iter()
+        let both = [acl(false), acl(true)];
+        for (_, methods) in both
+            .iter()
+            .filter_map(|a| a["wrtscope"]["read"]["ubus"].as_object())
             .flatten()
         {
             for m in methods.as_array().into_iter().flatten() {

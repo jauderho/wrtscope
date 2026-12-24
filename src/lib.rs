@@ -1,8 +1,11 @@
 //! wrtscope records an OpenWrt network and diagnoses it. Design: `docs/OPENWRT.md`.
 //!
 //! Data flows one way: `transport` -> `fingerprint` -> `store` -> pure analysis (`check`, `diff`, `events`).
-//! Only `transport` opens a connection, and it can send only what `registry` lists.
+//! Only `transport` opens a connection, and it can send only what `registry` lists, and what
+//! `action` lists in a session that can write.
 
+pub mod action;
+pub mod apply;
 pub mod check;
 pub mod collect;
 pub mod diff;
@@ -12,6 +15,7 @@ pub mod inventory;
 pub mod ledger;
 pub mod metrics;
 pub mod ports;
+pub mod propose;
 pub mod radio;
 pub mod record;
 pub mod registry;

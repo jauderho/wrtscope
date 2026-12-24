@@ -9,6 +9,8 @@ mod t {
     use std::process::Command;
 
     use serde_json::{Map, Value, json};
+    use wrtscope::action::{Channel, RadioName};
+    use wrtscope::apply::{self, CHANGE_SCHEMA, Change};
     use wrtscope::events::{Batch, EVENT_SCHEMA};
     use wrtscope::ledger::{Claim, Entry, LEDGER_SCHEMA, Prediction};
     use wrtscope::metrics::{Metric, Stat};
@@ -640,6 +642,39 @@ mod t {
             utc(base - HOUR)
         );
         assert_eq!(out, want);
+    }
+
+    #[test]
+    fn a_change_that_is_gone_is_named() {
+        let (home, base) = graded(10, "149");
+        let main = home.predicted(prediction(base));
+        let mut control = prediction(base);
+        control.control_of = Some(main.id.clone());
+        home.predicted(control);
+        let mut change = Change {
+            schema: CHANGE_SCHEMA,
+            id: "c-1@1".to_string(),
+            at_ms: base,
+            state: apply::State::Kept,
+            why: String::new(),
+            device: "ap-one".to_string(),
+            mac: Mac::parse(ID).expect("mac"),
+            radio: RadioName::parse("radio0").expect("name"),
+            from: Channel::Fixed(36),
+            to: Channel::Fixed(149),
+            approved: String::new(),
+            evidence: Vec::new(),
+            prediction: Some(main.id),
+            undoes: None,
+        };
+        let text = "the change is ROLLED BACK (c-1@1), so the result says nothing about it";
+        for (state, count) in [(apply::State::Kept, 0), (apply::State::RolledBack, 2)] {
+            change.state = state;
+            let added = home.store().append_change(&change, |_, _| None);
+            added.expect("store").expect("added");
+            let out = home.run(&["grade"]).out;
+            assert_eq!(out.matches(text).count(), count, "{out}");
+        }
     }
 
     #[test]

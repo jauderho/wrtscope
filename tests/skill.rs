@@ -607,9 +607,9 @@ mod t {
         if update {
             std::fs::write(root().join("references/commands.md"), written).expect("write");
         }
-        // `doctor` uses the clock and the network, and `predict` the clock.
+        // `doctor`, `apply` and `undo` use the clock and the network, and `predict` the clock.
         for name in subcommands(&help(&[])) {
-            if !["help", "doctor", "predict"].contains(&name.as_str()) {
+            if !["help", "doctor", "predict", "apply", "undo"].contains(&name.as_str()) {
                 assert!(shown.contains(&name), "no transcript of {name}");
             }
         }

@@ -107,6 +107,27 @@ mod t {
     }
 
     #[test]
+    fn neighbors_needs_a_snapshot_and_shows_the_scan() {
+        let home = Home::new();
+        home.write(DEVICE);
+        let scan = "iwinfo scan {\"device\":\"<ifname>\"}";
+        let plain = home.run(&["collect", "--dryrun"], &[]);
+        assert!(!plain.out.contains("iwinfo scan"), "{}", plain.out);
+        for flags in [&["--neighbors"][..], &["--neighbors", "--snapshot"]] {
+            let run = home.run(&[&["collect", "--dryrun"], flags].concat(), &[]);
+            assert_eq!(run.code, 0, "{}", run.err);
+            assert!(run.out.contains(scan), "{}", run.out);
+        }
+        let run = home.run(&["collect", "--dryrun", "--events", "--neighbors"], &[]);
+        assert_eq!(run.code, 2, "{}", run.out);
+
+        for (flags, permits) in [(&[][..], false), (&["--neighbors"], true)] {
+            let acl = home.run(&[&["config", "acl", "--json"], flags].concat(), &[]);
+            assert_eq!(acl.out.contains("\"scan\""), permits, "{}", acl.out);
+        }
+    }
+
+    #[test]
     fn config_path_init_and_acl() {
         let home = Home::new();
         let path = home.run(&["config", "path"], &[]);

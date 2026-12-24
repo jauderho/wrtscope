@@ -1,13 +1,14 @@
 //! Runs the plan against devices and builds a snapshot.
 
 use std::collections::HashSet;
+use std::sync::{Mutex, PoisonError};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::events::LogRead;
 use crate::fingerprint::Fingerprinter;
 use crate::inventory::Device;
-use crate::radio::{Missing, reply};
+use crate::radio::{Missing, radios, reply};
 use crate::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
 use crate::registry::{self, Source};
 use crate::transport::{ConnectError, Fetcher};
@@ -22,6 +23,8 @@ const ZONE_STEP_MS: i64 = 15 * 60 * 1000;
 /// Largest offset, +14:00, in steps.
 const MAX_ZONE_STEPS: u64 = 56;
 const MAX_SKEW_MS: u64 = 2 * 60 * 1000;
+/// Only one device scans at a time, so that clients find the others on their channels.
+static SCAN: Mutex<()> = Mutex::new(());
 
 fn blank(device: &Device) -> DeviceSnapshot {
     DeviceSnapshot {
@@ -36,7 +39,74 @@ fn blank(device: &Device) -> DeviceSnapshot {
     }
 }
 
-/// The only place where a reply body enters a snapshot, so no secret gets past `protect`.
+/// What is kept of one network in a scan reply. Each value must have the expected type, so
+/// that the name of a network of a stranger is never stored.
+fn neighbor(row: &Map<String, Value>) -> Value {
+    let numbers = |from: &Map<String, Value>, keys: &[&str]| -> Map<String, Value> {
+        keys.iter()
+            .filter_map(|&k| {
+                Some((
+                    k.to_string(),
+                    from.get(k).filter(|v| v.is_number())?.clone(),
+                ))
+            })
+            .collect()
+    };
+    let mut out = numbers(row, &["band", "channel", "mhz", "signal"]);
+    let text = |v: &&Value| v.as_str().is_some_and(|s| Mac::parse(s).is_ok());
+    if let Some(bssid) = row.get("bssid").filter(text) {
+        out.insert("bssid".into(), bssid.clone());
+    }
+    for key in [
+        "ht_operation",
+        "vht_operation",
+        "he_operation",
+        "eht_operation",
+    ] {
+        let Some(operation) = row.get(key).and_then(Value::as_object) else {
+            continue;
+        };
+        let mut kept = numbers(
+            operation,
+            &[
+                "primary_channel",
+                "channel_width",
+                "center_freq_1",
+                "center_freq_2",
+            ],
+        );
+        let offset = "secondary_channel_offset";
+        let known = |v: &&Value| {
+            matches!(
+                v.as_str(),
+                Some("no secondary" | "above" | "below" | "[reserved]")
+            )
+        };
+        if let Some(value) = operation.get(offset).filter(known) {
+            kept.insert(offset.into(), value.clone());
+        }
+        out.insert(key.into(), Value::Object(kept));
+    }
+    Value::Object(out)
+}
+
+/// A scan reply without all other data. A reply with no list of results stays without one.
+fn neighbors(body: &Value) -> Value {
+    match body.get("results").and_then(Value::as_array) {
+        Some(rows) => {
+            let rows: Vec<Value> = rows
+                .iter()
+                .filter_map(Value::as_object)
+                .map(neighbor)
+                .collect();
+            json!({ "results": rows })
+        }
+        None => json!({}),
+    }
+}
+
+/// The only place where a reply body enters a snapshot, so no secret gets past `protect`
+/// and no scan reply gets past `neighbors`.
 fn fetch_into(
     out: &mut DeviceSnapshot,
     fetcher: &impl Fetcher,
@@ -57,6 +127,9 @@ fn fetch_into(
     }
     let fetched = fetcher.fetch(source);
     if let Some(mut body) = fetched.body {
+        if matches!(source, Source::IwinfoScan(_)) {
+            body = neighbors(&body);
+        }
         secrets.protect(&mut body);
         out.responses.insert(source.name(), body);
     }
@@ -74,6 +147,24 @@ fn interfaces(status: Option<&Value>) -> Vec<IfName> {
         .flatten()
         .filter_map(|i| IfName::parse(i.get("ifname")?.as_str()?).ok())
         .filter(|name| seen.insert(name.clone()))
+        .take(MAX_INTERFACES)
+        .collect()
+}
+
+/// One AP interface of each radio that can scan. A scan on a radio with a client or mesh
+/// interface breaks that link.
+fn scan_targets(out: &DeviceSnapshot) -> Vec<IfName> {
+    radios(out)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|radio| !radio.disabled && !radio.follows_another())
+        .filter_map(|radio| {
+            radio
+                .ifaces
+                .into_iter()
+                .filter(|i| i.mode == "ap")
+                .find_map(|i| i.ifname)
+        })
         .take(MAX_INTERFACES)
         .collect()
 }
@@ -113,6 +204,7 @@ pub fn collect_device<F: Fetcher>(
     device: &Device,
     connect: impl FnOnce() -> Result<F, ConnectError>,
     secrets: &Fingerprinter,
+    neighbors: bool,
 ) -> DeviceSnapshot {
     let mut out = blank(device);
     let fetcher = match connect() {
@@ -128,6 +220,15 @@ pub fn collect_device<F: Fetcher>(
     let wireless = out.responses.get(&Source::WirelessStatus.name());
     for ifname in interfaces(wireless) {
         for source in registry::interface_plan(&ifname) {
+            out.planned.push(source.name());
+            fetch_into(&mut out, &fetcher, &source, secrets);
+        }
+    }
+    // Last, and one radio after the other: a scan disturbs the radio that does it.
+    if neighbors {
+        let _turn = SCAN.lock().unwrap_or_else(PoisonError::into_inner);
+        for ifname in scan_targets(&out) {
+            let source = Source::IwinfoScan(ifname);
             out.planned.push(source.name());
             fetch_into(&mut out, &fetcher, &source, secrets);
         }
@@ -203,14 +304,15 @@ pub fn collect_site<F: Fetcher>(
     devices: &[Device],
     connect: impl Fn(&Device) -> Result<F, ConnectError> + Sync,
     secrets: &Fingerprinter,
+    neighbors: bool,
 ) -> Snapshot {
     let connect = &connect;
     let devices = std::thread::scope(|scope| {
         let threads: Vec<_> = devices
             .iter()
             .map(|device| {
-                let thread =
-                    scope.spawn(move || collect_device(device, || connect(device), secrets));
+                let thread = scope
+                    .spawn(move || collect_device(device, || connect(device), secrets, neighbors));
                 (device, thread)
             })
             .collect();

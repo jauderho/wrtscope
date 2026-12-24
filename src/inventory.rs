@@ -12,6 +12,8 @@ use crate::types::Site;
 
 const PASSWORD_VAR: &str = "WRTSCOPE_PASSWORD";
 const DEFAULT_USERNAME: &str = "wrtscope";
+const APPLY_PASSWORD_VAR: &str = "WRTSCOPE_APPLY_PASSWORD";
+const DEFAULT_APPLY_USERNAME: &str = "wrtscope-apply";
 const DEFAULT_TIMEOUT_S: u64 = 10;
 const MAX_TIMEOUT_S: u64 = 120;
 const MAX_NAME_LEN: usize = 64;
@@ -42,13 +44,17 @@ pub struct Device {
     pub username: String,
     pub tls: TlsPolicy,
     pub uplink_port: Option<String>,
+    /// User name of the login that can write. `None`: wrtscope never changes this device.
+    pub apply_username: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Inventory {
     pub site: Site,
     pub data_dir: PathBuf,
     pub timeout: Duration,
+    /// Share of airtime used by others, in percent, that the owner calls a problem.
+    pub airtime_limit: Option<f64>,
     pub devices: Vec<Device>,
 }
 
@@ -61,8 +67,14 @@ pub enum InventoryError {
     },
     #[error("{path}: {reason}")]
     Invalid { path: PathBuf, reason: String },
-    #[error("no password for device {device}: set {device_var} or WRTSCOPE_PASSWORD")]
-    NoPassword { device: String, device_var: String },
+    #[error("no password for device {device}: set {device_var} or {site_var}")]
+    NoPassword {
+        device: String,
+        device_var: String,
+        site_var: &'static str,
+    },
+    #[error("changes are not permitted on {0}: it has no changes = \"ask\" in the config")]
+    NoChanges(String),
 }
 
 #[derive(Deserialize)]
@@ -72,7 +84,15 @@ struct RawInventory {
     data_dir: Option<PathBuf>,
     timeout_s: Option<u64>,
     #[serde(default)]
+    improve: RawImprove,
+    #[serde(default)]
     device: Vec<RawDevice>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawImprove {
+    airtime_not_self_pct: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +104,8 @@ struct RawDevice {
     username: Option<String>,
     uplink_port: Option<String>,
     tls_pin: Option<String>,
+    changes: Option<String>,
+    apply_username: Option<String>,
     #[serde(default)]
     tls_insecure: bool,
     #[serde(default)]
@@ -156,6 +178,10 @@ fn parse(text: &str) -> Result<Inventory, String> {
     if !(1..=MAX_TIMEOUT_S).contains(&timeout_s) {
         return Err(format!("timeout_s must be 1 to {MAX_TIMEOUT_S}"));
     }
+    let airtime_limit = raw.improve.airtime_not_self_pct;
+    if airtime_limit.is_some_and(|p| !(1.0..=100.0).contains(&p)) {
+        return Err("airtime_not_self_pct must be 1 to 100".to_string());
+    }
     if raw.device.is_empty() {
         return Err("no [[device]] is listed".to_string());
     }
@@ -185,6 +211,7 @@ fn parse(text: &str) -> Result<Inventory, String> {
         site,
         data_dir,
         timeout: Duration::from_secs(timeout_s),
+        airtime_limit,
         devices,
     })
 }
@@ -228,6 +255,24 @@ fn device(raw: RawDevice) -> Result<Device, String> {
         (None, true) => TlsPolicy::Insecure,
         (None, false) => TlsPolicy::Verify,
     };
+    let apply_username = match (raw.changes.as_deref(), raw.apply_username) {
+        (Some("ask"), name) => {
+            let name = name.unwrap_or_else(|| DEFAULT_APPLY_USERNAME.to_string());
+            // Its password can change the Wi-Fi keys.
+            if url.scheme_str() != Some("https") || raw.tls_insecure {
+                return Err("changes = \"ask\" needs https and a checked certificate".to_string());
+            }
+            if name.is_empty() || name == username {
+                return Err("apply_username must be another login than username".to_string());
+            }
+            Some(name)
+        }
+        (None | Some("never"), None) => None,
+        (None | Some("never"), Some(_)) => {
+            return Err("apply_username needs changes = \"ask\"".to_string());
+        }
+        _ => return Err("changes must be never or ask".to_string()),
+    };
     Ok(Device {
         name: raw.name,
         url,
@@ -235,6 +280,7 @@ fn device(raw: RawDevice) -> Result<Device, String> {
         username,
         tls,
         uplink_port: raw.uplink_port,
+        apply_username,
     })
 }
 
@@ -258,6 +304,10 @@ fn parse_pin(raw: &str) -> Result<[u8; 32], String> {
 }
 
 fn password_var(name: &str) -> String {
+    variable(PASSWORD_VAR, name)
+}
+
+fn variable(base: &str, name: &str) -> String {
     let suffix: String = name
         .chars()
         .map(|c| {
@@ -268,7 +318,7 @@ fn password_var(name: &str) -> String {
             }
         })
         .collect();
-    format!("{PASSWORD_VAR}_{suffix}")
+    format!("{base}_{suffix}")
 }
 
 impl Device {
@@ -279,17 +329,41 @@ impl Device {
         timeout: Duration,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<DeviceAccess, InventoryError> {
-        let device_var = password_var(&self.name);
+        self.login(&self.username, PASSWORD_VAR, timeout, env)
+    }
+
+    /// The login that can write. Its password has a variable of its own, and the one of the
+    /// read-only login is never tried.
+    pub fn apply_access(
+        &self,
+        timeout: Duration,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<DeviceAccess, InventoryError> {
+        let Some(username) = &self.apply_username else {
+            return Err(InventoryError::NoChanges(self.name.clone()));
+        };
+        self.login(username, APPLY_PASSWORD_VAR, timeout, env)
+    }
+
+    fn login(
+        &self,
+        username: &str,
+        site_var: &'static str,
+        timeout: Duration,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<DeviceAccess, InventoryError> {
+        let device_var = variable(site_var, &self.name);
         let set = |var: &str| env(var).filter(|v| !v.is_empty());
-        let Some(password) = set(&device_var).or_else(|| set(PASSWORD_VAR)) else {
+        let Some(password) = set(&device_var).or_else(|| set(site_var)) else {
             return Err(InventoryError::NoPassword {
                 device: self.name.clone(),
                 device_var,
+                site_var,
             });
         };
         Ok(DeviceAccess {
             url: self.url.clone(),
-            username: self.username.clone(),
+            username: username.to_string(),
             password,
             tls: self.tls.clone(),
             timeout,

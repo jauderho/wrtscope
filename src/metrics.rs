@@ -154,8 +154,10 @@ fn of_shot(metric: Metric, device: &str, shot: &Shot) -> Vec<(String, Option<f64
 }
 
 /// Sources that no metric uses. They are most of a snapshot.
-const UNUSED: [&str; 6] = [
+const UNUSED: [&str; 8] = [
     "dawn.",
+    "iwinfo.freqlist",
+    "iwinfo.scan",
     "iwinfo.txpowerlist",
     "luci.",
     "network.device.",
