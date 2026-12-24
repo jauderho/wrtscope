@@ -518,3 +518,54 @@ Words used below:
 - Next: `wrtscope doctor`, `wrtscope check --verbose`.
 - A person can: restore the file from a backup, or move it away.
 - Wrong if: all snapshot files load.
+
+## roaming.ssid_settings_differ
+
+- Looks at: the enabled AP interfaces with the same SSID in the newest snapshot: password,
+  encryption before `+`, `network`, 802.11r and `mobility_domain`. No threshold.
+- Info: the encryption, the network, 802.11r or the mobility domain differs.
+- Warn: the passwords differ, or the SSID is open on one device and not on another. On the
+  radios of one device, only different passwords are a Warn.
+- INDET: a setting cannot be read, or a password is not in `key` (such as `wifi-station` or
+  `wifi-vlan` entries).
+- Causes: a change on one device only, or a copy of an old config.
+- Next: `wrtscope inspect wlans`, `wrtscope diff --since 7d`.
+- A person can: give the SSID the same settings on each device, or give it a different name.
+- Wrong if: all these interfaces have the same settings, or the difference is wanted.
+
+## governance.country_differs
+
+- Looks at: UCI `country` of each enabled radio in the newest snapshot. Case does not matter.
+- Info: a radio has no country or `00` (world domain: low power, few channels), or two radios
+  have different countries. One finding for the site.
+- Warn: never.
+- INDET: `uci.wireless` has no data for the radio, or the value cannot be read.
+- Causes: the OpenWrt default, or a site that moved over a border.
+- Next: `wrtscope inspect radios`, `wrtscope history --match country`.
+- A person can: set the country of the place where the site is now, on each radio.
+- Wrong if: all enabled radios have the same country code, not `00`.
+
+## governance.clock_wrong
+
+- Looks at: the clock of each device against the clock of the collector, newest snapshot. The
+  time zone is removed in steps of 15 minutes.
+- Info: the difference is 30 s or more.
+- Warn: the difference is more than 2 minutes after the time zone step, so it has no value.
+- INDET: `system.info`, its `localtime` or the time of the request is missing.
+- Causes: no internet at the start, no battery clock, NTP is off, or a wrong collector clock.
+- Next: `wrtscope inspect system`, `wrtscope events`.
+- A person can: check the collector clock, then NTP on the device.
+- Wrong if: the device and the collector show the same time. A clock that is wrong by a whole
+  multiple of 15 minutes cannot be seen here.
+
+## capacity.uplink_shares_radio
+
+- Looks at: each active radio with a client (`sta`) or mesh interface and an AP on air, newest
+  snapshot. No threshold.
+- Info: clients and uplink share the air, and the uplink sets the channel.
+- Warn: never.
+- INDET: the radios or the on-air state of the AP are not known.
+- Causes: a repeater, a travel router or a wireless mesh. This is normal for them.
+- Next: `wrtscope inspect wlans`, `wrtscope series airtime`.
+- A person can: use a cable for the uplink, or serve busy clients on a radio with no uplink.
+- Wrong if: the radio has no client or mesh interface, or no AP on air.

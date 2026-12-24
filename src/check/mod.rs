@@ -10,6 +10,7 @@ mod machine;
 mod neighbors;
 mod poe;
 mod roam_signal;
+mod site;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,7 +43,7 @@ const MIN_FAILURES: usize = 2;
 
 /// Every rule id that `check` can report. A new rule needs a line here and a section in
 /// `skills/wrtscope/references/rules.md`.
-pub const RULES: [&str; 38] = [
+pub const RULES: [&str; 42] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -80,6 +81,10 @@ pub const RULES: [&str; 38] = [
     events::PING_PONG,
     roam_signal::STICKY,
     events::WAN,
+    site::SSID_DIFFERS,
+    site::COUNTRY,
+    site::CLOCK,
+    site::SHARED_UPLINK,
     STORE,
 ];
 
@@ -336,7 +341,7 @@ impl Report {
 }
 
 /// The rules that judge radios. A device with unknown radios is INDET in each.
-const RADIO_RULES: [&str; 11] = [
+const RADIO_RULES: [&str; 14] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -348,9 +353,12 @@ const RADIO_RULES: [&str; 11] = [
     governance::OPTIMIZER,
     capacity::OVERLAP,
     neighbors::STRONG,
+    site::SSID_DIFFERS,
+    site::COUNTRY,
+    site::SHARED_UPLINK,
 ];
 /// All rules that judge the newest snapshot only.
-const SNAPSHOT_RULES: [&str; 16] = [
+const SNAPSHOT_RULES: [&str; 20] = [
     governance::CHANNEL_AUTO,
     governance::CHANNEL,
     governance::WIDTH,
@@ -367,6 +375,10 @@ const SNAPSHOT_RULES: [&str; 16] = [
     coverage::CLASSIFICATION,
     health::UPLINK,
     poe::BUDGET,
+    site::SSID_DIFFERS,
+    site::COUNTRY,
+    site::CLOCK,
+    site::SHARED_UPLINK,
 ];
 
 /// One device of the newest snapshot, with its radios or why they are unknown.
@@ -435,6 +447,7 @@ fn snapshot_rules(
     coverage::run(report, &nodes);
     health::run(report, &nodes);
     poe::run(report, &nodes);
+    site::run(report, &nodes);
 }
 
 /// Runs all rules. `snapshots` and `runs` are oldest first. `logs` has the devices of the

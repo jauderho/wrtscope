@@ -346,6 +346,8 @@ INDET governance.tx_power_band_imbalance: no device has radios on air in both 2.
 INDET capacity.neighbor_cci_strong: ap-one radio0: no scan of the last 24 hours at this place: ask the owner, then run `wrtscope collect --neighbors`
 INDET capacity.neighbor_cci_strong: ap-two radio0: no scan of the last 24 hours at this place: ask the owner, then run `wrtscope collect --neighbors`
 INDET ap_health.poe_budget_high: no device reports PoE; a switch with a supported Realtek PoE chip needs the package realtek-poe
+INDET roaming.ssid_settings_differ: ap-one/radio0 SSID "example": cannot compare the password
+INDET roaming.ssid_settings_differ: ap-two/radio0 SSID "example": cannot compare the password
 INDET roaming.client_alternate_ap_observed: ap-one: needs DAWN
 INDET roaming.client_alternate_ap_observed: ap-two: needs DAWN
 INDET ap_health.port_errors_or_flaps_climbing: ap-one lan1: link changes are not collected
