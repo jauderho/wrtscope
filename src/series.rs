@@ -236,6 +236,36 @@ fn ap_interfaces(device: &DeviceSnapshot) -> Vec<(Radio, Vec<IfName>)> {
         .collect()
 }
 
+/// Drops what each device says about the clients of other devices. DAWN and usteer give the
+/// table of the whole network on each AP, so many snapshots of a large site fill the memory.
+pub fn trim(snapshot: &mut Snapshot) {
+    for device in &mut snapshot.devices {
+        let own: BTreeSet<Mac> = device
+            .responses
+            .iter()
+            .filter(|(name, _)| name.starts_with("iwinfo.assoclist:"))
+            .filter_map(|(_, body)| body.get("results")?.as_array())
+            .flatten()
+            .filter_map(|row| Mac::parse(row.get("mac")?.as_str()?).ok())
+            .collect();
+        // Only the fact that these replied is used.
+        for source in [Source::DawnNetwork, Source::UsteerClients] {
+            if let Some(body) = device.responses.get_mut(&source.name()) {
+                *body = Value::Null;
+            }
+        }
+        let map = device.responses.get_mut(&Source::DawnHearingMap.name());
+        for clients in map
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flat_map(|map| map.values_mut())
+            .filter_map(Value::as_object_mut)
+        {
+            clients.retain(|mac, _| Mac::parse(mac).is_ok_and(|m| own.contains(&m)));
+        }
+    }
+}
+
 #[must_use]
 pub fn client_points(shot: &Shot) -> Vec<ClientPoint> {
     let mut out = Vec::new();

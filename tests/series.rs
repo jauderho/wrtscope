@@ -6,7 +6,7 @@ mod t {
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
     use wrtscope::series::{
         Interval, airtime, client_deltas, client_points, cpu_percent, hourly, median, percent,
-        port_deltas, temperatures, tracks,
+        port_deltas, temperatures, tracks, trim,
     };
     use wrtscope::types::Mac;
 
@@ -322,5 +322,38 @@ mod t {
                 }
             }
         }
+    }
+
+    #[test]
+    fn trim_keeps_only_the_clients_of_the_device() {
+        let hears = json!({"02:00:00:00:00:B0": {"signal": -60}});
+        let mut all = with(|d| {
+            d.responses.insert(
+                "dawn.get_hearing_map".to_string(),
+                json!({
+                    // DAWN writes upper case. `:01` is on this AP, `:77` is on another one.
+                    "net-a": {"02:00:00:00:00:01": hears, "02:00:00:00:00:77": hears},
+                    "net-b": {"02:00:00:00:00:77": hears},
+                    "odd": 1,
+                }),
+            );
+            for name in ["dawn.get_network", "usteer.get_clients"] {
+                d.responses.insert(name.to_string(), json!({"big": 1}));
+            }
+        });
+        let before = all.clone();
+        all.iter_mut().for_each(trim);
+        let body = |name: &str| &all[1].devices[0].responses[name];
+        assert_eq!(
+            body("dawn.get_hearing_map"),
+            &json!({"net-a": {"02:00:00:00:00:01": hears}, "net-b": {}, "odd": 1})
+        );
+        // The fact that the daemon replied stays.
+        assert_eq!(body("dawn.get_network"), &Value::Null);
+        assert_eq!(body("usteer.get_clients"), &Value::Null);
+        let points = |all: &[Snapshot]| client_points(&interval(all).to);
+        assert!(!points(&all).is_empty());
+        assert_eq!(points(&all), points(&before));
+        assert_eq!(all[0], before[0]);
     }
 }

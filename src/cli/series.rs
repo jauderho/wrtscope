@@ -5,9 +5,10 @@ use clap::ValueEnum;
 use serde_json::{Map, Value};
 use wrtscope::ports::switch_ports;
 use wrtscope::record::Snapshot;
+use wrtscope::registry::Source;
 use wrtscope::series::{
     Interval, Track, airtime, client_deltas, cpu_percent, percent, port_deltas, temperatures,
-    tracks,
+    tracks, trim,
 };
 use wrtscope::store::{SnapshotRef, Store, StoreError};
 use wrtscope::terminal::sanitize;
@@ -159,7 +160,15 @@ pub(super) fn load_one(
 ) -> Result<Option<Snapshot>> {
     ctx.step(&format!("loading {}", reference.path.display()));
     match store.load(reference) {
-        Ok(snapshot) => Ok(Some(snapshot)),
+        Ok(mut snapshot) => {
+            trim(&mut snapshot);
+            // Only `check` uses it.
+            let hearing = Source::DawnHearingMap.name();
+            for device in &mut snapshot.devices {
+                device.responses.remove(&hearing);
+            }
+            Ok(Some(snapshot))
+        }
         Err(error @ StoreError::Damaged { .. }) => {
             warn(&format!("warn: {error}"));
             notes.push(format!(

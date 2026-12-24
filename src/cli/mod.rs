@@ -29,6 +29,7 @@ use wrtscope::events::DeviceLog;
 use wrtscope::inventory::{Inventory, xdg_dir};
 use wrtscope::ledger::Entry;
 use wrtscope::record::Snapshot;
+use wrtscope::series::trim;
 use wrtscope::store::{SnapshotRef, Store, StoreError};
 use wrtscope::terminal::sanitize;
 use wrtscope::types::Mac;
@@ -426,7 +427,10 @@ fn check_command(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
         for reference in &list[list.len().saturating_sub(check::WINDOW)..] {
             ctx.step(&format!("loading {}", reference.path.display()));
             match store.load(reference) {
-                Ok(snapshot) => snapshots.push(snapshot),
+                Ok(mut snapshot) => {
+                    trim(&mut snapshot);
+                    snapshots.push(snapshot);
+                }
                 Err(error @ StoreError::Damaged { .. }) => damaged.push(error.to_string()),
                 Err(error) => return Err(error.into()),
             }
