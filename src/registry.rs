@@ -152,6 +152,9 @@ impl ProcFile {
     }
 }
 
+/// More than a buffer of 16 MB can hold.
+const MAX_LOG_LINES: u32 = 1_000_000;
+
 impl ProcFile {
     /// What the path points to, as an ACL pattern. `/sys/class` has symbolic links only, and
     /// rpcd wants a permission for the link and for its target.
@@ -179,6 +182,9 @@ pub enum Source {
     DawnHearingMap,
     DawnNetwork,
     UsteerClients,
+    Mwan3Status,
+    /// The whole log buffer. Not part of a snapshot.
+    Log,
     IwinfoInfo(IfName),
     IwinfoAssoc(IfName),
     IwinfoSurvey(IfName),
@@ -216,6 +222,13 @@ impl Source {
             Self::DawnHearingMap => ("dawn".into(), "get_hearing_map", json!({})),
             Self::DawnNetwork => ("dawn".into(), "get_network", json!({})),
             Self::UsteerClients => ("usteer".into(), "get_clients", json!({})),
+            Self::Mwan3Status => ("mwan3".into(), "status", json!({ "section": "interfaces" })),
+            // Without `stream: false` the reply is a file descriptor, not data.
+            Self::Log => (
+                "log".into(),
+                "read",
+                json!({ "lines": MAX_LOG_LINES, "stream": false }),
+            ),
             Self::IwinfoInfo(i) => iwinfo("info", i),
             Self::IwinfoAssoc(i) => iwinfo("assoclist", i),
             Self::IwinfoSurvey(i) => iwinfo("survey", i),
@@ -289,8 +302,15 @@ pub fn device_plan() -> Vec<Source> {
         Source::DawnHearingMap,
         Source::DawnNetwork,
         Source::UsteerClients,
+        Source::Mwan3Status,
     ]);
     plan
+}
+
+/// Sources of one read of the log: the clocks, the identity of the device, then the log.
+#[must_use]
+pub fn event_plan() -> Vec<Source> {
+    vec![Source::SystemInfo, Source::DeviceStatus, Source::Log]
 }
 
 /// Sources fetched for each wireless interface found in `WirelessStatus`.
@@ -312,6 +332,7 @@ pub fn interface_plan(ifname: &IfName) -> Vec<Source> {
 #[must_use]
 pub fn acl() -> Value {
     let mut plan = device_plan();
+    plan.extend(event_plan());
     // Stands for every interface: its hostapd object becomes `hostapd.*` below.
     if let Ok(any) = IfName::parse("any") {
         plan.extend(interface_plan(&any));
@@ -416,7 +437,7 @@ mod tests {
         let mut needed: BTreeSet<String> = ["access", "destroy"]
             .map(|m| format!("ubus session {m}"))
             .into();
-        for s in all_sources() {
+        for s in all_sources().into_iter().chain(event_plan()) {
             let c = s.call();
             needed.insert(format!("ubus {} {}", acl_object(&c.object), c.method));
             if let Some(p) = c.args.get("config").and_then(Value::as_str) {

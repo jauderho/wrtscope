@@ -78,6 +78,35 @@ mod t {
     }
 
     #[test]
+    fn collect_flags_choose_the_parts() {
+        let home = Home::new();
+        home.write(DEVICE);
+        for (flags, snapshot, events) in [
+            (&[][..], true, true),
+            (&["--snapshot"], true, false),
+            (&["--events"], false, true),
+        ] {
+            let run = home.run(&[&["collect", "--dryrun"], flags].concat(), &[]);
+            assert_eq!(run.code, 0, "{}", run.err);
+            assert_eq!(run.out.contains("uci get"), snapshot, "{}", run.out);
+            assert_eq!(run.out.contains("log read"), events, "{}", run.out);
+        }
+        let both = home.run(&["collect", "--dryrun", "--snapshot", "--events"], &[]);
+        assert_eq!(both.code, 2);
+
+        let env = [("WRTSCOPE_PASSWORD", SECRET)];
+        let down = home.run(&["collect", "--events"], &env);
+        assert_eq!(down.code, 2, "{}", down.err);
+        assert!(down.out.contains("ap-office: log not read"), "{}", down.out);
+        let store = Store::open(&home.data(), &Site::parse("home").expect("site"))
+            .expect("open")
+            .expect("recorded");
+        let (runs, _) = store.runs().expect("runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].failed_devices, ["ap-office"]);
+    }
+
+    #[test]
     fn config_path_init_and_acl() {
         let home = Home::new();
         let path = home.run(&["config", "path"], &[]);

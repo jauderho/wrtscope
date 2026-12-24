@@ -4,8 +4,8 @@ Plan for a CLI that records an OpenWrt network, diagnoses it, and then **improve
 changes that the evidence supports**. The first two parts are modelled on [uniscope](https://github.com/igrigorik/uniscope) v1.0.0
 (`bf5a9ff`, MIT), which never writes to the network. The third part is new.
 
-Status: **Phases [1](#phase-1-record) (record), [2](#phase-2-configuration) (configuration) and
-[3](#phase-3-measurement) (measurement) are built. All later phases are plans.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
+Status: **Phases [1](#phase-1-record) (record), [2](#phase-2-configuration) (configuration),
+[3](#phase-3-measurement) (measurement) and [4](#phase-4-events) (events) are built. All later phases are plans.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
 [packages that fill the gaps](#packages-that-fill-the-gaps) are listed after it, then
 [how changes are made](#improving-the-network).
 
@@ -66,11 +66,11 @@ These properties are the product. wrtscope changes the first and keeps the rest:
    uhttpd /ubus  ->  rpcd ACL (read-only login)
                          |  closed (object, method, args) registry
                          v
- collect --snapshot | --events          networked, cannot write
+ collect [--snapshot | --events]        networked, cannot write
                          |  secrets fingerprinted before disk
                          v
  THE LOG   sites/<site>/snapshots/*.json.zst
-                       /events/<device>.jsonl
+                       /events/<device MAC>/<UTC day>.jsonl
                        /collector_runs.jsonl  /ledger.jsonl
                          |  pure functions
                          v
@@ -222,6 +222,14 @@ buffer, real devices held about 650 entries with unbroken ids, covering 46 minut
 less, down to **6 minutes** (Measured). Most entries were 802.11k beacon traffic caused by the
 steering daemon.
 
+The device logs its time in UTC. Before the first time sync that time is wrong, so an entry
+that is older than the start of the device gets no time. `log.read` needs `stream: false`,
+because otherwise the reply is a file descriptor.
+
+`BEACON-REQ-TX-STATUS` lines, and `BEACON-RESP-RX` lines without a report, are counted and
+not stored. They were 84% of all entries (Measured). Answers with a report are kept for
+rule 26. All other lines are stored as they are, after the secrets are replaced.
+
 Poll every two minutes. Each run records the time the buffer covers. `doctor` warns when
 that is less than three polling intervals, and suggests a larger `log_size` or remote syslog.
 
@@ -263,6 +271,7 @@ Everything here is read through ubus. "Base" means a normal image with LuCI.
 | Steering | `dawn.get_hearing_map` or `usteer.get_clients` | Signal of one client at several APs at the same time | Optional: `dawn` (Measured) or `usteer` |
 | Neighbors | `iwinfo.scan` | Nearby BSSs with channel, width and signal | Base, opt-in |
 | PoE | `poe` ubus object, or `pse` in port status | Budget and per-port power | Optional: `realtek-poe`. `pse` is in netifd's main branch, not 25.12 |
+| WAN tracking | `mwan3.status` | State of each WAN interface, such as `online` or `offline` | Optional: `mwan3` (Sourced for 23.05, 24.10 and the main branch) |
 | WAN latency | `file.exec` of one exact `ping` command | Round-trip time and loss | Opt-in |
 
 `file.exec` ACLs can match the full command line (Sourced), so the ACL permits that one
@@ -319,6 +328,12 @@ Each needs a test.
 10. **Roams cross clocks.** A roam is a disconnect on one device and a connect on another.
     Correct for the recorded skew, and refuse to order events closer together than the
     remaining error.
+
+11. **An ACL needs the target of a symbolic link too.** rpcd allows a read of
+    `/sys/class/net/eth0/carrier_changes` only with a permission for that path and for the
+    path that it points to, such as `/sys/devices/virtual/net/eth0/carrier_changes`
+    (Measured in a container). The target is different on each model, so the ACL has a
+    pattern: `/sys/devices/*/net/eth0/carrier_changes`.
 
 ## Rules: all 36 mapped
 
@@ -552,6 +567,7 @@ Other differences:
 | `collect` | Reads the inventory. `--device` limits it. `--neighbors` and `--probe-wan` are opt-in. `--backfill` and `--client-events` go away |
 | `collect --dryrun` | New. Prints each call that would be made and makes none |
 | `series` | Tables of airtime, client counters, CPU, temperature and port counters for each interval |
+| `events` | New. Lists logins, roams, radar, lost links and gaps from the recorded logs, and how complete each log is |
 | `config acl` | New. Prints the rpcd login and ACL, generated from the registry so the two cannot disagree. `--apply` prints the separate write login |
 | `config audit-helper` | New. Prints the optional audit script for review |
 | `propose` | New, offline. Turns findings into proposals, or says why there is none |
@@ -560,7 +576,8 @@ Other differences:
 | `doctor --device` | Checks reachability and TLS. **Fails if the read-only login can write**, by asking `session.access` about write permissions. Lists what the write login may change, if there is one |
 | `inspect wlans`, `ports`, `radios` | Add a device column |
 
-Schedule: `--snapshot` every 15 minutes and `--events` every 2. This is faster than
+Schedule: `--snapshot` every 15 minutes and `--events` every 2. Without a flag, `collect`
+does both, first the snapshot and then the log. This is faster than
 uniscope's hourly snapshots because nothing on the device keeps history.
 
 ## Phases
@@ -594,8 +611,7 @@ survey counters do not move on common drivers.
 
 ### Phase 1: record
 
-**Built.** The `collect` command takes a snapshot, so it has no `--snapshot` flag until events
-exist. Tested against OpenWrt 25.12.7 in a container that served redacted replies of real
+**Built.** Tested against OpenWrt 25.12.7 in a container that served redacted replies of real
 access points, and on one access point through the SSH bridge. Not yet run against a real
 device over HTTPS.
 
@@ -644,6 +660,28 @@ Counter deltas, `series`, and rules 17 to 19, 21 to 24, 29 to 33 and 35.
 delta.
 
 ### Phase 4: events
+
+**Built.** The log of real access points was read twice, 20 seconds apart, without a gap.
+Over HTTPS with the read-only login it was tested in a container. Limits:
+
+- Of the log lines that are read, only client connections and SSH logins were seen on real
+  devices. The LuCI login line is Sourced. Lines for radar and the `mwan3` states are
+  Sourced, and no device that has them was sampled. The line for a lost interface was seen in
+  a container.
+- The order of events on two devices is known only to two seconds. Two connections closer
+  together than that are not used for roams.
+- A roam is not built across a gap, or when the client was away for more than one minute.
+- `✓ ATTRIBUTED` needs the ledger of Phase 5.
+- A direct ubus login, as wrtscope itself uses, leaves no line in the log (Sourced). The text
+  that comes with `⚠ NO LOGIN SEEN` says so.
+- While wrtscope collects through the temporary SSH bridge, each run is itself a login. Every
+  change then has the label `· login in window`.
+- Files of events are never deleted.
+- Rules 12, 25 and 36 use the log of the last seven days. When one of them finds nothing and
+  the log is complete for less than 90% of the last 24 hours, the result is `INDET`.
+- Rule 36 judges only a device with the role `router`. Its WAN interfaces are those that had a
+  default route in a recorded snapshot. No router was sampled. A restart of the router can
+  show as one interruption, which is an Info.
 
 Log sync, gaps, roam building, change labels, and rules 12, 25 and 36.
 → verify: a dropped id range and a reboot each write a `Gap`. `⚠ NO LOGIN SEEN` never appears

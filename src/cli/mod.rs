@@ -4,10 +4,12 @@ mod collect;
 mod config;
 mod diff;
 mod doctor;
+mod events;
 mod history;
 mod inspect;
 mod series;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -18,9 +20,12 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
 use wrtscope::check::{self, Report, Severity};
+use wrtscope::events::DeviceLog;
 use wrtscope::inventory::{Inventory, xdg_dir};
+use wrtscope::record::Snapshot;
 use wrtscope::store::{SnapshotRef, Store, StoreError};
 use wrtscope::terminal::sanitize;
+use wrtscope::types::Mac;
 
 const CLEAN: u8 = 0;
 const CONTENT: u8 = 1;
@@ -42,8 +47,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Read the devices and append a snapshot
+    /// Read the devices, append a snapshot and the new log entries
     Collect {
+        /// Take only a snapshot
+        #[arg(long, conflicts_with = "events")]
+        snapshot: bool,
+        /// Read only the logs. Run this every two minutes
+        #[arg(long)]
+        events: bool,
         /// Collect only this device (repeatable)
         #[arg(long, value_name = "NAME")]
         device: Vec<String>,
@@ -81,6 +92,18 @@ enum Command {
         #[arg(long = "match", value_name = "TEXT")]
         pattern: Option<String>,
         /// Start at this time: <n>m, <n>h, <n>d or a UTC date
+        #[arg(long, value_name = "WHEN")]
+        since: Option<String>,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what the recorded logs show, oldest first
+    Events {
+        /// Show only this device
+        #[arg(long, value_name = "NAME")]
+        device: Option<String>,
+        /// Start at this time: <n>m, <n>h, <n>d or a UTC date [default: 24h]
         #[arg(long, value_name = "WHEN")]
         since: Option<String>,
         /// Print the result as JSON
@@ -173,6 +196,67 @@ impl Ctx {
     }
 }
 
+/// The log of one device, from the UTC day of `from_ms`. `None` when it was never read.
+fn log_of(store: &Store, name: &str, id: &Mac, from_ms: u64) -> Result<Option<DeviceLog>> {
+    let (batches, unreadable) = store.events(id, from_ms)?;
+    if unreadable > 0 {
+        warn(&format!(
+            "warn: {name}: {unreadable} event lines cannot be read"
+        ));
+    }
+    Ok((!batches.is_empty()).then(|| DeviceLog {
+        name: name.to_string(),
+        batches,
+    }))
+}
+
+/// The logs of the devices in `snapshot`, from the UTC day of `from_ms`. A device whose log was
+/// never read is left out.
+fn logs(store: &Store, snapshot: &Snapshot, from_ms: u64) -> Result<Vec<DeviceLog>> {
+    let mut logs = Vec::new();
+    for device in &snapshot.devices {
+        let Some(id) = &device.id else { continue };
+        logs.extend(log_of(store, &device.name, id, from_ms)?);
+    }
+    Ok(logs)
+}
+
+/// The MAC of each of `names` and of each device in the newest snapshot. A log is stored under
+/// the MAC. An unreachable device has none, so older snapshots are read too.
+fn identities(
+    ctx: &Ctx,
+    store: &Store,
+    list: &[SnapshotRef],
+    names: impl Iterator<Item = String>,
+) -> Result<BTreeMap<String, Option<Mac>>> {
+    let mut found: BTreeMap<String, Option<Mac>> = names.map(|n| (n, None)).collect();
+    let mut newest = true;
+    for reference in list.iter().rev().take(check::WINDOW) {
+        ctx.step(&format!("loading {}", reference.path.display()));
+        let snapshot = match store.load(reference) {
+            Ok(snapshot) => snapshot,
+            Err(error @ StoreError::Damaged { .. }) => {
+                warn(&format!("warn: {error}"));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for device in snapshot.devices {
+            if newest {
+                found.entry(device.name.clone()).or_default();
+            }
+            if let Some(id) = found.get_mut(&device.name) {
+                *id = id.take().or(device.id);
+            }
+        }
+        newest = false;
+        if found.values().all(Option::is_some) {
+            break;
+        }
+    }
+    Ok(found)
+}
+
 fn sanitize_value(value: Value) -> Value {
     match value {
         Value::String(s) => Value::String(sanitize(&s)),
@@ -230,6 +314,7 @@ fn check_command(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
     let mut snapshots = Vec::new();
     let mut runs = Vec::new();
     let mut damaged = Vec::new();
+    let mut device_logs = Vec::new();
     if let Some(store) = ctx.store()? {
         let list = store.list()?;
         for reference in &list[list.len().saturating_sub(check::WINDOW)..] {
@@ -245,8 +330,12 @@ fn check_command(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
             warn(&format!("warn: {unreadable} run lines cannot be read"));
         }
         runs = read;
+        if let Some(newest) = snapshots.last() {
+            let from = newest.taken_ms.saturating_sub(check::EVENT_WINDOW_MS);
+            device_logs = logs(&store, newest, from)?;
+        }
     }
-    let mut report = check::run(&snapshots, &runs);
+    let mut report = check::run(&snapshots, &runs, &device_logs);
     // A snapshot that was left out must be visible in the result.
     report
         .indeterminate
@@ -269,10 +358,19 @@ fn check_command(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
 fn dispatch(ctx: &Ctx, command: Command, out: &mut String) -> Result<u8> {
     match command {
         Command::Collect {
+            snapshot,
+            events,
             device,
             dryrun,
             json,
-        } => collect::run(ctx, out, &device, dryrun, json),
+        } => {
+            // Without a flag, both.
+            let what = collect::What {
+                snapshot: !events,
+                events: !snapshot,
+            };
+            collect::run(ctx, out, &device, what, dryrun, json)
+        }
         Command::Check { json } => check_command(ctx, out, json),
         Command::Diff {
             since,
@@ -292,6 +390,11 @@ fn dispatch(ctx: &Ctx, command: Command, out: &mut String) -> Result<u8> {
             since.as_deref(),
             json,
         ),
+        Command::Events {
+            device,
+            since,
+            json,
+        } => events::run(ctx, out, device.as_deref(), since.as_deref(), json),
         Command::Inspect {
             table,
             device,

@@ -96,11 +96,11 @@ mod t {
     #[test]
     fn collector_behind_binary() {
         let mut old = snapshot(Vec::new());
-        let quiet = run(&[old.clone()], &runs(5, 0));
+        let quiet = run(&[old.clone()], &runs(5, 0), &[]);
         assert!(of(&quiet, BEHIND).is_empty() && !unknown(&quiet, BEHIND));
 
         let dropped = old.devices[0].planned.pop().expect("plan");
-        let report = run(&[old.clone()], &[]);
+        let report = run(&[old.clone()], &[], &[]);
         let [finding] = of(&report, BEHIND)[..] else {
             panic!("{report:?}");
         };
@@ -111,18 +111,18 @@ mod t {
         assert!(text.contains("1970-01-02T00:00:00Z"), "{text}");
 
         // Only the newest snapshot counts.
-        let fixed = run(&[old.clone(), snapshot(Vec::new())], &[]);
+        let fixed = run(&[old.clone(), snapshot(Vec::new())], &[], &[]);
         assert!(of(&fixed, BEHIND).is_empty());
 
         old.devices[0].connect_error = Some("down".to_string());
-        let down = run(&[old], &[]);
+        let down = run(&[old], &[], &[]);
         assert!(of(&down, BEHIND).is_empty() && unknown(&down, BEHIND));
-        assert!(unknown(&run(&[], &[]), BEHIND));
+        assert!(unknown(&run(&[], &[], &[]), BEHIND));
     }
 
     #[test]
     fn failed_runs_need_the_share_and_two_runs() {
-        let fires = |total, failed| !of(&run(&[], &runs(total, failed)), TRANSPORT).is_empty();
+        let fires = |total, failed| !of(&run(&[], &runs(total, failed), &[]), TRANSPORT).is_empty();
         assert!(fires(20, 2));
         assert!(fires(5, 2));
         assert!(!fires(21, 2));
@@ -131,9 +131,9 @@ mod t {
         // Only the last 50 runs count.
         let mut old = runs(10, 10);
         old.extend(runs(50, 0));
-        assert!(of(&run(&[], &old), TRANSPORT).is_empty());
+        assert!(of(&run(&[], &old, &[]), TRANSPORT).is_empty());
 
-        let report = run(&[], &runs(10, 3));
+        let report = run(&[], &runs(10, 3), &[]);
         let [finding] = of(&report, TRANSPORT)[..] else {
             panic!("{report:?}");
         };
@@ -146,7 +146,7 @@ mod t {
 
     #[test]
     fn few_runs_are_indeterminate() {
-        let report = run(&[], &runs(4, 4));
+        let report = run(&[], &runs(4, 4), &[]);
         assert!(of(&report, TRANSPORT).is_empty());
         assert!(
             report
@@ -161,7 +161,7 @@ mod t {
         let mostly_ok = |bad: usize| {
             let mut records = vec![("a", FetchOutcome::Ok); 20 - bad];
             records.extend(vec![("b", failed()); bad]);
-            run(&[snapshot(records)], &runs(5, 0))
+            run(&[snapshot(records)], &runs(5, 0), &[])
         };
         assert!(of(&mostly_ok(1), TRANSPORT).is_empty());
         let report = mostly_ok(2);
@@ -175,6 +175,7 @@ mod t {
                 ("x", FetchOutcome::Absent),
             ])],
             &runs(5, 0),
+            &[],
         );
         let [finding] = of(&report, TRANSPORT)[..] else {
             panic!("{report:?}");

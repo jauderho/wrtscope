@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use super::{Node, Report, Severity, ap_count};
+use super::{Node, Report, Severity, ap_count, events};
+use crate::events::DeviceLog;
 use crate::radio::{self, Air, Band, Iface, Missing, Radio, reply};
 use crate::record::DeviceSnapshot;
 use crate::registry::{Source, UciPackage};
@@ -28,7 +29,7 @@ const BAND_GAP_DB: i64 = 6;
 const MANY_SSIDS: usize = 4;
 const NO_UCI: &str = "uci.wireless has no data for this radio";
 
-pub(super) fn run(report: &mut Report, nodes: &[Node]) {
+pub(super) fn run(report: &mut Report, nodes: &[Node], logs: &[DeviceLog]) {
     let aps = ap_count(nodes);
     for node in nodes {
         for radio in node.active() {
@@ -36,8 +37,9 @@ pub(super) fn run(report: &mut Report, nodes: &[Node]) {
         }
     }
     for node in nodes {
+        let radar = events::radar_note(logs, node.name());
         for radio in node.active() {
-            channel_not_in_effect(report, node, radio);
+            channel_not_in_effect(report, node, radio, radar.as_deref());
         }
     }
     for node in nodes {
@@ -183,25 +185,31 @@ fn netifd_up(device: &DeviceSnapshot, radio: &str) -> &'static str {
     }
 }
 
-fn channel_not_in_effect(report: &mut Report, node: &Node, radio: &Radio) {
+fn channel_not_in_effect(report: &mut Report, node: &Node, radio: &Radio, radar: Option<&str>) {
     let at = at(node, radio);
     let (mut off, mut pending) = (false, false);
+    // Radar explains only a 5 GHz radio, or one whose band is not known.
+    let radar = radar
+        .filter(|_| band(radio) != Some(Band::G2))
+        .map(str::to_string);
     for iface in ap_ifaces(radio) {
         match &iface.air {
             Air::On => {}
             Air::Off => {
                 off = true;
+                let mut evidence = vec![
+                    format!(
+                        "netifd lists the interface, radio up: {}",
+                        netifd_up(node.device, &radio.name)
+                    ),
+                    "hostapd does not run it: firmware or setup failure".to_string(),
+                ];
+                evidence.extend(radar.clone());
                 report.find(
                     CHANNEL,
                     Severity::Warn,
                     format!("{at}: SSID \"{}\" is not on air", ssid(iface)),
-                    vec![
-                        format!(
-                            "netifd lists the interface, radio up: {}",
-                            netifd_up(node.device, &radio.name)
-                        ),
-                        "hostapd does not run it: firmware or setup failure".to_string(),
-                    ],
+                    evidence,
                     "A hostapd status of ENABLED for this interface disproves this.",
                 );
             }
@@ -238,6 +246,7 @@ fn channel_not_in_effect(report: &mut Report, node: &Node, radio: &Radio) {
     if radio.follows_another() {
         evidence.push("possible cause: the uplink sets the channel".to_string());
     }
+    evidence.extend(radar);
     report.find(
         CHANNEL,
         Severity::Warn,

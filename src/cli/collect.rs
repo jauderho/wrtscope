@@ -1,12 +1,13 @@
 //! `wrtscope collect`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use wrtscope::collect::collect_site;
+use wrtscope::collect::{EventRead, collect_site, read_events};
+use wrtscope::events::{Batch, Gap, advance};
 use wrtscope::fingerprint::Fingerprinter;
 use wrtscope::inventory::{Device, Inventory};
 use wrtscope::record::{DeviceSnapshot, FetchOutcome};
@@ -41,7 +42,14 @@ pub(super) fn select(inventory: &Inventory, names: &[String]) -> Result<Vec<Devi
         .collect())
 }
 
-fn dryrun_text(out: &mut String, devices: &[Device]) -> Result<()> {
+/// The parts of a run. Each part logs in to the devices on its own.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct What {
+    pub snapshot: bool,
+    pub events: bool,
+}
+
+fn dryrun_text(out: &mut String, devices: &[Device], what: What) -> Result<()> {
     let placeholder = IfName::parse(PLACEHOLDER)?;
     for device in devices {
         writeln!(
@@ -50,14 +58,24 @@ fn dryrun_text(out: &mut String, devices: &[Device]) -> Result<()> {
             sanitize(&device.name),
             sanitize(&device.url.to_string())
         )?;
-        writeln!(out, "  session login")?;
-        let per_interface = registry::interface_plan(&placeholder);
-        for source in registry::device_plan().iter().chain(&per_interface) {
-            let call = source.call();
-            let line = format!("{} {} {}", call.object, call.method, call.args);
-            writeln!(out, "  {}", line.replace(PLACEHOLDER, "<ifname>"))?;
+        let mut plans = Vec::new();
+        if what.snapshot {
+            let mut plan = registry::device_plan();
+            plan.extend(registry::interface_plan(&placeholder));
+            plans.push(plan);
         }
-        writeln!(out, "  session destroy")?;
+        if what.events {
+            plans.push(registry::event_plan());
+        }
+        for plan in plans {
+            writeln!(out, "  session login")?;
+            for source in plan {
+                let call = source.call();
+                let line = format!("{} {} {}", call.object, call.method, call.args);
+                writeln!(out, "  {}", line.replace(PLACEHOLDER, "<ifname>"))?;
+            }
+            writeln!(out, "  session destroy")?;
+        }
     }
     Ok(())
 }
@@ -94,22 +112,81 @@ impl DeviceLine {
     }
 }
 
+/// What a read of the log of one device gave.
 #[derive(Serialize)]
+struct EventLine {
+    name: String,
+    error: Option<String>,
+    /// New entries, without the noise.
+    kept: usize,
+    noise: u64,
+    gap: Option<Gap>,
+    /// How far back the log of the device goes.
+    buffer_minutes: Option<u64>,
+}
+
+impl EventLine {
+    fn new(name: String, result: Result<Option<Batch>, String>) -> Self {
+        let (batch, error) = match result {
+            Ok(batch) => (batch, None),
+            Err(error) => (None, Some(error)),
+        };
+        Self {
+            name,
+            error,
+            kept: batch.as_ref().map_or(0, |b| b.entries.len()),
+            noise: batch.as_ref().map_or(0, |b| b.skipped),
+            buffer_minutes: batch.as_ref().and_then(|b| Some(b.buffer_ms? / 60_000)),
+            gap: batch.and_then(|b| b.gap),
+        }
+    }
+
+    fn text(&self) -> String {
+        let name = &self.name;
+        if let Some(error) = &self.error {
+            return format!("{name}: log not read: {error}");
+        }
+        let gap = match &self.gap {
+            None => String::new(),
+            Some(Gap::Restarted) => ", gap: the log started again".to_string(),
+            Some(Gap::Lost { entries }) => format!(", gap: {entries} entries were lost"),
+        };
+        let buffer = self
+            .buffer_minutes
+            .map_or("unknown".to_string(), |m| format!("{m} min"));
+        format!(
+            "{name}: log: new={} noise={} buffer={buffer}{gap}",
+            self.kept, self.noise
+        )
+    }
+}
+
+#[derive(Serialize, Default)]
 struct Summary {
     snapshot: Option<String>,
     devices: Vec<DeviceLine>,
+    events: Vec<EventLine>,
 }
 
+#[derive(Default)]
 struct Collected {
     summary: Summary,
     failed_devices: Vec<String>,
     error: Option<String>,
 }
 
+impl Collected {
+    fn failed(&mut self, device: &str) {
+        if !self.failed_devices.iter().any(|d| d == device) {
+            self.failed_devices.push(device.to_string());
+        }
+    }
+}
+
 fn connect(
     ctx: &Ctx,
     accesses: &HashMap<String, DeviceAccess>,
-    writers: &Mutex<Vec<String>>,
+    writers: &Mutex<BTreeSet<String>>,
     device: &Device,
 ) -> Result<Session, ConnectError> {
     let access = accesses
@@ -122,7 +199,7 @@ fn connect(
         writers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(format!(
+            .insert(format!(
                 "warning: the login for {} can write: {}",
                 device.name,
                 grants.join(", ")
@@ -131,12 +208,67 @@ fn connect(
     Ok(session)
 }
 
-fn record_snapshot(
+/// Reads the log of all devices at the same time, and stores what is new.
+fn record_events(
+    ctx: &Ctx,
+    store: &Store,
+    devices: &[Device],
+    connect: impl Fn(&Device) -> Result<Session, ConnectError> + Sync,
+    secrets: &Fingerprinter,
+    out: &mut Collected,
+) {
+    let connect = &connect;
+    let reads: Vec<EventRead> = std::thread::scope(|scope| {
+        let threads: Vec<_> = devices
+            .iter()
+            .map(|d| {
+                (
+                    d,
+                    scope.spawn(move || read_events(d, || connect(d), secrets)),
+                )
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|(device, thread)| {
+                thread.join().unwrap_or_else(|_| EventRead {
+                    name: device.name.clone(),
+                    connected: false,
+                    result: Err("internal error".to_string()),
+                })
+            })
+            .collect()
+    });
+    for EventRead {
+        name,
+        connected,
+        result,
+    } in reads
+    {
+        if !connected {
+            out.failed(&name);
+        }
+        let result = result.and_then(|(id, read)| {
+            let collector = wrtscope::collector_id();
+            store
+                .append_events(&id, |before| advance(before, &name, &collector, read))
+                .map_err(|e| {
+                    out.error = Some(e.to_string());
+                    e.to_string()
+                })
+        });
+        ctx.step(&format!("{name}: log read"));
+        out.summary.events.push(EventLine::new(name, result));
+    }
+}
+
+fn record(
     ctx: &Ctx,
     inventory: &Inventory,
     store: &Store,
     devices: &[Device],
     taken_ms: Option<u64>,
+    what: What,
 ) -> Result<Collected> {
     let taken_ms = taken_ms.context("the system clock is before 1970")?;
     // All passwords first, so that a missing one stops the run before any connection.
@@ -146,63 +278,61 @@ fn record_snapshot(
         accesses.insert(device.name.clone(), access);
     }
     let secrets = Fingerprinter::load_or_create(&key_path(inventory))?;
-    let writers = Mutex::new(Vec::new());
-    let snapshot = collect_site(
-        &inventory.site,
-        taken_ms,
-        devices,
-        |device| connect(ctx, &accesses, &writers, device),
-        &secrets,
-    );
+    let writers = Mutex::new(BTreeSet::new());
+    let login = |device: &Device| connect(ctx, &accesses, &writers, device);
+    let mut out = Collected::default();
+    if what.snapshot {
+        let snapshot = collect_site(&inventory.site, taken_ms, devices, login, &secrets);
+        for device in &snapshot.devices {
+            if device.connect_error.is_some() {
+                out.failed(&device.name);
+            }
+            out.summary.devices.push(DeviceLine::new(device));
+        }
+        if out.failed_devices.len() == snapshot.devices.len() {
+            out.error = Some("no device could be collected".to_string());
+        } else {
+            match store.append(&snapshot) {
+                Ok(reference) => {
+                    ctx.step(&format!("wrote {}", reference.path.display()));
+                    out.summary.snapshot = Some(reference.path.display().to_string());
+                }
+                Err(e) => out.error = Some(e.to_string()),
+            }
+        }
+    }
+    // After the snapshot, so that the log covers the time of the snapshot.
+    if what.events {
+        record_events(ctx, store, devices, login, &secrets, &mut out);
+        if !what.snapshot && out.summary.events.iter().all(|e| e.error.is_some()) {
+            // Keeps the reason of a store that cannot be written.
+            out.error
+                .get_or_insert_with(|| "no log could be read".to_string());
+        }
+    }
     for line in writers.into_inner().unwrap_or_else(PoisonError::into_inner) {
         warn(&line);
     }
-
-    let failed_devices: Vec<String> = snapshot
-        .devices
-        .iter()
-        .filter(|d| d.connect_error.is_some())
-        .map(|d| d.name.clone())
-        .collect();
-    let mut written = None;
-    let mut error = None;
-    if failed_devices.len() == snapshot.devices.len() {
-        error = Some("no device could be collected".to_string());
-    } else {
-        match store.append(&snapshot) {
-            Ok(reference) => {
-                ctx.step(&format!("wrote {}", reference.path.display()));
-                written = Some(reference.path.display().to_string());
-            }
-            Err(e) => error = Some(e.to_string()),
-        }
-    }
-    Ok(Collected {
-        summary: Summary {
-            snapshot: written,
-            devices: snapshot.devices.iter().map(DeviceLine::new).collect(),
-        },
-        failed_devices,
-        error,
-    })
+    Ok(out)
 }
 
 pub(super) fn run(
     ctx: &Ctx,
     out: &mut String,
     names: &[String],
+    what: What,
     dryrun: bool,
     as_json: bool,
 ) -> Result<u8> {
     let inventory = ctx.inventory()?;
     let devices = select(&inventory, names)?;
     if dryrun {
-        dryrun_text(out, &devices)?;
+        dryrun_text(out, &devices, what)?;
         return Ok(CLEAN);
     }
     let store = Store::create(&inventory.data_dir, &inventory.site)?;
     let started_ms = now_unix_millis();
-    let result = record_snapshot(ctx, &inventory, &store, &devices, started_ms);
+    let result = record(ctx, &inventory, &store, &devices, started_ms, what);
 
     // Every run leaves a line, also one that failed.
     let (failed_devices, error) = match &result {
@@ -235,12 +365,16 @@ pub(super) fn run(
                 )?,
             }
         }
+        for line in &collected.summary.events {
+            writeln!(out, "{}", sanitize(&line.text()))?;
+        }
     }
     if let Some(error) = &collected.error {
         warn(&format!("error: {error}"));
     }
     let partial = !collected.failed_devices.is_empty()
-        || collected.summary.devices.iter().any(|d| d.failed > 0);
+        || collected.summary.devices.iter().any(|d| d.failed > 0)
+        || collected.summary.events.iter().any(|e| e.error.is_some());
     Ok(if collected.error.is_some() || appended.is_err() {
         COULD_NOT_RUN
     } else if partial {

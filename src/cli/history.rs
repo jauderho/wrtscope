@@ -5,25 +5,96 @@ use std::fmt::Write as _;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
+use serde_json::Map;
 use wrtscope::diff::{Change, addresses, carry, diff, read_ms};
-use wrtscope::record::Snapshot;
-use wrtscope::store::StoreError;
-use wrtscope::types::utc;
+use wrtscope::events::DeviceLog;
+use wrtscope::record::{DeviceSnapshot, Snapshot};
+use wrtscope::store::{Store, StoreError};
+use wrtscope::types::{Mac, utc};
 
-use super::diff::{Only, cutoff, write_changes, write_note};
-use super::{CLEAN, CONTENT, Ctx, json, warn};
+use super::diff::{DAY_MS, Labeled, Only, cutoff, write_changes, write_limits, write_note};
+use super::{CLEAN, CONTENT, Ctx, json, log_of, warn};
 
 #[derive(Serialize)]
 struct Window {
     from: String,
     to: String,
-    changes: Vec<Change>,
+    changes: Vec<Labeled>,
 }
 
 #[derive(Serialize)]
 struct Output {
     windows: Vec<Window>,
     notes: Vec<String>,
+}
+
+/// The changes of one window, before the logs are loaded.
+struct Found {
+    start: u64,
+    /// The newer snapshot, without the data that the labels do not use.
+    new: Snapshot,
+    changes: Vec<(Change, Option<Mac>)>,
+}
+
+/// The time fields of `snapshot`. A full snapshot for each window uses too much memory.
+fn times(snapshot: &Snapshot) -> Snapshot {
+    let mut out = Snapshot {
+        devices: Vec::new(),
+        ..snapshot.clone()
+    };
+    for device in &snapshot.devices {
+        out.devices.push(DeviceSnapshot {
+            name: device.name.clone(),
+            id: device.id.clone(),
+            role: String::new(),
+            connect_error: None,
+            clock_skew_ms: None,
+            planned: Vec::new(),
+            records: device.records.clone(),
+            responses: Map::new(),
+        });
+    }
+    out
+}
+
+fn id_of(snapshot: &Snapshot, name: &str) -> Option<Mac> {
+    snapshot.devices.iter().find(|d| d.name == name)?.id.clone()
+}
+
+/// Loads each log once, from one day before the oldest window, and labels the changes.
+fn label(store: &Store, found: Vec<Found>) -> Result<Vec<Window>> {
+    let from = found.iter().map(|f| f.start).min().unwrap_or_default();
+    let mut logs: BTreeMap<Mac, Option<DeviceLog>> = BTreeMap::new();
+    for window in &found {
+        for (change, id) in &window.changes {
+            if let Some(id) = id
+                && !logs.contains_key(id)
+            {
+                let log = log_of(store, &change.device, id, from.saturating_sub(DAY_MS))?;
+                logs.insert(id.clone(), log);
+            }
+        }
+    }
+    Ok(found
+        .into_iter()
+        .map(
+            |Found {
+                 start,
+                 new,
+                 changes,
+             }| Window {
+                from: utc(start),
+                to: utc(new.taken_ms),
+                changes: changes
+                    .into_iter()
+                    .map(|(change, id)| {
+                        let log = id.and_then(|id| logs.get(&id)?.as_ref());
+                        Labeled::new(change, log, start, &new)
+                    })
+                    .collect(),
+            },
+        )
+        .collect())
 }
 
 /// Each note once, with the first time window that had it.
@@ -83,7 +154,7 @@ pub(super) fn run(
     };
 
     let mut last: Option<Snapshot> = None;
-    let mut windows = Vec::new();
+    let mut found = Vec::new();
     let mut notes = Notes::default();
     let mut readable = 0usize;
     let mut device_seen = false;
@@ -137,10 +208,19 @@ pub(super) fn run(
                     by_start.entry(start).or_default().push(change);
                 }
             }
-            windows.extend(by_start.into_iter().map(|(start, changes)| Window {
-                from: utc(start),
-                to: to.clone(),
-                changes,
+            found.extend(by_start.into_iter().map(|(start, changes)| {
+                Found {
+                    start,
+                    new: times(&snapshot),
+                    changes: changes
+                        .into_iter()
+                        .map(|change| {
+                            let id = id_of(&snapshot, &change.device)
+                                .or_else(|| id_of(&before, &change.device));
+                            (change, id)
+                        })
+                        .collect(),
+                }
             }));
             for note in result.notes {
                 let window = format!("between {} and {to}", utc(before.taken_ms));
@@ -164,6 +244,7 @@ pub(super) fn run(
         bail!("no option in any snapshot matches {text:?}, check the spelling");
     }
 
+    let windows = label(&store, found)?;
     let changed = !windows.is_empty();
     let notes = notes.lines();
     if as_json {
@@ -179,6 +260,7 @@ pub(super) fn run(
         for note in &notes {
             write_note(out, note)?;
         }
+        write_limits(out, windows.iter().flat_map(|w| &w.changes))?;
     }
     Ok(if changed { CONTENT } else { CLEAN })
 }

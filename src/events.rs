@@ -1,0 +1,604 @@
+//! The system log of each device: what was read, which time it proves, and what it says.
+//! No I/O and no clock.
+//!
+//! Log ids increase by one for each entry, so a lost entry is always seen. Time that is not
+//! proven is never taken as quiet time.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::types::{IfName, Mac};
+
+pub const EVENT_SCHEMA: u32 = 1;
+
+/// An entry can be this much outside of the time that is possible for it.
+const CLOCK_SLACK_MS: u64 = 120_000;
+/// The uptime is in whole seconds.
+const BOOT_SLACK_MS: u64 = 1000;
+/// The skew comes from a clock in whole seconds, so two devices can be compared only so well.
+pub const ORDER_MS: u64 = 2000;
+/// A client that was gone for longer came back. It did not roam.
+const AWAY_MS: u64 = 60_000;
+
+/// One log line. `msg` is kept as the device sent it, with secrets fingerprinted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: u64,
+    /// Device clock, unix ms.
+    pub time_ms: u64,
+    /// Collector clock. `None` when the device clock was not set or the skew is not known.
+    pub at_ms: Option<u64>,
+    pub priority: u64,
+    pub msg: String,
+}
+
+/// The newest entry of a read. The next read continues here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub id: u64,
+    pub time_ms: u64,
+}
+
+/// Why entries between two reads are missing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "gap", rename_all = "snake_case")]
+pub enum Gap {
+    /// The buffer was full, and entries were dropped before they were read.
+    Lost { entries: u64 },
+    /// The device or its log service started again, so its buffer was cleared.
+    Restarted,
+}
+
+/// What one read added. One line in the event file of the device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Batch {
+    pub schema: u32,
+    pub collector: String,
+    /// Inventory name. For people only.
+    pub device: String,
+    /// Collector clock when the log was read.
+    pub read_ms: u64,
+    /// No entry is missing from here to `read_ms`.
+    pub covers_from_ms: u64,
+    /// Set when `covers_from_ms` is not the time of the read before.
+    pub gap: Option<Gap>,
+    /// The time that the buffer of the device held.
+    pub buffer_ms: Option<u64>,
+    pub last: Option<Cursor>,
+    /// Entries that were left out because they are known noise.
+    pub skipped: u64,
+    /// Rows that have no id, time or text.
+    pub unreadable: u64,
+    pub entries: Vec<Entry>,
+}
+
+/// One reply of `log.read`, with the clocks that belong to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogRead {
+    pub read_ms: u64,
+    /// Collector clock when the device started.
+    pub boot_ms: Option<u64>,
+    /// Device clock minus collector clock.
+    pub skew_ms: Option<i64>,
+    pub unreadable: u64,
+    pub entries: Vec<Entry>,
+}
+
+impl LogRead {
+    /// `None` when the reply does not have the shape of a log.
+    #[must_use]
+    pub fn new(
+        body: &Value,
+        read_ms: u64,
+        boot_ms: Option<u64>,
+        skew_ms: Option<i64>,
+    ) -> Option<Self> {
+        // Before its first entry, the log service answers with one row of zeros.
+        let blank = |row: &&Value| {
+            row.get("time").and_then(Value::as_u64) == Some(0)
+                && row.get("msg").and_then(Value::as_str) == Some("")
+        };
+        let rows: Vec<&Value> = body
+            .get("log")?
+            .as_array()?
+            .iter()
+            .filter(|row| !blank(row))
+            .collect();
+        let entries: Vec<Entry> = rows
+            .iter()
+            .filter_map(|row| {
+                let number = |name: &str| row.get(name)?.as_u64();
+                let time_ms = number("time")?;
+                Some(Entry {
+                    id: number("id")?,
+                    time_ms,
+                    at_ms: at(time_ms, read_ms, boot_ms, skew_ms),
+                    priority: number("priority")?,
+                    msg: row.get("msg")?.as_str()?.to_string(),
+                })
+            })
+            .collect();
+        Some(Self {
+            read_ms,
+            boot_ms,
+            skew_ms,
+            unreadable: (rows.len() - entries.len()) as u64,
+            entries,
+        })
+    }
+}
+
+/// Collector time of a device time. Before the first time sync, the clock of a device is
+/// wrong, so a time before the start of the device or after the read is not used.
+fn at(time_ms: u64, read_ms: u64, boot_ms: Option<u64>, skew_ms: Option<i64>) -> Option<u64> {
+    let at = time_ms.checked_add_signed(skew_ms?.checked_neg()?)?;
+    let early = boot_ms.is_some_and(|boot| at.saturating_add(CLOCK_SLACK_MS) < boot);
+    let late = at > read_ms.saturating_add(CLOCK_SLACK_MS);
+    (!early && !late).then_some(at.min(read_ms))
+}
+
+/// Answers of clients to beacon requests that carry no measurement, and the state of each
+/// request. With a steering daemon these are nine of ten entries. A reply with a measurement
+/// is kept, because it shows how the client hears each access point.
+fn is_noise(msg: &str) -> bool {
+    let Some(text) = msg.strip_prefix("hostapd: ") else {
+        return false;
+    };
+    let mut words = text.split_ascii_whitespace().skip(1);
+    match words.next() {
+        Some("BEACON-REQ-TX-STATUS") => true,
+        // MAC, token and mode, then the report.
+        Some("BEACON-RESP-RX") => words.count() <= 3,
+        _ => false,
+    }
+}
+
+/// What `read` adds after `before`. `None` when `read` is not newer.
+#[must_use]
+pub fn advance(
+    before: Option<&Batch>,
+    device: &str,
+    collector: &str,
+    read: LogRead,
+) -> Option<Batch> {
+    if before.is_some_and(|b| read.read_ms <= b.read_ms) {
+        return None;
+    }
+    let restarted = before.is_some_and(|b| restarted(b, &read));
+    let known = before.filter(|_| !restarted).and_then(|b| b.last);
+
+    let LogRead {
+        read_ms,
+        boot_ms,
+        unreadable,
+        mut entries,
+        ..
+    } = read;
+    let oldest = entries.first().cloned();
+    let last = entries.last().map_or(known, |e| {
+        Some(Cursor {
+            id: e.id,
+            time_ms: e.time_ms,
+        })
+    });
+    if let Some(cursor) = known {
+        entries.retain(|e| e.id > cursor.id);
+    }
+
+    // The entry after the last hole starts the proven time.
+    let mut previous = known.map(|c| c.id);
+    let mut lost = 0u64;
+    let mut hole: Option<usize> = None;
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(id) = previous
+            && entry.id != id.saturating_add(1)
+        {
+            hole = Some(index);
+            lost = lost.saturating_add(entry.id.saturating_sub(id).saturating_sub(1));
+        }
+        previous = Some(entry.id);
+    }
+    let start_of = |index: usize| entries.get(index).and_then(|e| e.at_ms).unwrap_or(read_ms);
+    let rebooted = boot_ms.filter(|boot| before.is_some_and(|b| *boot > b.read_ms));
+    let covers_from_ms = match (hole, before) {
+        (Some(index), _) => start_of(index),
+        (None, Some(b)) if !restarted => b.read_ms,
+        // Nothing was dropped since the start of the device.
+        (None, _) if oldest.as_ref().is_some_and(|e| e.id == 0) => {
+            rebooted.unwrap_or_else(|| start_of(0))
+        }
+        (None, _) => start_of(0),
+    };
+    let gap = if restarted {
+        Some(Gap::Restarted)
+    } else {
+        hole.map(|_| Gap::Lost { entries: lost })
+    };
+    let all = entries.len();
+    entries.retain(|e| !is_noise(&e.msg));
+    Some(Batch {
+        schema: EVENT_SCHEMA,
+        collector: collector.to_string(),
+        device: device.to_string(),
+        read_ms,
+        covers_from_ms: covers_from_ms.min(read_ms),
+        gap,
+        buffer_ms: oldest.and_then(|e| Some(read_ms.saturating_sub(e.at_ms?))),
+        last,
+        skipped: (all - entries.len()) as u64,
+        unreadable,
+        entries,
+    })
+}
+
+/// The buffer of `read` is not the buffer that `before` was read from.
+fn restarted(before: &Batch, read: &LogRead) -> bool {
+    if read
+        .boot_ms
+        .is_some_and(|boot| boot > before.read_ms.saturating_add(BOOT_SLACK_MS))
+    {
+        return true;
+    }
+    let Some(cursor) = before.last else {
+        // An empty buffer has no id, so nothing shows that this one continues it.
+        return true;
+    };
+    match read.entries.last() {
+        None => true,
+        Some(newest) if newest.id < cursor.id => true,
+        // The ids started again and are already past the cursor.
+        Some(_) => read
+            .entries
+            .iter()
+            .any(|e| e.id == cursor.id && e.time_ms != cursor.time_ms),
+    }
+}
+
+/// What a log line says. Only lines that a rule or label uses are read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Connected {
+        ifname: IfName,
+        mac: Mac,
+    },
+    Disconnected {
+        ifname: IfName,
+        mac: Mac,
+    },
+    Radar {
+        ifname: IfName,
+        mhz: Option<u64>,
+    },
+    Login {
+        user: String,
+        from: String,
+        how: &'static str,
+    },
+    /// The logical interface lost its link or its connection, or went down.
+    InterfaceLost {
+        interface: String,
+    },
+    /// A line of a known kind in a form that is not known.
+    Unreadable,
+}
+
+/// The first text in single quotes.
+fn quoted(text: &str) -> Option<&str> {
+    text.split('\'').nth(1).filter(|t| !t.is_empty())
+}
+
+#[must_use]
+pub fn parse(msg: &str) -> Option<Event> {
+    // Only the program name at the start is trusted. A client can choose other parts.
+    let (program, text) = msg.split_once(": ")?;
+    let program = program.split('[').next()?;
+    match program {
+        "hostapd" => hostapd(text),
+        "dropbear" => dropbear(text),
+        "netifd" => netifd(text),
+        "login" => text.contains("root login on").then(|| Event::Login {
+            user: "root".to_string(),
+            from: "console".to_string(),
+            how: "console",
+        }),
+        _ => text
+            .strip_prefix("luci: accepted login on ")
+            .map(|rest| login(rest, "LuCI").unwrap_or(Event::Unreadable)),
+    }
+}
+
+fn hostapd(text: &str) -> Option<Event> {
+    let (ifname, rest) = text.split_once(": ")?;
+    let mut words = rest.split_ascii_whitespace();
+    let kind = words.next()?;
+    if rest.starts_with("DFS-RADAR-DETECTED Ignoring") {
+        return None;
+    }
+    let mut known = || {
+        let ifname = IfName::parse(ifname).ok()?;
+        if kind == "DFS-RADAR-DETECTED" {
+            let mhz = words.find_map(|w| w.strip_prefix("freq=")?.parse().ok());
+            return Some(Event::Radar { ifname, mhz });
+        }
+        let mac = Mac::parse(words.next()?).ok()?;
+        Some(if kind == "AP-STA-CONNECTED" {
+            Event::Connected { ifname, mac }
+        } else {
+            Event::Disconnected { ifname, mac }
+        })
+    };
+    matches!(
+        kind,
+        "AP-STA-CONNECTED" | "AP-STA-DISCONNECTED" | "DFS-RADAR-DETECTED"
+    )
+    .then(|| known().unwrap_or(Event::Unreadable))
+}
+
+/// `Pubkey auth succeeded for 'root' with ... from ADDRESS:PORT` and similar.
+fn dropbear(text: &str) -> Option<Event> {
+    if !text.to_ascii_lowercase().contains("auth succeeded") {
+        return None;
+    }
+    let address = text.rsplit_once(" from ").map(|(_, from)| from);
+    let event = quoted(text).zip(address).map(|(user, from)| Event::Login {
+        user: user.to_string(),
+        from: from.rsplit_once(':').map_or(from, |(a, _)| a).to_string(),
+        how: "SSH",
+    });
+    Some(event.unwrap_or(Event::Unreadable))
+}
+
+/// `/admin for root from ADDRESS`.
+fn login(text: &str, how: &'static str) -> Option<Event> {
+    let (rest, from) = text.trim_end().rsplit_once(" from ")?;
+    let (_, user) = rest.rsplit_once(" for ")?;
+    Some(Event::Login {
+        user: user.to_string(),
+        from: from.to_string(),
+        how,
+    })
+}
+
+fn netifd(text: &str) -> Option<Event> {
+    let rest = text.strip_prefix("Interface '")?;
+    let (interface, what) = rest.split_once('\'')?;
+    matches!(
+        what.trim(),
+        "has link connectivity loss" | "has lost the connection" | "is now down"
+    )
+    .then(|| Event::InterfaceLost {
+        interface: interface.to_string(),
+    })
+}
+
+/// An event with its place in time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    /// Collector clock. When `None`, it was between `after_ms` and `before_ms`.
+    pub at_ms: Option<u64>,
+    pub after_ms: u64,
+    pub before_ms: u64,
+    pub event: Event,
+}
+
+/// All reads of the log of one device, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLog {
+    pub name: String,
+    pub batches: Vec<Batch>,
+}
+
+impl DeviceLog {
+    /// Time spans without a missing entry, oldest first.
+    #[must_use]
+    pub fn proven(&self) -> Vec<(u64, u64)> {
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for batch in &self.batches {
+            match spans.last_mut() {
+                Some(span) if batch.gap.is_none() && span.1 == batch.covers_from_ms => {
+                    span.1 = batch.read_ms;
+                }
+                _ => spans.push((batch.covers_from_ms, batch.read_ms)),
+            }
+        }
+        spans
+    }
+
+    /// Every entry from `from` to `to` was read.
+    #[must_use]
+    pub fn covers(&self, from: u64, to: u64) -> bool {
+        self.proven().iter().any(|(a, b)| *a <= from && to <= *b)
+    }
+
+    /// The events in the order in which the device logged them.
+    #[must_use]
+    pub fn events(&self) -> Vec<Placed> {
+        let mut after_ms = 0;
+        let mut out = Vec::new();
+        for batch in &self.batches {
+            out.extend(batch.entries.iter().filter_map(|entry| {
+                Some(Placed {
+                    at_ms: entry.at_ms,
+                    after_ms,
+                    before_ms: batch.read_ms,
+                    event: parse(&entry.msg)?,
+                })
+            }));
+            after_ms = batch.read_ms;
+        }
+        out
+    }
+}
+
+/// A client that went from one device to another without a break.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Roam {
+    /// Index of the device in the list of logs.
+    pub from: usize,
+    pub to: usize,
+    pub at_ms: u64,
+}
+
+/// The roams of one client.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Roams {
+    /// Each list is without a break: nothing is unknown between its first and last roam.
+    pub chains: Vec<Vec<Roam>>,
+    /// Connections on two devices that were too close together to know which was first.
+    pub unordered: usize,
+}
+
+/// Roams of each client. A roam is a connection on another device. It is left out when the
+/// log does not prove what happened in between.
+#[must_use]
+pub fn roams(logs: &[DeviceLog]) -> BTreeMap<Mac, Roams> {
+    #[derive(Default)]
+    struct Client {
+        connects: Vec<(u64, usize)>,
+        leaves: Vec<(u64, usize)>,
+        unplaced: usize,
+    }
+    let mut clients: BTreeMap<Mac, Client> = BTreeMap::new();
+    for (device, log) in logs.iter().enumerate() {
+        for placed in log.events() {
+            let (mac, connect) = match placed.event {
+                Event::Connected { mac, .. } => (mac, true),
+                Event::Disconnected { mac, .. } => (mac, false),
+                _ => continue,
+            };
+            let client = clients.entry(mac).or_default();
+            match placed.at_ms {
+                Some(at) if connect => client.connects.push((at, device)),
+                Some(at) => client.leaves.push((at, device)),
+                None if connect => client.unplaced += 1,
+                None => {}
+            }
+        }
+    }
+    let proven: Vec<Vec<(u64, u64)>> = logs.iter().map(DeviceLog::proven).collect();
+    let covered = |device: usize, from: u64, to: u64| {
+        proven
+            .get(device)
+            .is_some_and(|spans| spans.iter().any(|(a, b)| *a <= from && to <= *b))
+    };
+    clients
+        .into_iter()
+        .map(|(mac, mut client)| {
+            client.connects.sort_unstable();
+            let mut out = Roams {
+                chains: vec![Vec::new()],
+                unordered: client.unplaced,
+            };
+            let mut last: Option<(u64, usize)> = None;
+            for (at, device) in client.connects {
+                let Some((since, previous)) = last.replace((at, device)) else {
+                    continue;
+                };
+                if device == previous {
+                    continue;
+                }
+                let close = at - since < ORDER_MS;
+                let away = client.leaves.iter().any(|(left, from)| {
+                    *from == previous && *left > since && left.saturating_add(AWAY_MS) < at
+                });
+                if close {
+                    out.unordered += 1;
+                    // Which device has the client now is not known.
+                    last = None;
+                }
+                if close || away || !covered(previous, since, at) || !covered(device, since, at) {
+                    out.chains.push(Vec::new());
+                } else if let Some(chain) = out.chains.last_mut() {
+                    chain.push(Roam {
+                        from: previous,
+                        to: device,
+                        at_ms: at,
+                    });
+                }
+            }
+            out.chains.retain(|c| !c.is_empty());
+            (mac, out)
+        })
+        .collect()
+}
+
+/// What the log says about who could have made a change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "label", rename_all = "snake_case")]
+pub enum Origin {
+    /// Not authorship: somebody was logged in at that time.
+    LoginInWindow {
+        logins: Vec<String>,
+    },
+    NoLoginSeen,
+    CoverageUnproven,
+}
+
+/// `NoLoginSeen` depends on this, so it is always shown with that label.
+pub const NO_LOGIN_LIMITS: &str = "a session that was open before, a script, an upgrade, and \
+                                   a direct ubus login leave no login line";
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LoginInWindow { logins } => {
+                write!(f, "· login in window: {}", logins.join(", "))
+            }
+            Self::NoLoginSeen => f.write_str("⚠ NO LOGIN SEEN"),
+            Self::CoverageUnproven => f.write_str("? coverage unproven"),
+        }
+    }
+}
+
+/// The label for a change between two reads of a device, at `from` and `to`.
+#[must_use]
+pub fn origin(log: Option<&DeviceLog>, from: u64, to: u64) -> Origin {
+    let Some(log) = log else {
+        return Origin::CoverageUnproven;
+    };
+    let (from, to) = (from.saturating_sub(ORDER_MS), to.saturating_add(ORDER_MS));
+    let mut logins: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unclear = false;
+    for placed in log.events() {
+        let possible = placed.after_ms <= to && from <= placed.before_ms;
+        match (placed.event, placed.at_ms) {
+            (
+                Event::Login {
+                    user,
+                    from: address,
+                    how,
+                },
+                Some(at),
+            ) if from <= at && at <= to => {
+                *logins
+                    .entry(format!("{how} {user} from {address}"))
+                    .or_default() += 1;
+            }
+            (Event::Login { .. }, None) => unclear |= possible,
+            (Event::Unreadable, at) => {
+                unclear |= at.map_or(possible, |at| from <= at && at <= to);
+            }
+            _ => {}
+        }
+    }
+    if !logins.is_empty() {
+        let logins = logins
+            .into_iter()
+            .map(|(who, n)| {
+                if n == 1 {
+                    who
+                } else {
+                    format!("{who} ({n} times)")
+                }
+            })
+            .collect();
+        return Origin::LoginInWindow { logins };
+    }
+    if !unclear && log.covers(from, to) {
+        Origin::NoLoginSeen
+    } else {
+        Origin::CoverageUnproven
+    }
+}

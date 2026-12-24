@@ -125,7 +125,7 @@ mod t {
     }
 
     fn check(count: u64, change: impl Fn(u64, &mut Read)) -> Report {
-        run(&make(count, change), &[])
+        run(&make(count, change), &[], &[])
     }
 
     fn of<'a>(report: &'a Report, rule: &str) -> Vec<&'a Finding> {
@@ -176,7 +176,7 @@ mod t {
 
     #[test]
     fn no_snapshot_and_no_read() {
-        let report = run(&[], &[]);
+        let report = run(&[], &[], &[]);
         for rule in [SPEED, PORTS, CPU, HEAT, REBOOT, MESH] {
             indeterminate(&report, rule, "no snapshot is recorded");
         }

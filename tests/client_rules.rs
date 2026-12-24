@@ -207,7 +207,7 @@ mod t {
     }
 
     fn check(aps: &[Ap]) -> Report {
-        run(&snapshots(aps), &[])
+        run(&snapshots(aps), &[], &[])
     }
 
     fn one_ap(count: u64, change: impl Fn(u64, &mut Read)) -> Report {
@@ -270,7 +270,7 @@ mod t {
 
     #[test]
     fn no_snapshot_no_read_and_unknown_radios() {
-        let report = run(&[], &[]);
+        let report = run(&[], &[], &[]);
         for rule in RULES {
             assert_eq!(
                 reasons(&report, rule),
@@ -287,7 +287,7 @@ mod t {
             let d = &mut snapshot.devices[0];
             d.records.retain(|r| r.source != "network.wireless.status");
         }
-        let report = run(&all, &[]);
+        let report = run(&all, &[], &[]);
         for rule in RULES {
             assert!(
                 reasons(&report, rule)
@@ -306,7 +306,7 @@ mod t {
             d.responses["network.wireless.status"] = json!({});
             d.responses[ASSOC] = json!({});
         }
-        let report = run(&all, &[]);
+        let report = run(&all, &[], &[]);
         for rule in RULES {
             quiet(&report, rule);
         }
@@ -425,7 +425,7 @@ mod t {
             let mut all = snapshots(&[ap("ap-one", n, base)]);
             all[3].devices[0].responses[ASSOC]["results"][0]["tx"]["packets"] = json!(0);
             // Read 3 goes down; the step from 3 to 4 is large but good.
-            let report = run(&all, &[]);
+            let report = run(&all, &[], &[]);
             if count == 6 {
                 fires(&report, RADIO_RETRY, Severity::Info, &["of 6 intervals"]);
             } else {
@@ -531,7 +531,7 @@ mod t {
                 .unwrap()
                 .remove("tx_time");
         }
-        unknown(&run(&all, &[]), SILENT, "0 usable intervals");
+        unknown(&run(&all, &[], &[]), SILENT, "0 usable intervals");
     }
 
     #[test]
@@ -539,7 +539,7 @@ mod t {
         let with_status = |read: usize, status: &str| {
             let mut all = snapshots(&[ap("ap-one", 5, silent_from(1, 0))]);
             all[read].devices[0].responses["hostapd.get_status:w0"]["status"] = json!(status);
-            run(&all, &[])
+            run(&all, &[], &[])
         };
         // Not on air now: another rule reports that.
         quiet(&with_status(4, "DISABLED"), SILENT);
@@ -632,14 +632,19 @@ mod t {
                     wide(d, 8, "HT40");
                 }
             }
-            fires(&run(&all, &[]), SITE, Severity::Warn, &["2427-2467"]);
+            fires(&run(&all, &[], &[]), SITE, Severity::Warn, &["2427-2467"]);
             // No airtime in the newest interval, so the group is that of the 40 MHz reads.
             let mut all = [all.clone(), all[6..].to_vec()].concat();
             for d in &mut all[7].devices {
                 wide(d, center, htmode);
                 d.records.retain(|r| r.source != SURVEY);
             }
-            fires(&run(&all, &[]), SITE, Severity::Info, &["not measured yet"]);
+            fires(
+                &run(&all, &[], &[]),
+                SITE,
+                Severity::Info,
+                &["not measured yet"],
+            );
         }
     }
 
@@ -677,7 +682,7 @@ mod t {
             0,
             |_| json!({"results": [{"mac": CLIENT, "inactive": 90_000, "rx": {"rate": 54_000}}]}),
         );
-        fires(&run(&all, &[]), LOW_RATE, Severity::Info, &["8 of 8"]);
+        fires(&run(&all, &[], &[]), LOW_RATE, Severity::Info, &["8 of 8"]);
     }
 
     #[test]
@@ -690,7 +695,12 @@ mod t {
             json!({"results": [{"mac": "02:00:00:00:00:02", "connected_time": 5_000 + n * 900,
                 "tx": {"packets": n * 100, "retries": n * 900, "failed": 0}}]})
         });
-        fires(&run(&all, &[]), CLIENT_RETRY, Severity::Info, &[CLIENT]);
+        fires(
+            &run(&all, &[], &[]),
+            CLIENT_RETRY,
+            Severity::Info,
+            &[CLIENT],
+        );
     }
 
     #[test]
@@ -701,7 +711,7 @@ mod t {
             d.responses["network.wireless.status"]["radio0"]["disabled"] = json!(true);
             d.records.retain(|r| r.source != SURVEY);
         }
-        let report = run(&all, &[]);
+        let report = run(&all, &[], &[]);
         for rule in RULES {
             quiet(&report, rule);
         }
@@ -770,7 +780,11 @@ mod t {
             let row = &mut snapshot.devices[0].responses[ASSOC]["results"][0];
             row.as_object_mut().unwrap().remove("inactive");
         }
-        unknown(&run(&all, &[]), LOW_RATE, "inactive time is not reported");
+        unknown(
+            &run(&all, &[], &[]),
+            LOW_RATE,
+            "inactive time is not reported",
+        );
     }
 
     #[test]
@@ -787,7 +801,7 @@ mod t {
             record.source = "iwinfo.assoclist:w1".to_string();
             d.records.push(record);
         }
-        unknown(&run(&all, &[]), LOW_RATE, "4 rate samples");
+        unknown(&run(&all, &[], &[]), LOW_RATE, "4 rate samples");
     }
 
     #[test]
@@ -891,7 +905,7 @@ mod t {
                     body.as_object_mut().unwrap().remove("net-a");
                 }
             }
-            run(&all, &[])
+            run(&all, &[], &[])
         };
         silent(&other_ssid(true));
         assert!(!unknown_reasons(&other_ssid(true)).contains("none of the SSIDs"));
@@ -921,7 +935,7 @@ mod t {
             ])
         };
         fires(
-            &run(&pair(4, map(&[(1, -60)])), &[]),
+            &run(&pair(4, map(&[(1, -60)])), &[], &[]),
             ALTERNATE,
             Severity::Info,
             &["in 3 reads"],
@@ -941,7 +955,7 @@ mod t {
             d.records.push(record);
         }
         fires(
-            &run(&all, &[]),
+            &run(&all, &[], &[]),
             ALTERNATE,
             Severity::Info,
             &["at ap-two -60.0"],
@@ -951,7 +965,7 @@ mod t {
         for snapshot in &mut all {
             snapshot.devices[0].responses[INFO]["bssid"] = json!(bssid(1));
         }
-        silent(&run(&all, &[]));
+        silent(&run(&all, &[], &[]));
     }
 
     #[test]
@@ -977,7 +991,7 @@ mod t {
                 }
             }
         }
-        unknown(&run(&all, &[]), ALTERNATE, "refused by the ACL");
+        unknown(&run(&all, &[], &[]), ALTERNATE, "refused by the ACL");
         // Without the BSSIDs of the other AP, nothing can be compared.
         let mut all = snapshots(&[ap("ap-one", 3, |_, _| {}), ap("ap-two", 3, |_, _| {})]);
         for snapshot in &mut all {
@@ -985,7 +999,7 @@ mod t {
                 d.records.retain(|r| r.source != INFO);
             }
         }
-        let report = run(&all, &[]);
+        let report = run(&all, &[], &[]);
         assert_eq!(reasons(&report, ALTERNATE).len(), 2, "{report:#?}");
     }
 
@@ -1013,7 +1027,7 @@ mod t {
                     for snapshot in all.iter_mut().step_by(step) {
                         snapshot.devices[0].responses[source] = value.clone();
                     }
-                    let _ = run(&all, &[]);
+                    let _ = run(&all, &[], &[]);
                 }
             }
         }

@@ -1,6 +1,7 @@
 //! The append-only log on disk:
 //! `<root>/sites/<site>/snapshots/<UTC stamp>-<sha256 prefix>.json.zst` and
-//! `<root>/sites/<site>/collector_runs.jsonl`.
+//! `<root>/sites/<site>/collector_runs.jsonl`, and
+//! `<root>/sites/<site>/events/<device MAC>/<UTC day>.jsonl`.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -11,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::events::{Batch, EVENT_SCHEMA};
 use crate::record::{SCHEMA, Snapshot};
-use crate::types::{Site, utc_date, utc_midnight};
+use crate::types::{Mac, Site, utc_date, utc_midnight};
 
 /// Largest uncompressed snapshot that is written or read.
 pub const MAX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
@@ -37,7 +39,7 @@ pub enum StoreError {
     /// Hash mismatch, bad zstd, bad JSON or too large.
     #[error("damaged snapshot {path}: {reason}")]
     Damaged { path: PathBuf, reason: String },
-    #[error("snapshot {path} has schema {found}, but this version reads up to {supported}")]
+    #[error("{path} has schema {found}, but this version reads up to {supported}")]
     NewerSchema {
         path: PathBuf,
         found: u32,
@@ -226,36 +228,67 @@ impl Store {
     }
 
     pub fn append_run(&self, run: &RunRecord) -> Result<(), StoreError> {
-        let path = self.dir.join("collector_runs.jsonl");
-        let mut line =
-            serde_json::to_vec(run).map_err(|e| at("encode", &path)(io::Error::from(e)))?;
-        line.push(b'\n');
-
         let _lock = self.lock(true)?;
-        let mut file = private_file()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(&path)
-            .map_err(at("open", &path))?;
-        let length = file.metadata().map_err(at("inspect", &path))?.len();
-        if length > 0 {
-            let mut last = [0u8];
-            file.seek(SeekFrom::End(-1))
-                .and_then(|_| file.read_exact(&mut last))
-                .map_err(at("read", &path))?;
-            // The last write was torn. Do not join this line to it.
-            if last != *b"\n" {
-                line.insert(0, b'\n');
+        append_line(&self.dir, "collector_runs.jsonl", run)
+    }
+
+    /// Adds what `next` makes of the newest batch of the device. The lock is held in between,
+    /// so two runs at the same time cannot both continue the same batch.
+    pub fn append_events(
+        &self,
+        device: &Mac,
+        next: impl FnOnce(Option<&Batch>) -> Option<Batch>,
+    ) -> Result<Option<Batch>, StoreError> {
+        let _lock = self.lock(true)?;
+        let dir = self.event_dir(device);
+        let mut newest = None;
+        for path in event_files(&dir)?.iter().rev() {
+            newest = read_events(path)?.0.pop();
+            if newest.is_some() {
+                break;
             }
         }
-        file.write_all(&line)
-            .and_then(|()| file.sync_all())
-            .map_err(at("write", &path))?;
-        if length == 0 {
-            sync_dir(&self.dir)?;
+        let Some(batch) = next(newest.as_ref()) else {
+            return Ok(None);
+        };
+        if batch.read_ms >= END_MS {
+            return Err(damaged(&dir, "event time is past the year 9999"));
         }
-        Ok(())
+        for path in [self.dir.join("events"), dir.clone()] {
+            if !is_real_dir(&path)? {
+                let mut dirs = fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+                dirs.create(&path).map_err(at("create", &path))?;
+            }
+        }
+        let (year, month, day) = utc_date(batch.read_ms);
+        append_line(&dir, &format!("{year:04}{month:02}{day:02}.jsonl"), &batch)?;
+        Ok(Some(batch))
+    }
+
+    /// The batches of a device from the UTC day of `from_ms`, oldest first, plus the number of
+    /// lines that could not be read.
+    pub fn events(&self, device: &Mac, from_ms: u64) -> Result<(Vec<Batch>, usize), StoreError> {
+        let _lock = self.lock(false)?;
+        let (year, month, day) = utc_date(from_ms);
+        let first = format!("{year:04}{month:02}{day:02}.jsonl");
+        let mut batches = Vec::new();
+        let mut unreadable = 0;
+        for path in event_files(&self.event_dir(device))? {
+            if path.file_name().is_some_and(|name| *name >= *first) {
+                let (found, bad) = read_events(&path)?;
+                batches.extend(found);
+                unreadable += bad;
+            }
+        }
+        Ok((batches, unreadable))
+    }
+
+    fn event_dir(&self, device: &Mac) -> PathBuf {
+        self.dir
+            .join("events")
+            .join(device.as_str().replace(':', ""))
     }
 
     /// Oldest first, plus the number of lines that could not be read (e.g. a torn last line).
@@ -301,6 +334,90 @@ impl Store {
     }
 }
 
+/// Adds one line to `<dir>/<name>` and syncs it. The caller holds the lock.
+fn append_line(dir: &Path, name: &str, value: &impl Serialize) -> Result<(), StoreError> {
+    let path = dir.join(name);
+    let mut line =
+        serde_json::to_vec(value).map_err(|e| at("encode", &path)(io::Error::from(e)))?;
+    line.push(b'\n');
+    let mut file = private_file()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(&path)
+        .map_err(at("open", &path))?;
+    let length = file.metadata().map_err(at("inspect", &path))?.len();
+    if length > 0 {
+        let mut last = [0u8];
+        file.seek(SeekFrom::End(-1))
+            .and_then(|_| file.read_exact(&mut last))
+            .map_err(at("read", &path))?;
+        // The last write was torn. Do not join this line to it.
+        if last != *b"\n" {
+            line.insert(0, b'\n');
+        }
+    }
+    file.write_all(&line)
+        .and_then(|()| file.sync_all())
+        .map_err(at("write", &path))?;
+    if length == 0 {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// The event files in `dir`, oldest first. Files with other names are ignored.
+fn event_files(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(at("list", dir)(e)),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(at("list", dir))?;
+        let name = entry.file_name();
+        let is_day = name.to_str().and_then(|n| n.strip_suffix(".jsonl"));
+        if is_day.is_some_and(|d| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()))
+            && entry.file_type().map_err(at("list", dir))?.is_file()
+        {
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Oldest first, plus the number of lines that could not be read.
+fn read_events(path: &Path) -> Result<(Vec<Batch>, usize), StoreError> {
+    let bytes = fs::read(path).map_err(at("read", path))?;
+    let mut batches = Vec::new();
+    let mut unreadable = 0;
+    for line in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        // Probe first, as for a snapshot.
+        match serde_json::from_slice::<Probe>(line) {
+            Ok(Probe { schema: found }) if found > EVENT_SCHEMA => {
+                return Err(StoreError::NewerSchema {
+                    path: path.to_owned(),
+                    found,
+                    supported: EVENT_SCHEMA,
+                });
+            }
+            _ => {}
+        }
+        match serde_json::from_slice(line) {
+            Ok(batch) => batches.push(batch),
+            Err(_) => unreadable += 1,
+        }
+    }
+    Ok((batches, unreadable))
+}
+
+#[derive(Deserialize)]
+struct Probe {
+    schema: u32,
+}
+
 /// Decompresses at most `limit` bytes.
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, StoreError> {
     let file = File::open(path).map_err(at("open", path))?;
@@ -320,11 +437,6 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, StoreError> {
 }
 
 fn load_limited(path: &Path, limit: u64) -> Result<Snapshot, StoreError> {
-    #[derive(Deserialize)]
-    struct Probe {
-        schema: u32,
-    }
-
     let (taken_ms, expected) = path
         .file_name()
         .and_then(|n| n.to_str())

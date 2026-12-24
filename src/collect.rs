@@ -4,8 +4,10 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
+use crate::events::LogRead;
 use crate::fingerprint::Fingerprinter;
 use crate::inventory::Device;
+use crate::radio::{Missing, reply};
 use crate::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
 use crate::registry::{self, Source};
 use crate::transport::{ConnectError, Fetcher};
@@ -133,6 +135,65 @@ pub fn collect_device<F: Fetcher>(
     out.id = device_mac(out.responses.get(&Source::DeviceStatus.name()));
     out.clock_skew_ms = clock_skew(&out);
     out
+}
+
+/// One read of the log of one device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventRead {
+    pub name: String,
+    pub connected: bool,
+    /// The identity of the device and its log, or why there is none.
+    pub result: Result<(Mac, LogRead), String>,
+}
+
+/// Reads the log of one device. The log text goes through `protect`, as everything does.
+pub fn read_events<F: Fetcher>(
+    device: &Device,
+    connect: impl FnOnce() -> Result<F, ConnectError>,
+    secrets: &Fingerprinter,
+) -> EventRead {
+    let mut out = blank(device);
+    let name = device.name.clone();
+    let fetcher = match connect() {
+        Ok(fetcher) => fetcher,
+        Err(error) => {
+            return EventRead {
+                name,
+                connected: false,
+                result: Err(error.to_string()),
+            };
+        }
+    };
+    for source in registry::event_plan() {
+        fetch_into(&mut out, &fetcher, &source, secrets);
+    }
+    EventRead {
+        name,
+        connected: true,
+        result: log_read(&out),
+    }
+}
+
+fn log_read(out: &DeviceSnapshot) -> Result<(Mac, LogRead), String> {
+    let log = Source::Log;
+    let body = reply(out, &log).map_err(|missing| match missing {
+        Missing::Absent => format!("{} is absent", log.name()),
+        Missing::Unknown(why) => why,
+    })?;
+    let id = device_mac(out.responses.get(&Source::DeviceStatus.name()))
+        .ok_or("the MAC address of the device is not known")?;
+    let sent = |source: &Source| {
+        let name = source.name();
+        out.records.iter().find(|r| r.source == name)?.sent_ms
+    };
+    let read_ms = sent(&log).ok_or("the system clock is before 1970")?;
+    let boot_ms = reply(out, &Source::SystemInfo).ok().and_then(|info| {
+        let uptime_s = info.get("uptime")?.as_u64()?;
+        sent(&Source::SystemInfo)?.checked_sub(uptime_s.checked_mul(1000)?)
+    });
+    LogRead::new(body, read_ms, boot_ms, clock_skew(out))
+        .map(|read| (id, read))
+        .ok_or_else(|| format!("{}: unexpected shape", log.name()))
 }
 
 /// Collects all devices at the same time, one thread for each. Order follows `devices`.

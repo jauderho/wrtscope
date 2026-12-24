@@ -254,7 +254,7 @@ mod t {
             taken_ms: 0,
             devices,
         };
-        run(&[snapshot], &[])
+        run(&[snapshot], &[], &[])
     }
 
     fn check(aps: &[Ap]) -> Report {
@@ -319,7 +319,7 @@ mod t {
 
     #[test]
     fn no_snapshot_no_device_and_no_connection() {
-        let report = run(&[], &[]);
+        let report = run(&[], &[], &[]);
         for rule in ALL {
             assert_eq!(reasons(&report, rule), "no snapshot is recorded", "{rule}");
         }

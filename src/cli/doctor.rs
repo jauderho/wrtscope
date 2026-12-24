@@ -1,22 +1,51 @@
 //! `wrtscope doctor`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use anyhow::Result;
+use wrtscope::check::EVENT_WINDOW_MS;
 use wrtscope::fingerprint::Fingerprinter;
 use wrtscope::inventory::{Device, Inventory};
 use wrtscope::store::Store;
 use wrtscope::terminal::sanitize;
 use wrtscope::transport::{Session, TlsPolicy};
-use wrtscope::types::now_unix_millis;
+use wrtscope::types::{Mac, now_unix_millis};
 
 use super::collect::{key_path, select};
-use super::{CLEAN, CONTENT, Ctx, env};
+use super::{CLEAN, CONTENT, Ctx, env, identities};
 
 /// Group and other write bits.
 const OTHERS_WRITE: u32 = 0o022;
+/// Three polls of two minutes.
+const MIN_BUFFER_MS: u64 = 6 * 60_000;
+
+/// What doctor needs to find the logs.
+struct Logs {
+    store: Option<Store>,
+    ids: BTreeMap<String, Option<Mac>>,
+    /// Time of the newest snapshot.
+    newest_ms: u64,
+}
+
+impl Logs {
+    fn new(ctx: &Ctx, inventory: &Inventory) -> Result<Self> {
+        let mut logs = Self {
+            store: Store::open(&inventory.data_dir, &inventory.site)?,
+            ids: BTreeMap::new(),
+            newest_ms: 0,
+        };
+        if let Some(store) = &logs.store {
+            let list = store.list()?;
+            let names = inventory.devices.iter().map(|d| d.name.clone());
+            logs.ids = identities(ctx, store, &list, names)?;
+            logs.newest_ms = list.last().map_or(0, |r| r.taken_ms);
+        }
+        Ok(logs)
+    }
+}
 
 struct Lines<'a> {
     out: &'a mut String,
@@ -81,6 +110,37 @@ impl Lines<'_> {
         }
     }
 
+    fn log(&mut self, logs: &Logs, name: &str) -> Result<()> {
+        let batches = match (&logs.store, logs.ids.get(name)) {
+            (Some(store), Some(Some(id))) => {
+                let from = logs.newest_ms.saturating_sub(EVENT_WINDOW_MS);
+                match store.events(id, from) {
+                    Ok((batches, _)) => batches,
+                    Err(e) => return self.add("FAIL", &format!("{name}: log: {e}")),
+                }
+            }
+            _ => Vec::new(),
+        };
+        let Some(newest) = batches.last() else {
+            return self.add("warn", &format!("{name}: no log is recorded"));
+        };
+        match newest.buffer_ms {
+            None => self.add(
+                "warn",
+                &format!("{name}: the time that the log buffer holds is unknown"),
+            ),
+            Some(ms) => {
+                let holds = format!("{name}: the log buffer holds {} minutes", ms / 60_000);
+                if ms < MIN_BUFFER_MS {
+                    let advice = "set a larger log_size or use remote syslog";
+                    self.add("warn", &format!("{holds}: {advice}"))
+                } else {
+                    self.add("ok", &holds)
+                }
+            }
+        }
+    }
+
     fn device(&mut self, ctx: &Ctx, inventory: &Inventory, device: &Device) -> Result<()> {
         let name = &device.name;
         if device.url.scheme_str() == Some("http") {
@@ -120,8 +180,13 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, name: Option<&str>) -> Result<u8>
             lines.config_mode(&path)?;
             lines.key(&key_path(&inventory))?;
             lines.store(&inventory)?;
+            // A store that cannot be read has its FAIL line already.
+            let logs = Logs::new(ctx, &inventory).ok();
             for device in &devices {
                 lines.device(ctx, &inventory, device)?;
+                if let Some(logs) = &logs {
+                    lines.log(logs, &device.name)?;
+                }
             }
         }
     }

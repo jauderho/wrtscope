@@ -1,0 +1,617 @@
+//! Rules 12, 25 and 36: what the logs of the devices show.
+//!
+//! A log with gaps can hide an event. So a rule that finds nothing says so only when the
+//! log is almost complete.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use super::{Node, Report, Severity, ap_count, governance, window};
+use crate::events::{DeviceLog, Event, Placed, Roam, Roams, roams};
+use crate::radio::{self, Band, Missing, Radio, reply};
+use crate::record::{DeviceSnapshot, Snapshot};
+use crate::registry::Source;
+use crate::series::Track;
+use crate::types::{Mac, utc};
+
+const DFS: &str = "governance.dfs_radar_recurring";
+const PING_PONG: &str = "roaming.client_ping_pong";
+const WAN: &str = "wan.health_degraded";
+
+/// With less of the time in the log, "nothing found" is not an answer.
+const COVERED_PERCENT: u64 = 90;
+const RADAR_NOTE: usize = 2;
+const RADAR_WARN: usize = 3;
+/// Frequency ranges in MHz that need a radar check.
+const DFS_SPANS: [(u64, u64); 2] = [(5250, 5350), (5470, 5725)];
+const HOUR_MS: u64 = 3_600_000;
+const DAY_MS: u64 = 24 * HOUR_MS;
+const REVERSALS: usize = 4;
+/// Lines of one link loss are closer together than this.
+const SAME_LOSS_MS: u64 = 60_000;
+/// Uptime is in whole seconds, and the calls of a snapshot take some time.
+const JITTER_S: u64 = 120;
+const INTERRUPTIONS_WARN: usize = 2;
+
+/// The part of each log that is from `from` or later.
+pub(super) fn recent(logs: &[DeviceLog], from: u64) -> Vec<DeviceLog> {
+    logs.iter()
+        .filter_map(|log| {
+            let mut batches: Vec<_> = log
+                .batches
+                .iter()
+                .filter(|b| b.read_ms >= from)
+                .cloned()
+                .collect();
+            for batch in &mut batches {
+                batch
+                    .entries
+                    .retain(|e| e.at_ms.is_none_or(|at| at >= from));
+                batch.covers_from_ms = batch.covers_from_ms.max(from);
+            }
+            (!batches.is_empty()).then(|| DeviceLog {
+                name: log.name.clone(),
+                batches,
+            })
+        })
+        .collect()
+}
+
+fn log_of<'a>(logs: &'a [DeviceLog], name: &str) -> Option<&'a DeviceLog> {
+    logs.iter().find(|l| l.name == name)
+}
+
+fn gaps(log: &DeviceLog) -> usize {
+    log.proven().len().saturating_sub(1)
+}
+
+/// Why the log cannot show that nothing happened. `now` is the time of the newest snapshot,
+/// so that a log that is no longer read does not count as complete.
+fn incomplete(log: Option<&DeviceLog>, now: u64) -> Option<String> {
+    let Some(log) = log else {
+        return Some("no log is recorded".to_string());
+    };
+    let start = now.saturating_sub(DAY_MS);
+    let proven: u64 = log
+        .proven()
+        .iter()
+        .map(|(a, b)| (*b).min(now).saturating_sub((*a).max(start)))
+        .sum();
+    let share = proven * 100 / DAY_MS;
+    (share < COVERED_PERCENT).then(|| {
+        format!(
+            "the log is complete for {share}% of the last 24 hours, {} gaps",
+            gaps(log)
+        )
+    })
+}
+
+fn coverage(report: &mut Report, rule: &'static str, name: &str, logs: &[DeviceLog], now: u64) {
+    if let Some(why) = incomplete(log_of(logs, name), now) {
+        report.unknown(rule, format!("{name}: {why}"));
+    }
+}
+
+struct Radar {
+    mhz: Option<u64>,
+    ifname: String,
+    at_ms: Option<u64>,
+}
+
+fn radar(log: Option<&DeviceLog>) -> Vec<Radar> {
+    log.map(DeviceLog::events)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|Placed { at_ms, event, .. }| match event {
+            Event::Radar { ifname, mhz } => Some(Radar {
+                mhz,
+                ifname: ifname.to_string(),
+                at_ms,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An evidence line for rules that a radar event can explain.
+pub(super) fn radar_note(logs: &[DeviceLog], name: &str) -> Option<String> {
+    let events = radar(log_of(logs, name));
+    let count = events.len();
+    let last = events.iter().filter_map(|e| e.at_ms).max();
+    (count > 0).then(|| {
+        format!(
+            "radar was detected {count} times, last at {}",
+            last.map_or_else(|| "a time that is not known".to_string(), utc)
+        )
+    })
+}
+
+/// The radio is on a DFS channel, or can be and its channel is not known.
+fn can_be_dfs(radio: &Radio) -> bool {
+    let spans = &radio.operating.spans;
+    if spans.is_empty() {
+        return matches!(governance::band(radio), None | Some(Band::G5));
+    }
+    spans
+        .iter()
+        .any(|(low, high)| DFS_SPANS.iter().any(|(a, b)| low < b && a < high))
+}
+
+fn dfs_radar(report: &mut Report, node: &Node, logs: &[DeviceLog], now: u64) {
+    let name = node.name();
+    let events = radar(log_of(logs, name));
+    let mut by_frequency: BTreeMap<Option<u64>, Vec<&Radar>> = BTreeMap::new();
+    for event in &events {
+        by_frequency.entry(event.mhz).or_default().push(event);
+    }
+    let mut found = false;
+    for (mhz, detections) in by_frequency {
+        let count = detections.len();
+        if count < RADAR_NOTE {
+            continue;
+        }
+        found = true;
+        let ifnames: BTreeSet<&str> = detections.iter().map(|d| d.ifname.as_str()).collect();
+        let mut times: Vec<u64> = detections.iter().filter_map(|d| d.at_ms).collect();
+        times.sort_unstable();
+        let severity = if count >= RADAR_WARN {
+            Severity::Warn
+        } else {
+            Severity::Info
+        };
+        let frequency = mhz.map_or_else(
+            || "a frequency that is not known".to_string(),
+            |mhz| format!("{mhz} MHz"),
+        );
+        report.find(
+            DFS,
+            severity,
+            format!("{name}: radar was detected again and again on {frequency}"),
+            vec![
+                format!(
+                    "{count} detections on {frequency}; threshold: {RADAR_NOTE} to note, \
+                     {RADAR_WARN} to warn"
+                ),
+                format!(
+                    "interface: {}",
+                    ifnames.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+                window("detection", times),
+                "each detection forces a channel change".to_string(),
+            ],
+            "A complete log of the next 7 days with fewer than 2 detections on this frequency \
+             disproves this.",
+        );
+    }
+    if found {
+        return;
+    }
+    let needed = !events.is_empty()
+        || match &node.radios {
+            Ok(_) => node.active().any(can_be_dfs),
+            Err(why) => {
+                report.unknown(DFS, format!("{name}: {why}"));
+                false
+            }
+        };
+    if needed {
+        coverage(report, DFS, name, logs, now);
+    }
+}
+
+/// A client went from one device to another and came back.
+#[derive(Clone, Copy)]
+struct Reversal {
+    first_ms: u64,
+    last_ms: u64,
+}
+
+/// The two devices of a roam, without direction.
+fn pair(roam: &Roam) -> (usize, usize) {
+    (roam.from.min(roam.to), roam.from.max(roam.to))
+}
+
+fn reversals(client: &Roams) -> BTreeMap<(usize, usize), Vec<Reversal>> {
+    let mut out: BTreeMap<_, Vec<Reversal>> = BTreeMap::new();
+    for chain in &client.chains {
+        for (a, b) in chain.iter().zip(chain.iter().skip(1)) {
+            // A chain has no break, so `b` starts where `a` ends.
+            if a.from == b.to {
+                out.entry(pair(a)).or_default().push(Reversal {
+                    first_ms: a.at_ms,
+                    last_ms: b.at_ms,
+                });
+            }
+        }
+    }
+    for list in out.values_mut() {
+        list.sort_by_key(|r| r.first_ms);
+    }
+    out
+}
+
+/// The hour with the most reversals: how many, and its first and last time.
+fn peak(list: &[Reversal]) -> Option<(usize, u64, u64)> {
+    let mut best: Option<(usize, u64, u64)> = None;
+    for (index, start) in list.iter().enumerate() {
+        let end = start.first_ms.saturating_add(HOUR_MS);
+        let inside = list.iter().skip(index).take_while(|r| r.last_ms <= end);
+        let (count, last) = inside.fold((0, 0), |(n, _), r| (n + 1, r.last_ms));
+        if count > best.map_or(0, |b| b.0) {
+            best = Some((count, start.first_ms, last));
+        }
+    }
+    best
+}
+
+fn ping_pong(report: &mut Report, nodes: &[Node], logs: &[DeviceLog], now: u64) {
+    let aps: Vec<&Node> = nodes
+        .iter()
+        .filter(|n| n.radios.is_err() || ap_count(std::slice::from_ref(*n)) > 0)
+        .collect();
+    if ap_count(nodes) < 2 {
+        for node in aps {
+            if let Err(why) = &node.radios {
+                report.unknown(PING_PONG, format!("{}: {why}", node.name()));
+            }
+        }
+        return;
+    }
+    let mut named: BTreeSet<&str> = BTreeSet::new();
+    if logs.len() >= 2 {
+        let gap = logs.iter().any(|l| gaps(l) > 0);
+        for (mac, client) in roams(logs) {
+            ping_pong_of(report, &mac, &client, logs, gap, &mut named);
+        }
+    }
+    for node in aps {
+        if !named.contains(node.name()) {
+            coverage(report, PING_PONG, node.name(), logs, now);
+        }
+    }
+}
+
+fn ping_pong_of<'a>(
+    report: &mut Report,
+    mac: &Mac,
+    client: &Roams,
+    logs: &'a [DeviceLog],
+    gap: bool,
+    named: &mut BTreeSet<&'a str>,
+) {
+    let (mut most, mut found) = (0, false);
+    for (devices, list) in reversals(client) {
+        let Some((count, first, last)) = peak(&list) else {
+            continue;
+        };
+        most = most.max(count);
+        let (Some(a), Some(b)) = (logs.get(devices.0), logs.get(devices.1)) else {
+            continue;
+        };
+        if count < REVERSALS {
+            continue;
+        }
+        found = true;
+        named.extend([a.name.as_str(), b.name.as_str()]);
+        let between = || {
+            let all = client.chains.iter().flatten();
+            all.filter(|r| pair(r) == devices)
+        };
+        let in_peak = between()
+            .filter(|r| first <= r.at_ms && r.at_ms <= last)
+            .count();
+        let mut evidence = vec![
+            format!("{count} reversals in one hour; threshold: {REVERSALS}"),
+            format!("{in_peak} roams in that hour"),
+            window("peak", [first, last]),
+            format!(
+                "{} roams of this client between these devices in total",
+                between().count()
+            ),
+            "the signal at a roam is not known, so a weak edge, too much overlap and a kick by \
+             a steering daemon look the same"
+                .to_string(),
+        ];
+        if gap {
+            evidence.push("a log has a gap, so this is a note and not a warning".to_string());
+        }
+        report.find(
+            PING_PONG,
+            if gap { Severity::Info } else { Severity::Warn },
+            format!(
+                "{mac}: the client goes back and forth between {} and {}",
+                a.name, b.name
+            ),
+            evidence,
+            "Complete logs in which this client has fewer than 4 reversals in each hour \
+             disprove this.",
+        );
+    }
+    if !found && client.unordered > 0 && most + 2 * client.unordered >= REVERSALS {
+        report.unknown(
+            PING_PONG,
+            format!(
+                "{mac}: {} connections cannot be put in order, so ping-pong is not excluded",
+                client.unordered
+            ),
+        );
+    }
+}
+
+/// One entry of `network.interface.dump`.
+struct Link<'a> {
+    name: &'a str,
+    up: Option<bool>,
+    uptime_s: Option<u64>,
+    /// It has a default route. `None` when the routes are not reported.
+    default: Option<bool>,
+    body: &'a Value,
+}
+
+fn dump(device: &DeviceSnapshot) -> Result<Vec<Link<'_>>, String> {
+    let source = Source::InterfaceDump;
+    let shape = || format!("{}: unexpected shape", source.name());
+    let body = match reply(device, &source) {
+        Ok(body) => body,
+        Err(Missing::Absent) => return Err(format!("{} is absent", source.name())),
+        Err(Missing::Unknown(why)) => return Err(why),
+    };
+    let list = body.get("interface").and_then(Value::as_array);
+    list.ok_or_else(shape)?
+        .iter()
+        .map(|body| {
+            let is_default = |route: &Value| {
+                matches!(
+                    route.get("target").and_then(Value::as_str),
+                    Some("0.0.0.0" | "::")
+                ) && route.get("mask").and_then(Value::as_u64) == Some(0)
+            };
+            Ok(Link {
+                name: body
+                    .get("interface")
+                    .and_then(Value::as_str)
+                    .ok_or_else(shape)?,
+                up: body.get("up").and_then(Value::as_bool),
+                uptime_s: body.get("uptime").and_then(Value::as_u64),
+                default: body
+                    .get("route")
+                    .and_then(Value::as_array)
+                    .map(|routes| routes.iter().any(is_default)),
+                body,
+            })
+        })
+        .collect()
+}
+
+/// Reads after which the interface uptime is too low, and reads in which it was down.
+fn breaks(track: &Track, wan: &str) -> (usize, usize) {
+    let uptime = |device| {
+        let link = dump(device).ok()?.into_iter().find(|l| l.name == wan)?;
+        link.uptime_s.filter(|_| link.up == Some(true))
+    };
+    let resets = track
+        .intervals()
+        .filter(|i| {
+            let ends = uptime(i.from.device).zip(uptime(i.to.device));
+            !i.rebooted
+                && ends.is_some_and(|(from, to)| {
+                    to.saturating_add(JITTER_S) < from.saturating_add(i.ms / 1000)
+                })
+        })
+        .count();
+    let mut listed = false;
+    let mut down = 0;
+    for links in track.shots.iter().filter_map(|s| dump(s.device).ok()) {
+        match links.iter().find(|l| l.name == wan) {
+            Some(link) => {
+                listed = true;
+                down += usize::from(link.up == Some(false));
+            }
+            None => down += usize::from(listed),
+        }
+    }
+    (resets, down)
+}
+
+/// Link losses of the interface in the log.
+fn losses(log: Option<&DeviceLog>, wan: &str) -> usize {
+    let events: Vec<Placed> = log
+        .map(DeviceLog::events)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| matches!(&p.event, Event::InterfaceLost { interface } if interface == wan))
+        .collect();
+    let mut times: Vec<u64> = events.iter().filter_map(|p| p.at_ms).collect();
+    times.sort_unstable();
+    let mut count = 0;
+    let mut before: Option<u64> = None;
+    for at in times {
+        if before.is_none_or(|b| at - b >= SAME_LOSS_MS) {
+            count += 1;
+        }
+        before = Some(at);
+    }
+    // Without a time, two lines cannot be told apart, so they show one loss at least.
+    count.max(usize::from(!events.is_empty()))
+}
+
+fn errors(link: &Link) -> impl Iterator<Item = String> {
+    let list = link.body.get("errors").and_then(Value::as_array);
+    list.into_iter().flatten().map(|error| {
+        let text = |name: &str| error.get(name).and_then(Value::as_str).unwrap_or("unknown");
+        format!("error: {} {}", text("subsystem"), text("code"))
+    })
+}
+
+/// The mwan3 status of each interface. `None` when mwan3 is not installed.
+fn mwan3(device: &DeviceSnapshot) -> Result<Option<&Value>, String> {
+    let source = Source::Mwan3Status;
+    match reply(device, &source) {
+        Ok(body) => match body.get("interfaces").filter(|i| i.is_object()) {
+            Some(interfaces) => Ok(Some(interfaces)),
+            None => Err(format!("{}: unexpected shape", source.name())),
+        },
+        Err(Missing::Absent) => Ok(None),
+        Err(Missing::Unknown(why)) => Err(why),
+    }
+}
+
+fn wan_health(
+    report: &mut Report,
+    device: &DeviceSnapshot,
+    track: &Track,
+    logs: &[DeviceLog],
+    now: u64,
+) {
+    let name = device.name.as_str();
+    let current = dump(device);
+    let mut wans: BTreeSet<String> = BTreeSet::new();
+    for shot in &track.shots {
+        let links = dump(shot.device).unwrap_or_default();
+        let routed = links.iter().filter(|l| l.default == Some(true));
+        wans.extend(routed.map(|l| l.name.to_string()));
+    }
+    match &current {
+        Err(why) => report.unknown(WAN, format!("{name}: {why}")),
+        Ok(_) if wans.is_empty() => {
+            report.unknown(WAN, format!("{name}: no interface had a default route"));
+        }
+        Ok(_) => {}
+    }
+    let tracked = if wans.is_empty() || device.connect_error.is_some() {
+        None
+    } else {
+        mwan3(device).unwrap_or_else(|why| {
+            report.unknown(WAN, format!("{name}: {why}"));
+            None
+        })
+    };
+    let mut found = false;
+    for wan in &wans {
+        let at = format!("{name} {wan}");
+        let mut down = false;
+        let mut evidence = Vec::new();
+        if let Ok(links) = &current {
+            match links.iter().find(|l| l.name == wan) {
+                None => {
+                    down = true;
+                    evidence.push("the interface is not listed now".to_string());
+                }
+                Some(link) => match (link.up, link.default) {
+                    (Some(false), _) => {
+                        down = true;
+                        evidence.push("netifd: the interface is not up".to_string());
+                        evidence.extend(errors(link));
+                    }
+                    (Some(true), Some(false)) => {
+                        down = true;
+                        evidence.push("up, but the default route is gone".to_string());
+                        evidence.extend(errors(link));
+                    }
+                    (Some(true), Some(true)) => {
+                        if link.uptime_s.is_none() {
+                            report.unknown(WAN, format!("{at}: the uptime is not reported"));
+                        }
+                    }
+                    _ => report.unknown(WAN, format!("{at}: the state is not reported")),
+                },
+            }
+        }
+        let (resets, reads_down) = breaks(track, wan);
+        let lost = losses(log_of(logs, name), wan);
+        let interruptions = lost.max(resets + reads_down);
+        if interruptions > 0 {
+            evidence.push(format!(
+                "{interruptions} interruptions; threshold: 1 to note, {INTERRUPTIONS_WARN} to warn"
+            ));
+            evidence.push(format!(
+                "{resets} uptime resets and {reads_down} reads down; {lost} link losses in the log"
+            ));
+            evidence.push(window("read", track.shots.iter().map(|s| s.at_ms)));
+        }
+        let mut offline = false;
+        if let Some(body) = tracked.and_then(|t| t.get(wan)) {
+            match body.get("status").and_then(Value::as_str) {
+                Some(status @ ("offline" | "error")) => {
+                    offline = true;
+                    evidence.push(format!("mwan3 status: {status}"));
+                }
+                Some(_) => {}
+                None => report.unknown(WAN, format!("{at}: mwan3 gives no status")),
+            }
+        }
+        if evidence.is_empty() {
+            continue;
+        }
+        found = true;
+        evidence.push("latency and loss are not measured".to_string());
+        let severity = if down || offline || interruptions >= INTERRUPTIONS_WARN {
+            Severity::Warn
+        } else {
+            Severity::Info
+        };
+        let what = if down {
+            "is down"
+        } else if interruptions > 0 {
+            "was interrupted"
+        } else {
+            "is not online for mwan3"
+        };
+        report.find(
+            WAN,
+            severity,
+            format!("{name}: the WAN interface {wan} {what}"),
+            evidence,
+            "Later reads with the interface up, with a default route and with no new \
+             interruption disprove this.",
+        );
+    }
+    if !found {
+        coverage(report, WAN, name, logs, now);
+    }
+}
+
+pub(super) fn run(
+    report: &mut Report,
+    snapshots: &[Snapshot],
+    tracks: &[Track],
+    logs: &[DeviceLog],
+) {
+    let newest = snapshots.last();
+    let now = newest.map_or(0, |s| s.taken_ms);
+    let devices = newest.map_or(&[][..], |s| &s.devices);
+    if devices.is_empty() {
+        let reason = match newest {
+            Some(_) => "the newest snapshot has no device",
+            None => "no snapshot is recorded",
+        };
+        for rule in [DFS, PING_PONG, WAN] {
+            report.unknown(rule, reason.to_string());
+        }
+        return;
+    }
+    let nodes: Vec<Node> = devices
+        .iter()
+        .map(|device| Node {
+            device,
+            radios: radio::radios(device),
+        })
+        .collect();
+    for node in &nodes {
+        dfs_radar(report, node, logs, now);
+    }
+    ping_pong(report, &nodes, logs, now);
+    let mut routers = devices.iter().filter(|d| d.role == "router").peekable();
+    if routers.peek().is_none() {
+        report.unknown(
+            WAN,
+            "no device with the role router is recorded".to_string(),
+        );
+    }
+    for device in routers {
+        if let Some(track) = tracks.iter().find(|t| t.name == device.name) {
+            wan_health(report, device, track, logs, now);
+        }
+    }
+}

@@ -3,6 +3,7 @@
 mod capacity;
 mod clients;
 mod coverage;
+mod events;
 mod governance;
 mod health;
 mod machine;
@@ -11,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
+use crate::events::DeviceLog;
 use crate::radio::{self, Radio};
 use crate::record::{DeviceSnapshot, FetchOutcome, Snapshot};
 use crate::registry::{self, Source};
@@ -25,6 +27,8 @@ const TRANSPORT: &str = "governance.collector_transport_failures";
 pub const WINDOW: usize = 100;
 /// The collector is judged by its newest runs and snapshots only.
 const COLLECTOR_WINDOW: usize = 50;
+/// How far back the logs are judged. Radar and roaming problems do not show each day.
+pub const EVENT_WINDOW_MS: u64 = 7 * 86_400_000;
 const MIN_RUNS: usize = 5;
 /// A share of failures at or above this is a finding.
 const FAILURE_PERCENT: usize = 10;
@@ -342,7 +346,12 @@ fn ap_count(nodes: &[Node]) -> usize {
         .count()
 }
 
-fn snapshot_rules(report: &mut Report, newest: Option<&Snapshot>, tracks: &[series::Track]) {
+fn snapshot_rules(
+    report: &mut Report,
+    newest: Option<&Snapshot>,
+    tracks: &[series::Track],
+    logs: &[DeviceLog],
+) {
     let devices = newest.map_or(&[][..], |s| &s.devices);
     if devices.is_empty() {
         let reason = match newest {
@@ -368,15 +377,16 @@ fn snapshot_rules(report: &mut Report, newest: Option<&Snapshot>, tracks: &[seri
             }
         }
     }
-    governance::run(report, &nodes);
+    governance::run(report, &nodes, logs);
     capacity::run(report, &nodes, tracks);
     coverage::run(report, &nodes);
     health::run(report, &nodes);
 }
 
-/// Runs all rules. `snapshots` and `runs` are oldest first.
+/// Runs all rules. `snapshots` and `runs` are oldest first. `logs` has the devices of the
+/// newest snapshot whose log was read.
 #[must_use]
-pub fn run(snapshots: &[Snapshot], runs: &[RunRecord]) -> Report {
+pub fn run(snapshots: &[Snapshot], runs: &[RunRecord], logs: &[DeviceLog]) -> Report {
     let recent = &snapshots[snapshots.len().saturating_sub(WINDOW)..];
     let collected = &snapshots[snapshots.len().saturating_sub(COLLECTOR_WINDOW)..];
     let runs = &runs[runs.len().saturating_sub(COLLECTOR_WINDOW)..];
@@ -393,8 +403,13 @@ pub fn run(snapshots: &[Snapshot], runs: &[RunRecord]) -> Report {
     }
     report.denied(collected);
     let tracks = series::tracks(recent);
-    snapshot_rules(&mut report, recent.last(), &tracks);
+    let since = recent
+        .last()
+        .map_or(0, |s| s.taken_ms.saturating_sub(EVENT_WINDOW_MS));
+    let logs = events::recent(logs, since);
+    snapshot_rules(&mut report, recent.last(), &tracks, &logs);
     clients::run(&mut report, &tracks);
     machine::run(&mut report, &tracks);
+    events::run(&mut report, recent, &tracks, &logs);
     report
 }

@@ -396,6 +396,14 @@ fn merge(old: Option<&DeviceSnapshot>, new: &DeviceSnapshot, taken_ms: u64) -> D
     merged
 }
 
+/// `sent_ms` of the record that gave the newer value of `change`.
+#[must_use]
+pub fn sent_ms(new: &Snapshot, change: &Change) -> Option<u64> {
+    let device = new.devices.iter().find(|d| d.name == change.device)?;
+    let source = source_name(&change.package);
+    device.records.iter().find(|r| r.source == source)?.sent_ms
+}
+
 /// When the older value of `change` was read, if `last` is a result of `carry`.
 #[must_use]
 pub fn read_ms(last: &Snapshot, new: &Snapshot, change: &Change) -> Option<u64> {

@@ -6,15 +6,16 @@ use std::fmt::Write as _;
 use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::Value;
-use wrtscope::diff::{Change, WHOLE_PACKAGE, diff};
+use wrtscope::diff::{Change, WHOLE_PACKAGE, diff, sent_ms};
+use wrtscope::events::{DeviceLog, NO_LOGIN_LIMITS, Origin, origin};
 use wrtscope::record::Snapshot;
 use wrtscope::store::SnapshotRef;
 use wrtscope::terminal::sanitize;
 use wrtscope::types::{Mac, utc, utc_midnight};
 
-use super::{CLEAN, CONTENT, Ctx, json};
+use super::{CLEAN, CONTENT, Ctx, json, logs};
 
-const DAY_MS: u64 = 86_400_000;
+pub(super) const DAY_MS: u64 = 86_400_000;
 
 /// `YYYY-MM-DD` or `YYYY-MM-DDThh:mm:ssZ`, as the last ms that it names.
 fn absolute(text: &str) -> Option<u64> {
@@ -135,15 +136,55 @@ fn line(change: &Change) -> String {
     }
 }
 
-/// The changes under one heading for each device.
-pub(super) fn write_changes(out: &mut String, changes: &[Change]) -> Result<()> {
-    let mut device = None;
-    for change in changes {
-        if device != Some(&change.device) {
-            writeln!(out, "{}:", sanitize(&change.device))?;
-            device = Some(&change.device);
+/// A change with what the log says about who could have made it.
+#[derive(Serialize)]
+pub(super) struct Labeled {
+    #[serde(flatten)]
+    change: Change,
+    origin: Origin,
+}
+
+impl Labeled {
+    /// `from` is when the older value was read. `new` has the newer value.
+    pub(super) fn new(change: Change, log: Option<&DeviceLog>, from: u64, new: &Snapshot) -> Self {
+        let to = sent_ms(new, &change).unwrap_or(new.taken_ms);
+        Self {
+            origin: origin(log, from, to),
+            change,
         }
-        writeln!(out, "  {}", sanitize(&scrub(&line(change))))?;
+    }
+}
+
+/// The changes under one heading for each device. Changes with the same label are together,
+/// with the label after them.
+pub(super) fn write_changes(out: &mut String, changes: &[Labeled]) -> Result<()> {
+    for block in changes.chunk_by(|a, b| a.change.device == b.change.device) {
+        if let Some(first) = block.first() {
+            writeln!(out, "{}:", sanitize(&first.change.device))?;
+        }
+        let mut origins: Vec<&Origin> = Vec::new();
+        for labeled in block {
+            if !origins.contains(&&labeled.origin) {
+                origins.push(&labeled.origin);
+            }
+        }
+        for origin in origins {
+            for labeled in block.iter().filter(|l| l.origin == *origin) {
+                writeln!(out, "  {}", sanitize(&scrub(&line(&labeled.change))))?;
+            }
+            writeln!(out, "    {}", sanitize(&scrub(&origin.to_string())))?;
+        }
+    }
+    Ok(())
+}
+
+/// The limits of `NO LOGIN SEEN`, if that label is in `changes`.
+pub(super) fn write_limits<'a>(
+    out: &mut String,
+    mut changes: impl Iterator<Item = &'a Labeled>,
+) -> Result<()> {
+    if changes.any(|l| l.origin == Origin::NoLoginSeen) {
+        write_note(out, NO_LOGIN_LIMITS)?;
     }
     Ok(())
 }
@@ -157,7 +198,7 @@ pub(super) fn write_note(out: &mut String, note: &str) -> Result<()> {
 struct Output {
     from: String,
     to: String,
-    changes: Vec<Change>,
+    changes: Vec<Labeled>,
     notes: Vec<String>,
 }
 
@@ -214,26 +255,40 @@ pub(super) fn run(
     let mut result = diff(&old, &new);
     result.notes.extend(note);
     let changed = !result.changes.is_empty();
+    let logs = if changed {
+        logs(&store, &new, old.taken_ms.saturating_sub(DAY_MS))?
+    } else {
+        Vec::new()
+    };
+    let changes: Vec<Labeled> = result
+        .changes
+        .into_iter()
+        .map(|change| {
+            let log = logs.iter().find(|l| l.name == change.device);
+            Labeled::new(change, log, old.taken_ms, &new)
+        })
+        .collect();
     if as_json {
         json(
             out,
             &Output {
                 from: utc(old.taken_ms),
                 to: utc(new.taken_ms),
-                changes: result.changes,
+                changes,
                 notes: result.notes,
             },
         )?;
     } else {
         writeln!(out, "older snapshot: {}", utc(old.taken_ms))?;
         writeln!(out, "newer snapshot: {}", utc(new.taken_ms))?;
-        write_changes(out, &result.changes)?;
+        write_changes(out, &changes)?;
         if !changed {
             writeln!(out, "no changes")?;
         }
         for note in &result.notes {
             write_note(out, note)?;
         }
+        write_limits(out, changes.iter())?;
     }
     Ok(if changed { CONTENT } else { CLEAN })
 }

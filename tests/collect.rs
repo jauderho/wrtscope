@@ -5,7 +5,7 @@ mod t {
     use std::collections::HashMap;
 
     use serde_json::{Value, json};
-    use wrtscope::collect::{collect_device, collect_site};
+    use wrtscope::collect::{EventRead, collect_device, collect_site, read_events};
     use wrtscope::fingerprint::Fingerprinter;
     use wrtscope::inventory::{Device, Role};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord};
@@ -108,6 +108,87 @@ mod t {
         );
         assert_eq!(out.responses.len(), 1);
         assert_eq!(out.role, "ap");
+    }
+
+    fn log_reply() -> Fake {
+        let row = |id: u64, msg: &str| json!({"id": id, "priority": 30, "source": 1, "time": SENT_MS - 1000, "msg": msg});
+        Fake::default()
+            .ok(
+                &Source::SystemInfo,
+                json!({"uptime": 600, "localtime": SENT_MS / 1000}),
+            )
+            .ok(
+                &Source::DeviceStatus,
+                json!({"br-lan": {"macaddr": "02:00:00:00:00:AA"}}),
+            )
+            .ok(
+                &Source::Log,
+                json!({"log": [row(4, "a: b"), row(5, "app: password=hunter2")]}),
+            )
+    }
+
+    fn events(fake: Fake) -> EventRead {
+        read_events(&device("ap"), || Ok(fake), &secrets())
+    }
+
+    #[test]
+    fn a_log_read_has_its_clocks_and_no_secret() {
+        let (id, read) = events(log_reply()).result.expect("read");
+        assert_eq!(id.as_str(), "02:00:00:00:00:aa");
+        assert_eq!(read.read_ms, SENT_MS);
+        assert_eq!(read.boot_ms, Some(SENT_MS - 600_000));
+        // The clock of the device is read in the middle of the call.
+        assert_eq!(read.skew_ms, Some(-500));
+        assert_eq!(read.entries[0].at_ms, Some(SENT_MS - 500));
+        assert!(read.entries[1].msg.starts_with("app: password=hmac:"));
+        assert!(!format!("{read:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_used_says_why() {
+        let failed = FetchOutcome::Failed {
+            reason: "timed out".to_string(),
+        };
+        for (fake, why) in [
+            (
+                log_reply().outcome(&Source::Log, FetchOutcome::Denied),
+                "log.read: refused by the ACL",
+            ),
+            (
+                log_reply().outcome(&Source::Log, FetchOutcome::Absent),
+                "log.read is absent",
+            ),
+            (
+                log_reply().outcome(&Source::Log, failed.clone()),
+                "timed out",
+            ),
+            (
+                log_reply().ok(&Source::Log, json!({"log": 1})),
+                "log.read: unexpected shape",
+            ),
+            (
+                log_reply().outcome(&Source::DeviceStatus, failed.clone()),
+                "the MAC address of the device is not known",
+            ),
+        ] {
+            let read = events(fake);
+            assert!(read.connected);
+            let error = read.result.expect_err(why);
+            assert!(error.contains(why), "{error}");
+        }
+        // Without the clock the text is still used, but it has no place in time.
+        let (_, read) = events(log_reply().outcome(&Source::SystemInfo, failed))
+            .result
+            .expect("read");
+        assert_eq!((read.boot_ms, read.skew_ms), (None, None));
+        assert_eq!(read.entries[0].at_ms, None);
+
+        let down = read_events(
+            &device("ap"),
+            || Err::<Fake, _>(ConnectError::Unreachable("refused".to_string())),
+            &secrets(),
+        );
+        assert!(!down.connected && down.result.is_err());
     }
 
     #[test]
