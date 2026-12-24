@@ -223,7 +223,8 @@ Words used below:
 - Info: one or more strong transmitters of others. Also the most when an own BSSID is not known.
 - Warn: also a measured median of 40% or more air time used by others on this channel. An upper
   bound does not count.
-- INDET: no scan, an empty scan, a row that cannot be read, a radio with a client or mesh
+- INDET: no scan, a scan from before the site moved (the Wi-Fi uplink is another AP of others
+  now), an empty scan, a row that cannot be read, a radio with a client or mesh
   interface, not on air, or with unknown frequencies.
 - Causes: networks of neighbors near the AP, wide channels.
 - Next: `wrtscope propose`, which names a better channel only when it has the proof.

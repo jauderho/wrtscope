@@ -321,7 +321,7 @@ fn one(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Proposal
         .collect();
     let (scanned_ms, rows) = scan(input.snapshots, device, &names)
         .filter(|(at, _)| input.newest.taken_ms.saturating_sub(*at) <= MAX_SCAN_AGE_MS)
-        .ok_or("no scan of the last 24 hours is recorded: ask the owner, then run `wrtscope collect --neighbors`")?;
+        .ok_or("no scan of the last 24 hours at this place is recorded: ask the owner, then run `wrtscope collect --neighbors`")?;
     let mut heard = transmitters(
         rows.iter()
             .filter_map(neighbor)

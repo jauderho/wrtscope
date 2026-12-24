@@ -175,7 +175,7 @@ pub(super) fn run(report: &mut Report, nodes: &[Node], tracks: &[Track], recent:
             report.unknown(
                 STRONG,
                 format!(
-                    "{device} {}: no scan of the last 24 hours: ask the owner, then run \
+                    "{device} {}: no scan of the last 24 hours at this place: ask the owner, then run \
                      `wrtscope collect --neighbors`",
                     unscanned.join(", ")
                 ),

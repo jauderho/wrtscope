@@ -322,7 +322,7 @@ mod t {
         assert_eq!(
             unknown(&report),
             [
-                "ap-1 radio0: no scan of the last 24 hours: ask the owner, then run \
+                "ap-1 radio0: no scan of the last 24 hours at this place: ask the owner, then run \
               `wrtscope collect --neighbors`"
             ]
         );
@@ -699,5 +699,56 @@ mod t {
         assert_eq!(overlap(&site), Some(UNKNOWN.to_string()));
         site[0].devices.truncate(1);
         assert_eq!(overlap(&site), Some(UNKNOWN.to_string()));
+    }
+
+    /// A second radio of the first AP is a client of the network `bssid` in read `at`.
+    fn uplink(site: &mut [Snapshot], at: usize, bssid: &str) {
+        let device = &mut site[at].devices[0];
+        let mut wireless = status("ap");
+        wireless["radio1"] = json!({"interfaces": [{"ifname": "s0", "config": {"mode": "sta"}}]});
+        put(device, STATUS, wireless);
+        put(device, "iwinfo.info:s0", json!({ "bssid": bssid }));
+    }
+
+    #[test]
+    fn a_scan_from_before_the_site_moved_does_not_count() {
+        // A strong neighbor in the first of two reads.
+        let site = |first: Option<&str>, then: Option<&str>| {
+            let mut site = site_of(2, 2, 0);
+            scan(&mut site, 0, vec![row(0x31, 5180, -50)]);
+            for (at, bssid) in [first, then].into_iter().enumerate() {
+                if let Some(bssid) = bssid {
+                    uplink(&mut site, at, bssid);
+                }
+            }
+            let report = check(&site);
+            let of_radio0 = |r: &&&str| r.starts_with("ap-1 radio0") && r.contains("at this place");
+            (
+                found(&report).len(),
+                unknown(&report).iter().filter(of_radio0).count(),
+            )
+        };
+        let (camp, next) = (mac(0x51), mac(0x52));
+        assert_eq!(site(Some(&camp), Some(&next)), (0, 1));
+        // The same place, or nothing that shows a move.
+        for (first, then) in [
+            (Some(camp.as_str()), Some(camp.as_str())),
+            (None, Some(next.as_str())),
+            (Some(camp.as_str()), None),
+            (Some(camp.as_str()), Some("00:00:00:00:00:00")),
+            (None, None),
+        ] {
+            assert_eq!(site(first, then), (1, 0), "{first:?} {then:?}");
+        }
+        // The client went to another AP of ours.
+        assert_eq!(site(Some(&mac(0x12)), Some(&camp)), (1, 0));
+        assert_eq!(site(Some(&camp), Some(&mac(0x12))), (1, 0));
+    }
+
+    #[test]
+    fn the_ap_that_our_client_uses_is_not_ours() {
+        let mut site = one(vec![row(0x51, 5180, -50)]);
+        uplink(&mut site, 0, &mac(0x51));
+        assert_eq!(found(&check(&site)).len(), 1);
     }
 }

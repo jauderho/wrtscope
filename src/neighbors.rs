@@ -117,7 +117,35 @@ fn same_device(a: &DeviceSnapshot, b: &DeviceSnapshot) -> bool {
     a.id == b.id && (a.id.is_some() || a.name == b.name)
 }
 
-/// The newest scan by one of the interfaces of a radio, and its time.
+/// The BSSIDs of the networks of others that our client interfaces use.
+fn uplinks(snapshot: &Snapshot, own: &HashSet<Mac>) -> HashSet<Mac> {
+    let mut found = HashSet::new();
+    for device in &snapshot.devices {
+        let names = radios(device)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|r| r.ifaces)
+            .filter(|i| i.mode == "sta")
+            .filter_map(|i| i.ifname);
+        found.extend(names.filter_map(|name| bssid(device, &name)));
+    }
+    found.retain(|mac| !own.contains(mac) && mac.as_str() != "00:00:00:00:00:00");
+    found
+}
+
+/// The site has moved since `then`: its uplink over Wi-Fi is another AP of others. With no such
+/// uplink in one of the two snapshots, this cannot be seen.
+fn moved(snapshots: &[Snapshot], then: &Snapshot) -> bool {
+    let Some(newest) = snapshots.last().filter(|s| s.taken_ms != then.taken_ms) else {
+        return false;
+    };
+    let own = own_bssids(snapshots);
+    let (before, now) = (uplinks(then, &own), uplinks(newest, &own));
+    !before.is_empty() && !now.is_empty() && before.is_disjoint(&now)
+}
+
+/// The newest scan by one of the interfaces of a radio, and its time. Not one from before the
+/// site moved: the networks there are others.
 pub(crate) fn scan<'a>(
     snapshots: &'a [Snapshot],
     device: &DeviceSnapshot,
@@ -132,13 +160,14 @@ fn scan_in<'a>(
     device: &DeviceSnapshot,
     names: &[IfName],
 ) -> Option<(&'a Snapshot, &'a Vec<Value>)> {
-    snapshots.iter().rev().find_map(|snapshot| {
+    let found = snapshots.iter().rev().find_map(|snapshot| {
         let then = snapshot.devices.iter().find(|d| same_device(d, device))?;
         names.iter().find_map(|name| {
             let body = reply(then, &Source::IwinfoScan(name.clone())).ok()?;
             Some((snapshot, body.get("results")?.as_array()?))
         })
-    })
+    });
+    found.filter(|(snapshot, _)| !moved(snapshots, snapshot))
 }
 
 /// How well two of our own radios hear each other.
@@ -248,7 +277,7 @@ pub(crate) fn bssid(device: &DeviceSnapshot, name: &IfName) -> Option<Mac> {
 }
 
 /// BSSIDs of our own interfaces. Older snapshots count, because the newest one can have only
-/// some of the devices.
+/// some of the devices. The BSSID of a client interface is that of the AP it uses.
 pub(crate) fn own_bssids(snapshots: &[Snapshot]) -> HashSet<Mac> {
     snapshots
         .iter()
@@ -258,6 +287,7 @@ pub(crate) fn own_bssids(snapshots: &[Snapshot]) -> HashSet<Mac> {
                 .unwrap_or_default()
                 .into_iter()
                 .flat_map(|r| r.ifaces)
+                .filter(|i| i.mode != "sta")
                 .filter_map(|i| i.ifname)
                 .filter_map(|name| bssid(d, &name))
         })
