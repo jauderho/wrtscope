@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use wrtscope::action;
-use wrtscope::registry;
+use wrtscope::registry::{self, Target};
 use wrtscope::terminal::sanitize;
 
 use super::{CLEAN, Ctx};
@@ -26,6 +26,9 @@ pub(super) enum ConfigCommand {
         /// Also permit the scan of `collect --neighbors`
         #[arg(long)]
         neighbors: bool,
+        /// Also permit the ping of this address, as set by `ping` in the config
+        #[arg(long, value_name = "IPv4", conflicts_with = "apply")]
+        ping: Option<Target>,
         /// Print the separate login that can write, for `apply` and `undo`
         #[arg(long, conflicts_with = "neighbors")]
         apply: bool,
@@ -38,6 +41,9 @@ const STARTER: &str = r#"# wrtscope config. Passwords do not go here: set WRTSCO
 site = "home"
 # data_dir = "/path"        # default: $XDG_DATA_HOME/wrtscope or ~/.local/share/wrtscope
 # timeout_s = 10            # 1 to 120
+
+# A router can ping one address at each collect, to measure latency and loss. Add to its block
+# ping = "192.0.2.1"        and install the ACL from `wrtscope config acl --ping <that address>`.
 
 # Add one block for each device.
 # [[device]]
@@ -120,9 +126,12 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, command: &ConfigCommand) -> Resul
             }
         }
         ConfigCommand::Acl {
-            json, neighbors, ..
+            json,
+            neighbors,
+            ping,
+            ..
         } => {
-            let acl = registry::acl(*neighbors);
+            let acl = registry::acl(*neighbors, *ping);
             writeln!(out, "{}", serde_json::to_string_pretty(&acl)?)?;
             if !json {
                 write!(out, "\n{LOGIN_STEPS}")?;

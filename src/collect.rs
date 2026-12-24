@@ -224,6 +224,11 @@ pub fn collect_device<F: Fetcher>(
             fetch_into(&mut out, &fetcher, &source, secrets);
         }
     }
+    if let Some(target) = device.ping {
+        let source = Source::Ping(target);
+        out.planned.push(source.name());
+        fetch_into(&mut out, &fetcher, &source, secrets);
+    }
     // Last, and one radio after the other: a scan disturbs the radio that does it.
     if neighbors {
         let _turn = SCAN.lock().unwrap_or_else(PoisonError::into_inner);

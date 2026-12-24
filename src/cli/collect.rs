@@ -64,6 +64,7 @@ fn dryrun_text(out: &mut String, devices: &[Device], what: What) -> Result<()> {
         if what.snapshot {
             let mut plan = registry::device_plan();
             plan.extend(registry::interface_plan(&placeholder));
+            plan.extend(device.ping.map(registry::Source::Ping));
             let scan = what.neighbors.then(|| placeholder.clone());
             plan.extend(scan.map(registry::Source::IwinfoScan));
             plans.push(plan);
@@ -116,11 +117,11 @@ impl DeviceLine {
     }
 }
 
-fn scan_refused(device: &DeviceSnapshot) -> bool {
+fn refused(device: &DeviceSnapshot, prefix: &str) -> bool {
     device
         .records
         .iter()
-        .any(|r| r.outcome == FetchOutcome::Denied && r.source.starts_with("iwinfo.scan:"))
+        .any(|r| r.outcome == FetchOutcome::Denied && r.source.starts_with(prefix))
 }
 
 /// What a read of the log of one device gave.
@@ -301,9 +302,19 @@ fn record(
             &secrets,
             what.neighbors,
         );
-        if snapshot.devices.iter().any(scan_refused) {
+        if snapshot.devices.iter().any(|d| refused(d, "iwinfo.scan:")) {
             warn(
                 "warning: a scan was refused: `wrtscope config acl --neighbors` prints the ACL \
+                 that permits it",
+            );
+        }
+        if snapshot
+            .devices
+            .iter()
+            .any(|d| refused(d, "file.exec:ping "))
+        {
+            warn(
+                "warning: a ping was refused: `wrtscope config acl --ping <IPv4>` prints the ACL \
                  that permits it",
             );
         }

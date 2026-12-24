@@ -15,6 +15,7 @@ pub mod inventory;
 pub mod ledger;
 pub mod metrics;
 mod neighbors;
+pub mod ping;
 pub mod ports;
 pub mod propose;
 pub mod radio;

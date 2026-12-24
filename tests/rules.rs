@@ -1213,6 +1213,7 @@ mod t {
                 tls: TlsPolicy::Verify,
                 uplink_port: None,
                 apply_username: None,
+                ping: None,
             };
             let secrets = Fingerprinter::from_key([1; 32]);
             collect_device(&device, || Ok(Recorded { tag }), &secrets, false)

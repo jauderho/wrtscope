@@ -311,7 +311,7 @@ mod t {
         let at = plan.iter().position(|s| *s == Source::Mwan3Status);
         assert_eq!(at.and_then(|i| plan.get(i + 1)), Some(&Source::PoeInfo));
         for neighbors in [false, true] {
-            let acl = registry::acl(neighbors);
+            let acl = registry::acl(neighbors, None);
             let ubus = &acl["wrtscope"]["read"]["ubus"];
             assert_eq!(ubus["poe"], json!(["info"]));
             let text = ubus.to_string();

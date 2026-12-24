@@ -10,6 +10,8 @@ Exit codes: `0` nothing to report, `1` the output has content, `2` could not run
 
 `config path` prints the config file, `config init` writes a starter file, and `config acl`
 prints the read-only login and the ACL that a person installs on each device.
+`config acl --ping <IPv4>` also permits one exact `ping` command, for a router that has
+`ping = "<IPv4>"` in the config. Each collect then sends 5 pings from that router.
 
 ```console
 $ wrtscope config path --config example/config.toml

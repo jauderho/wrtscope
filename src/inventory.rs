@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::registry::Target;
 use crate::transport::{DeviceAccess, TlsPolicy, parse_base_url};
 use crate::types::Site;
 
@@ -46,6 +47,8 @@ pub struct Device {
     pub uplink_port: Option<String>,
     /// User name of the login that can write. `None`: wrtscope never changes this device.
     pub apply_username: Option<String>,
+    /// What this router pings at each collect. `None`: it sends no ping.
+    pub ping: Option<Target>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +109,7 @@ struct RawDevice {
     tls_pin: Option<String>,
     changes: Option<String>,
     apply_username: Option<String>,
+    ping: Option<String>,
     #[serde(default)]
     tls_insecure: bool,
     #[serde(default)]
@@ -273,6 +277,13 @@ fn device(raw: RawDevice) -> Result<Device, String> {
         }
         _ => return Err("changes must be never or ask".to_string()),
     };
+    let ping = match raw.ping {
+        Some(_) if role != Role::Router => {
+            return Err("ping is only for the role router".to_string());
+        }
+        Some(text) => Some(text.parse().map_err(|e| format!("ping {e}"))?),
+        None => None,
+    };
     Ok(Device {
         name: raw.name,
         url,
@@ -281,6 +292,7 @@ fn device(raw: RawDevice) -> Result<Device, String> {
         tls,
         uplink_port: raw.uplink_port,
         apply_username,
+        ping,
     })
 }
 

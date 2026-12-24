@@ -464,17 +464,20 @@ Words used below:
 
 ## wan.health_degraded
 
-- Looks at: devices with the role `router`: interfaces that had a default route in a
-  snapshot, their state and uptime, link losses in the log, and `mwan3` status.
+- Looks at: devices with the role `router`: interfaces that had a default route, their state
+  and uptime, link losses in the log, `mwan3` status, and the opt-in `ping` of the config.
 - Info: one interruption.
 - Warn: down now, default route gone, `mwan3` says offline or error, or 2 or more
-  interruptions. Latency and loss are not measured.
+  interruptions. Ping: average 50 ms or more in each of the 3 newest reads with a time or
+  100 ms or more in the newest, or 3 or more packets lost in 12 reads.
 - INDET: no router, no default route, state or uptime not reported, or a log complete for
-  less than 90% with no finding.
-- Causes: provider outage, modem, cable, DHCP or PPPoE renewal, a router restart.
-- Next: `wrtscope events --since 7d`, `wrtscope series ports`, `wrtscope diff`.
+  less than 90% with no finding. Latency and loss: no `ping` set, refused or not readable.
+- Causes: provider outage, modem, cable, DHCP or PPPoE renewal, a router restart, a full
+  uplink, or a target that drops or delays pings.
+- Next: `wrtscope events --since 7d`, `wrtscope series ports`, `wrtscope config acl --ping`.
 - A person can: check the modem and the cable, then the provider.
 - Wrong if: later reads show the interface up with a default route and no new interruption.
+  Ping: 3 later reads below 50 ms and fewer than 3 lost packets in 12 reads.
 
 ## store
 

@@ -399,7 +399,7 @@ fn grants(acls: Value) -> Vec<String> {
 
 #[test]
 fn own_acl_and_session_functions_are_read_only() {
-    let mut ubus = wrtscope::registry::acl(true)["wrtscope"]["read"]["ubus"].clone();
+    let mut ubus = wrtscope::registry::acl(true, None)["wrtscope"]["read"]["ubus"].clone();
     ubus["session"] = json!(["access", "destroy", "login", "get", "list"]);
     ubus["hostapd.phy0-ap0"] = json!(["get_status", "get_clients"]);
     assert!(

@@ -62,6 +62,7 @@ mod t {
             tls: TlsPolicy::Verify,
             uplink_port: None,
             apply_username: None,
+            ping: None,
         }
     }
 

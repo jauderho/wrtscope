@@ -328,8 +328,8 @@ impl Report {
             Severity::Info,
             summary,
             evidence,
-            "A snapshot after the ACL from `wrtscope config acl` is installed, with none of \
-             these refused, disproves this.",
+            "A snapshot after the ACL from `wrtscope config acl` is installed (with --neighbors \
+             or --ping if you use them), with none of these refused, disproves this.",
         );
     }
 }

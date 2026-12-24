@@ -1,6 +1,9 @@
 //! The closed list of read calls that wrtscope can send. Nothing else can be expressed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::Ipv4Addr;
+use std::str::FromStr;
 
 use serde_json::{Map, Value, json};
 
@@ -102,6 +105,63 @@ impl NetPort {
     }
 }
 
+/// The address that a router pings. `new` is the only way to make one, so no other text can
+/// reach the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Target(Ipv4Addr);
+
+const PING: &str = "/bin/ping";
+/// Five packets, two seconds for each reply, only the statistics.
+const PING_OPTIONS: [&str; 5] = ["-c", "5", "-W", "2", "-q"];
+const PING_SOURCE: &str = "file.exec:ping ";
+
+impl Target {
+    /// `None` for an address that is unspecified, broadcast, multicast or loopback.
+    #[must_use]
+    pub fn new(address: Ipv4Addr) -> Option<Self> {
+        let refused = address.is_unspecified()
+            || address.is_broadcast()
+            || address.is_multicast()
+            || address.is_loopback();
+        (!refused).then_some(Self(address))
+    }
+
+    /// The whole command line, which rpcd compares with the ACL.
+    fn command(self) -> String {
+        format!("{PING} {} {self}", PING_OPTIONS.join(" "))
+    }
+
+    /// The target in the name of a ping source.
+    #[must_use]
+    pub fn of_source(name: &str) -> Option<Self> {
+        name.strip_prefix(PING_SOURCE)?.parse().ok()
+    }
+}
+
+impl FromStr for Target {
+    type Err = &'static str;
+
+    /// The text of the error never quotes the value.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let address = text.parse().map_err(|_| "must be an IPv4 address")?;
+        Self::new(address)
+            .ok_or("must not be an unspecified, broadcast, multicast or loopback address")
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// `text` is exactly the command line of the ping of one target.
+pub(crate) fn is_ping_command(text: &str) -> bool {
+    text.rsplit_once(' ')
+        .and_then(|(_, address)| address.parse::<Target>().ok())
+        .is_some_and(|target| target.command() == text)
+}
+
 /// Exact file paths that are read. No path is ever built from input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProcFile {
@@ -185,6 +245,8 @@ pub enum Source {
     Mwan3Status,
     /// The PoE state of `realtek-poe`.
     PoeInfo,
+    /// Five pings from the device. It sends traffic, so this is in no plan.
+    Ping(Target),
     /// The whole log buffer. Not part of a snapshot.
     Log,
     IwinfoInfo(IfName),
@@ -229,6 +291,15 @@ impl Source {
             Self::UsteerClients => ("usteer".into(), "get_clients", json!({})),
             Self::Mwan3Status => ("mwan3".into(), "status", json!({ "section": "interfaces" })),
             Self::PoeInfo => ("poe".into(), "info", json!({})),
+            Self::Ping(target) => {
+                let mut params: Vec<String> = PING_OPTIONS.map(String::from).into();
+                params.push(target.to_string());
+                (
+                    "file".into(),
+                    "exec",
+                    json!({ "command": PING, "params": params }),
+                )
+            }
             // Without `stream: false` the reply is a file descriptor, not data.
             Self::Log => (
                 "log".into(),
@@ -258,6 +329,7 @@ impl Source {
         match self {
             Self::Uci(p) => format!("uci.{}", p.config()),
             Self::File(f) => format!("file:{}", f.path()),
+            Self::Ping(target) => format!("{PING_SOURCE}{target}"),
             Self::IwinfoInfo(i)
             | Self::IwinfoAssoc(i)
             | Self::IwinfoSurvey(i)
@@ -341,9 +413,9 @@ pub fn interface_plan(ifname: &IfName) -> Vec<Source> {
 
 /// Contents of `/usr/share/rpcd/acl.d/wrtscope.json`, built from the sources above. It has
 /// one `wrtscope` group with a `read` part and no `write` part. `neighbors` also permits
-/// the scan of `collect --neighbors`.
+/// the scan of `collect --neighbors`. `ping` also permits the one ping command of that target.
 #[must_use]
-pub fn acl(neighbors: bool) -> Value {
+pub fn acl(neighbors: bool, ping: Option<Target>) -> Value {
     let mut plan = device_plan();
     plan.extend(event_plan());
     // Stands for every interface: its hostapd object becomes `hostapd.*` below.
@@ -372,6 +444,10 @@ pub fn acl(neighbors: bool) -> Value {
             _ => {}
         }
         ubus.entry(call.object).or_default().insert(call.method);
+    }
+    if let Some(target) = ping {
+        file.insert(target.command(), json!(["exec"]));
+        ubus.entry("file".into()).or_default().insert("exec");
     }
 
     json!({
@@ -432,7 +508,7 @@ mod tests {
     }
 
     fn check_acl(neighbors: bool) {
-        let acl = acl(neighbors);
+        let acl = acl(neighbors, None);
         assert_eq!(acl.as_object().map(Map::len), Some(1));
         let group = &acl["wrtscope"];
         assert!(group.get("write").is_none());
@@ -483,6 +559,23 @@ mod tests {
     }
 
     #[test]
+    fn a_ping_adds_exactly_one_exec_entry() {
+        let target: Target = "192.0.2.1".parse().expect("target");
+        for neighbors in [false, true] {
+            let (mut with, without) = (acl(neighbors, Some(target)), acl(neighbors, None));
+            let read = &mut with["wrtscope"]["read"];
+            let entry = read["file"]
+                .as_object_mut()
+                .and_then(|f| f.remove("/bin/ping -c 5 -W 2 -q 192.0.2.1"));
+            assert_eq!(entry, Some(json!(["exec"])));
+            assert_eq!(read["ubus"]["file"], json!(["exec", "read"]));
+            read["ubus"]["file"] = json!(["read"]);
+            // Nothing else differs, so no other entry can execute.
+            assert_eq!(with.to_string(), without.to_string());
+        }
+    }
+
+    #[test]
     fn link_targets() {
         for (file, target) in [
             (ProcFile::Stat, None),
@@ -524,7 +617,7 @@ mod tests {
             "sendframe",
             "manage",
         ];
-        let both = [acl(false), acl(true)];
+        let both = [acl(false, None), acl(true, None)];
         for (_, methods) in both
             .iter()
             .filter_map(|a| a["wrtscope"]["read"]["ubus"].as_object())

@@ -37,6 +37,8 @@ const SESSION_SECONDS: u32 = 300;
 const DROP_TIMEOUT: Duration = Duration::from_secs(2);
 /// A scan takes some seconds, so a shorter limit is not applied to it.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Five pings without a reply take some seconds.
+const PING_TIMEOUT: Duration = Duration::from_secs(20);
 const PIN_MISMATCH: &str = "pin mismatch, device certificate SHA-256 is ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,6 +237,7 @@ impl Drop for Session {
 fn request_timeout(source: &Source, configured: Duration) -> Duration {
     match source {
         Source::IwinfoScan(_) => configured.max(SCAN_TIMEOUT),
+        Source::Ping(_) => configured.max(PING_TIMEOUT),
         _ => configured,
     }
 }
@@ -499,7 +502,7 @@ fn read_allow_list() -> BTreeSet<(String, String)> {
     let mut allowed: BTreeSet<(String, String)> = ["access", "destroy", "login", "get", "list"]
         .map(|f| ("session".into(), f.into()))
         .into();
-    let acl = registry::acl(true);
+    let acl = registry::acl(true, None);
     for (object, methods) in acl["wrtscope"]["read"]["ubus"]
         .as_object()
         .into_iter()
@@ -537,12 +540,24 @@ fn is_read(
     }
 }
 
+/// The login may execute the ping command of at least one target.
+fn may_ping(scopes: &Map<String, Value>) -> bool {
+    let files = scopes.get("file").and_then(Value::as_object);
+    files.into_iter().flatten().any(|(object, functions)| {
+        registry::is_ping_command(object)
+            && functions
+                .as_array()
+                .is_some_and(|list| list.iter().any(|f| f == "exec"))
+    })
+}
+
 /// Fails closed: whatever is not understood is reported as a write.
 fn find_write_grants(acls: Option<&Value>) -> Vec<String> {
     let Some(scopes) = acls.and_then(Value::as_object) else {
         return vec!["acls * unreadable".into()];
     };
     let allowed = read_allow_list();
+    let may_ping = may_ping(scopes);
     let mut writes = BTreeSet::new();
     for (scope, objects) in scopes {
         let Some(objects) = objects.as_object() else {
@@ -559,7 +574,15 @@ fn find_write_grants(acls: Option<&Value>) -> Vec<String> {
                     writes.insert(format!("{scope} {object} unreadable"));
                     continue;
                 };
-                if !is_read(&allowed, scope, object, function) {
+                // The only commands that a read-only login may execute. `file exec` alone
+                // does not say which ones, so it needs the command in the scope `file`.
+                let ping = function == "exec"
+                    && match scope.as_str() {
+                        "ubus" => object == "file" && may_ping,
+                        "file" => registry::is_ping_command(object),
+                        _ => false,
+                    };
+                if !ping && !is_read(&allowed, scope, object, function) {
                     writes.insert(format!("{scope} {object} {function}"));
                 }
             }
@@ -723,7 +746,7 @@ mod tests {
     use crate::types::IfName;
 
     #[test]
-    fn only_a_scan_gets_a_longer_limit() {
+    fn a_scan_gets_a_longer_limit() {
         let ifname = IfName::parse("phy0-ap0").ok();
         let (Some(scan), info) = (
             ifname.clone().map(Source::IwinfoScan),
@@ -735,5 +758,13 @@ mod tests {
         assert_eq!(request_timeout(&scan, seconds(10)), seconds(30));
         assert_eq!(request_timeout(&scan, seconds(120)), seconds(120));
         assert!(info.is_some_and(|i| request_timeout(&i, seconds(10)) == seconds(10)));
+    }
+
+    #[test]
+    fn a_ping_gets_a_longer_limit() {
+        let ping = Source::Ping("192.0.2.1".parse().expect("target"));
+        let seconds = Duration::from_secs;
+        assert_eq!(request_timeout(&ping, seconds(10)), seconds(20));
+        assert_eq!(request_timeout(&ping, seconds(120)), seconds(120));
     }
 }

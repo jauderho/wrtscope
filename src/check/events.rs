@@ -9,9 +9,10 @@ use serde_json::Value;
 
 use super::{Node, Report, Severity, ap_count, governance, window};
 use crate::events::{DeviceLog, Event, Placed, Roam, Roams, roams};
+use crate::ping::{self, Ping};
 use crate::radio::{self, Band, Missing, Radio, reply};
-use crate::record::{DeviceSnapshot, Snapshot};
-use crate::registry::Source;
+use crate::record::{DeviceSnapshot, FetchOutcome, Snapshot};
+use crate::registry::{Source, Target};
 use crate::series::Track;
 use crate::types::{Mac, utc};
 
@@ -33,6 +34,14 @@ const SAME_LOSS_MS: u64 = 60_000;
 /// Uptime is in whole seconds, and the calls of a snapshot take some time.
 const JITTER_S: u64 = 120;
 const INTERRUPTIONS_WARN: usize = 2;
+/// An average round-trip time at or above this in each of `SLOW_READS` reads is slow.
+const SLOW_MS: f64 = 50.0;
+const SLOW_READS: usize = 3;
+/// One read at or above this is slow.
+const VERY_SLOW_MS: f64 = 100.0;
+/// 12 reads are 60 packets in 3 hours.
+const LOSS_READS: usize = 12;
+const LOST_WARN: u64 = 3;
 
 /// The part of each log that is from `from` or later.
 pub(super) fn recent(logs: &[DeviceLog], from: u64) -> Vec<DeviceLog> {
@@ -463,6 +472,121 @@ fn mwan3(device: &DeviceSnapshot) -> Result<Option<&Value>, String> {
     }
 }
 
+fn read_ping(device: &DeviceSnapshot, source: &Source) -> Result<Ping, String> {
+    let name = source.name();
+    match reply(device, source) {
+        Ok(body) => ping::parse(body).ok_or_else(|| format!("{name}: the reply is not readable")),
+        Err(Missing::Absent) => Err(format!(
+            "{name} is absent: it needs rpcd-mod-file and /bin/ping"
+        )),
+        Err(Missing::Unknown(why)) => {
+            let denied = device
+                .records
+                .iter()
+                .any(|r| r.source == name && r.outcome == FetchOutcome::Denied);
+            Err(if denied {
+                format!("{why}: install the ACL from `wrtscope config acl --ping`")
+            } else {
+                why
+            })
+        }
+    }
+}
+
+/// Latency and loss of one router, from the reads of the target that it pings now.
+/// `true` when at least one of those reads can be used.
+fn ping_health(report: &mut Report, device: &DeviceSnapshot, track: &Track) -> bool {
+    // The reason is already given: there is no connection.
+    if device.connect_error.is_some() {
+        return false;
+    }
+    let name = device.name.as_str();
+    let Some(target) = device.planned.iter().find_map(|s| Target::of_source(s)) else {
+        report.unknown(
+            WAN,
+            format!(
+                "{name}: latency and loss are not measured: set ping for this device in the \
+                 config, and install the ACL from `wrtscope config acl --ping`"
+            ),
+        );
+        return false;
+    };
+    let source = Source::Ping(target);
+    let newest = read_ping(device, &source)
+        .map_err(|why| report.unknown(WAN, format!("{name}: {why}")))
+        .ok();
+    let reads: Vec<(u64, Ping)> = track
+        .shots
+        .iter()
+        .filter_map(|s| Some((s.at_ms, read_ping(s.device, &source).ok()?)))
+        .collect();
+
+    let mut evidence = Vec::new();
+    let timed: Vec<(u64, f64)> = reads
+        .iter()
+        .rev()
+        .filter_map(|(at, p)| Some((*at, p.avg_ms?)))
+        .take(SLOW_READS)
+        .collect();
+    let sustained = timed.len() == SLOW_READS && timed.iter().all(|(_, ms)| *ms >= SLOW_MS);
+    if sustained {
+        let values: Vec<String> = timed
+            .iter()
+            .rev()
+            .map(|(_, ms)| format!("{ms:.1}"))
+            .collect();
+        evidence.push(format!(
+            "average of the {SLOW_READS} newest reads with a time: {} ms; threshold: {SLOW_MS} ms \
+             in each",
+            values.join(", ")
+        ));
+        evidence.push(window("latency", timed.iter().map(|(at, _)| *at)));
+    }
+    let spike = newest.and_then(|p| p.avg_ms);
+    let spike = spike.filter(|ms| *ms >= VERY_SLOW_MS);
+    if let Some(ms) = spike {
+        evidence.push(format!(
+            "average of the newest read: {ms:.1} ms; threshold: {VERY_SLOW_MS} ms"
+        ));
+    }
+    let slow = sustained || spike.is_some();
+
+    let last = &reads[reads.len().saturating_sub(LOSS_READS)..];
+    let sent: u64 = last.iter().map(|(_, p)| u64::from(p.sent)).sum();
+    let lost: u64 = last
+        .iter()
+        .map(|(_, p)| u64::from(p.sent - p.received))
+        .sum();
+    let lossy = lost >= LOST_WARN;
+    if lossy {
+        evidence.push(format!(
+            "{lost} of {sent} packets lost in the {} newest readable reads; threshold: {LOST_WARN} \
+             in {LOSS_READS} reads",
+            last.len()
+        ));
+        if newest.is_some_and(|p| p.received == 0) {
+            evidence.push("the newest read got no reply".to_string());
+        }
+        evidence.push(window("loss", last.iter().map(|(at, _)| *at)));
+    }
+
+    let what = match (slow, lossy) {
+        (true, true) => "is slow and loses packets",
+        (true, false) => "is slow",
+        (false, true) => "loses packets",
+        (false, false) => return !reads.is_empty(),
+    };
+    evidence.push("the target itself can drop or delay pings".to_string());
+    report.find(
+        WAN,
+        Severity::Warn,
+        format!("{name}: the ping to {target} {what}"),
+        evidence,
+        "3 later reads below 50 ms and fewer than 3 lost packets in 12 reads disprove this.",
+    );
+    true
+}
+
 fn wan_health(
     report: &mut Report,
     device: &DeviceSnapshot,
@@ -493,6 +617,7 @@ fn wan_health(
             None
         })
     };
+    let measured = ping_health(report, device, track);
     let mut found = false;
     for wan in &wans {
         let at = format!("{name} {wan}");
@@ -551,7 +676,9 @@ fn wan_health(
             continue;
         }
         found = true;
-        evidence.push("latency and loss are not measured".to_string());
+        if !measured {
+            evidence.push("latency and loss are not measured".to_string());
+        }
         let severity = if down || offline || interruptions >= INTERRUPTIONS_WARN {
             Severity::Warn
         } else {

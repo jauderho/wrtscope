@@ -22,6 +22,7 @@ mod t {
     const DUMP: &str = "network.interface.dump";
     const MWAN: &str = "mwan3.status";
     const WIRELESS: &str = "network.wireless.status";
+    const PING: &str = "file.exec:ping 192.0.2.1";
 
     fn device(name: &str, role: &str, replies: &[(&str, Value)]) -> DeviceSnapshot {
         let responses: Map<String, Value> = replies
@@ -681,8 +682,15 @@ mod t {
                     &[
                         (DUMP, json!({ "interface": list })),
                         ("system.info", json!({"uptime": 100_000 + n * 900})),
+                        (
+                            PING,
+                            json!({"code": 0, "stdout":
+                                "5 packets transmitted, 5 packets received, 0% packet loss\n\
+                                 round-trip min/avg/max = 3.151/3.374/3.601 ms\n"}),
+                        ),
                     ],
                 );
+                device.planned.push(PING.to_string());
                 outcome(&mut device, MWAN, FetchOutcome::Absent);
                 snapshot(NOW - (count - 1 - n) * QUARTER, vec![device])
             })
@@ -731,9 +739,21 @@ mod t {
         );
     }
 
+    fn unknown_reasons(report: &Report, parts: &[&str]) {
+        let all = reasons(report, WAN);
+        assert_eq!(all.len(), parts.len(), "{all:?}");
+        for (reason, part) in all.iter().zip(parts) {
+            assert!(reason.contains(part), "{all:?}");
+        }
+    }
+
     #[test]
     fn down_now() {
-        let report = wan(&uptimes(&[Some(1000), None]), &[log("gw", &[])]);
+        let mut unmeasured = uptimes(&[Some(1000), None]);
+        for shot in &mut unmeasured {
+            shot.devices[0].planned.clear();
+        }
+        let report = wan(&unmeasured, &[log("gw", &[])]);
         fires(
             &report,
             WAN,
@@ -745,7 +765,10 @@ mod t {
                 "latency and loss are not measured",
             ],
         );
-        assert!(reasons(&report, WAN).is_empty(), "{report:#?}");
+        unknown_reasons(
+            &report,
+            &["gw: latency and loss are not measured: set ping"],
+        );
 
         let gone = router(&[json!([link("wan", 1000)]), json!([])]);
         fires(
