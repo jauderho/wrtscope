@@ -79,6 +79,8 @@ confirms it only when the radio is on air again on the new channel.
 These are off until you turn them on. Without them, `check` says what it could not judge.
 
 - Other networks: `wrtscope collect --neighbors`. Each radio leaves its channel for some seconds.
+  This stopped one real ath10k radio until it was restarted. wrtscope checks each radio after its
+  scan, and prints the restart command when it sends nothing.
 - Latency and loss of the internet connection: set `ping = "<IPv4>"` for the device with the role
   `router`. It then sends five pings to that address for each snapshot.
 

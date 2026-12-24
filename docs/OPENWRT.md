@@ -329,6 +329,10 @@ Each needs a test.
    while hostapd still reported `ENABLED`, and the active and busy times still advanced
    (Measured). The transmit time stood still. Healthy radios used at least 0.3% of the active
    time to transmit, because beacons never stop. `ap_health.radio_silent` checks this.
+   A neighbor scan can cause it: an ath10k radio (QCA988x, OpenWrt 25.12.7) stopped in the
+   moment of its first scan, with no line in the log (Measured). `wifi down` and `wifi up` for
+   this one radio repaired it. So `collect --neighbors` looks at the transmit time after each
+   scan. When it stands still, it prints a warning with these commands and scans nothing more.
 10. **Roams cross clocks.** A roam is a disconnect on one device and a connect on another.
     Correct for the recorded skew, and refuse to order events closer together than the
     remaining error.
@@ -671,8 +675,8 @@ newest 100 snapshots, which is 25 hours at one each 15 minutes. Limits:
   where noise is not reported.
 - The mt7915 radios give almost the same number for `retries` and `failed` over an interval too
   (Measured). Rules 17, 18 and 23 stay at Info.
-- `ap_health.radio_silent` was tested on built data only. No recorded snapshot holds a silent
-  radio. Its 0.05% limit comes from six healthy radios and one failure.
+- The 0.05% limit of `ap_health.radio_silent` comes from six healthy radios and two failures.
+  The rule found the second failure on a real device.
 - Rule 15 becomes a Warn when both radios measured 40% or more airtime that is not theirs. An
   upper bound does not count, because it can be our own traffic.
 - Rule 24 counts only APs that hear the client on the SSID it uses. DAWN's hearing map uses the
@@ -778,7 +782,7 @@ is missing, each is `INDET` with a reason that names what to run, set or install
 
 | Rule | Turned on by | Tested on |
 |---|---|---|
-| 16 | `collect --neighbors`, and an ACL from `config acl --neighbors` | Built data, and scans on real APs (ath79 and MT7622): 1.4 s on 2.4 GHz, 4 to 6 s on 5 GHz. The number of clients was the same before and after |
+| 16 | `collect --neighbors`, and an ACL from `config acl --neighbors` | Built data, and scans on real APs (ath79 and MT7622): 1.4 s on 2.4 GHz, 4 to 6 s on 5 GHz. One ath10k radio stopped sending (trap 9). The check after a scan came later and was tested on built data only |
 | 26 | Nothing. It reads lines that DAWN or `usteer` cause in the log | Recorded logs of real APs with DAWN. `usteer` lines are Sourced |
 | 28 | Nothing. It reads the `poe` object when `realtek-poe` is installed | A made-up `poe` object in a container. Replies are Sourced |
 | 36 | `ping = "<IPv4>"` for the router, and an ACL from `config acl --ping <IPv4>` | OpenWrt 25.12.7 in a container. No real router |
@@ -799,6 +803,29 @@ Limits:
   default route only.
 - A read-only login with the ping can execute that one command. `doctor` and `collect` report any
   other command as a write.
+
+### Different sites
+
+The rules must be right in an apartment, in a large house and with many clients. There is no
+setting for the type of site: the rules use what was measured.
+
+| Site | Problem | What wrtscope does |
+|---|---|---|
+| Apartment | One AP of a neighbor sends several networks. 20 rows of a real scan were about 6 transmitters | Rule 16 and `propose` count transmitters. Same frequency, same octets 2 to 5 of the BSSID and at most 6 dB between them is one transmitter. This is an estimate |
+| Apartment | There are always strong neighbors | A strong neighbor alone is Info. Only measured airtime gives a Warn |
+| Large house | More APs than free channels, so channels must repeat | A scan shows how well two of our APs hear each other. When both have a scan and neither hears the other at -82 dBm or more, rule 15 is quiet and `propose` can use the channel again. When this is not proven, it is refused |
+| Many clients | Our own clients fill the channel, and rule 19 subtracts them | `capacity.radio_busy_sustained` |
+| Many clients | One finding for each client hides all else | More than 5 affected clients of a device give one finding with the 5 worst |
+
+Measured on a made-up site with 12 APs, 1800 clients and 100 snapshots: `check` went from
+49 240 lines, 22 s and 4.6 GB to 1402 lines, 5.5 s and 1.6 GB. With 4 APs and 240 clients it needs
+0.6 s and 0.2 GB. Limits:
+
+- The memory grows with clients times snapshots. `series` and `predict` read up to 1000 snapshots,
+  so a site with thousands of clients needs more memory than a small computer has.
+- `propose` never selects a channel that needs radar checks, a smaller width or 6 GHz. In a full
+  building these can be the only good answers, and a person must choose them.
+- 70% busy time and 5 clients are not calibrated on real dense sites.
 
 ## Not in scope
 
