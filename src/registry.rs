@@ -152,6 +152,19 @@ impl ProcFile {
     }
 }
 
+impl ProcFile {
+    /// What the path points to, as an ACL pattern. `/sys/class` has symbolic links only, and
+    /// rpcd wants a permission for the link and for its target.
+    fn target(self) -> Option<String> {
+        let link = self.path().strip_prefix("/sys/class/")?;
+        let rest = match link.strip_prefix("net/") {
+            Some(_) => link,
+            None => link.split_once('/')?.1,
+        };
+        Some(format!("/sys/devices/*/{rest}"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Source {
     SystemBoard,
@@ -316,6 +329,7 @@ pub fn acl() -> Value {
             Source::Uci(p) => uci.push(p.config()),
             Source::File(f) => {
                 file.insert(f.path().into(), json!(["read"]));
+                file.extend(f.target().map(|t| (t, json!(["read"]))));
             }
             Source::HostapdStatus(_) | Source::HostapdClients(_) => {
                 call.object = "hostapd.*".into();
@@ -411,8 +425,32 @@ mod tests {
             if let Some(p) = c.args.get("path").and_then(Value::as_str) {
                 needed.insert(format!("file {p}"));
             }
+            if let Source::File(f) = s {
+                needed.extend(f.target().map(|t| format!("file {t}")));
+            }
         }
         assert_eq!(granted, needed);
+    }
+
+    #[test]
+    fn link_targets() {
+        for (file, target) in [
+            (ProcFile::Stat, None),
+            (
+                ProcFile::CarrierChanges(NetPort::Lan1),
+                Some("/sys/devices/*/net/lan1/carrier_changes"),
+            ),
+            (
+                ProcFile::ThermalTemp(SensorIndex::S0),
+                Some("/sys/devices/*/thermal_zone0/temp"),
+            ),
+            (
+                ProcFile::HwmonName(SensorIndex::S3),
+                Some("/sys/devices/*/hwmon3/name"),
+            ),
+        ] {
+            assert_eq!(file.target().as_deref(), target);
+        }
     }
 
     #[test]
