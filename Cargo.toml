@@ -2,7 +2,7 @@
 name = "wrtscope"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "BSD-3-Clause AND MIT"
 description = "A flight recorder and differential-diagnosis CLI for OpenWrt networks."
 publish = false

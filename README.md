@@ -11,7 +11,7 @@ never used on a real device yet; see [docs/OPENWRT.md](docs/OPENWRT.md#phase-6-i
 
 ## Build
 
-You need Rust 1.100. With `rustup`, `rust-toolchain.toml` selects and installs it.
+You need Rust 1.101. With `rustup`, `rust-toolchain.toml` selects and installs it.
 
 ```sh
 cargo build --release
