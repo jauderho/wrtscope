@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::radio::{Band, Radio, radios, reply};
 use crate::record::{DeviceSnapshot, FetchOutcome, Snapshot};
@@ -209,7 +209,7 @@ pub struct ClientPoint {
 }
 
 /// Rows of `iwinfo.assoclist` by MAC.
-fn clients<'a>(device: &'a DeviceSnapshot, ifname: &IfName) -> BTreeMap<Mac, &'a Value> {
+pub(crate) fn clients<'a>(device: &'a DeviceSnapshot, ifname: &IfName) -> BTreeMap<Mac, &'a Value> {
     reply(device, &Source::IwinfoAssoc(ifname.clone()))
         .ok()
         .and_then(|v| v.get("results")?.as_array())
@@ -248,11 +248,25 @@ pub fn trim(snapshot: &mut Snapshot) {
             .flatten()
             .filter_map(|row| Mac::parse(row.get("mac")?.as_str()?).ok())
             .collect();
-        // Only the fact that these replied is used.
-        for source in [Source::DawnNetwork, Source::UsteerClients] {
-            if let Some(body) = device.responses.get_mut(&source.name()) {
-                *body = Value::Null;
-            }
+        let keep = |clients: &mut Map<String, Value>| {
+            clients.retain(|mac, _| Mac::parse(mac).is_ok_and(|m| own.contains(&m)));
+        };
+        // Only the fact that this replied is used.
+        if let Some(body) = device.responses.get_mut(&Source::DawnNetwork.name()) {
+            *body = Value::Null;
+        }
+        let clients = device.responses.get_mut(&Source::UsteerClients.name());
+        if let Some(clients) = clients.and_then(Value::as_object_mut) {
+            keep(clients);
+        }
+        let nodes = device.responses.get_mut(&Source::UsteerRemoteInfo.name());
+        for node in nodes
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flat_map(|nodes| nodes.values_mut())
+            .filter_map(Value::as_object_mut)
+        {
+            node.retain(|key, _| key == "bssid" || key == "ssid");
         }
         let map = device.responses.get_mut(&Source::DawnHearingMap.name());
         for clients in map
@@ -261,7 +275,7 @@ pub fn trim(snapshot: &mut Snapshot) {
             .flat_map(|map| map.values_mut())
             .filter_map(Value::as_object_mut)
         {
-            clients.retain(|mac, _| Mac::parse(mac).is_ok_and(|m| own.contains(&m)));
+            keep(clients);
         }
     }
 }
@@ -347,8 +361,8 @@ pub fn client_counts(device: &DeviceSnapshot) -> Vec<(String, u32)> {
         .collect()
 }
 
-/// The client stayed associated: its connection time grew as much as the clock did.
-fn stayed(from: &Value, to: &Value, ms: u64) -> bool {
+/// The link stayed up: its connection time grew as much as the clock did.
+pub(crate) fn stayed(from: &Value, to: &Value, ms: u64) -> bool {
     let time = |v: &Value| v.get("connected_time").and_then(Value::as_u64);
     match (time(from), time(to)) {
         (Some(a), Some(b)) => b.saturating_add(JITTER_S) >= a.saturating_add(ms / 1000),

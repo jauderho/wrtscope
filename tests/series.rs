@@ -337,9 +337,16 @@ mod t {
                     "odd": 1,
                 }),
             );
-            for name in ["dawn.get_network", "usteer.get_clients"] {
-                d.responses.insert(name.to_string(), json!({"big": 1}));
-            }
+            let mut put = |name: &str, body| d.responses.insert(name.to_string(), body);
+            put("dawn.get_network", json!({"big": 1}));
+            put(
+                "usteer.get_clients",
+                json!({"02:00:00:00:00:01": {"n": hears}, "02:00:00:00:00:77": {"n": hears}}),
+            );
+            put(
+                "usteer.remote_info",
+                json!({"n": {"bssid": "b", "ssid": "s", "node_info": {"big": 1}}, "odd": 1}),
+            );
         });
         let before = all.clone();
         all.iter_mut().for_each(trim);
@@ -350,7 +357,14 @@ mod t {
         );
         // The fact that the daemon replied stays.
         assert_eq!(body("dawn.get_network"), &Value::Null);
-        assert_eq!(body("usteer.get_clients"), &Value::Null);
+        assert_eq!(
+            body("usteer.get_clients"),
+            &json!({"02:00:00:00:00:01": {"n": hears}})
+        );
+        assert_eq!(
+            body("usteer.remote_info"),
+            &json!({"n": {"bssid": "b", "ssid": "s"}, "odd": 1})
+        );
         let points = |all: &[Snapshot]| client_points(&interval(all).to);
         assert!(!points(&all).is_empty());
         assert_eq!(points(&all), points(&before));

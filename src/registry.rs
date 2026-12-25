@@ -242,6 +242,8 @@ pub enum Source {
     DawnHearingMap,
     DawnNetwork,
     UsteerClients,
+    /// The BSSID and SSID of each node of other devices. `UsteerClients` has only their names.
+    UsteerRemoteInfo,
     Mwan3Status,
     /// The PoE state of `realtek-poe`.
     PoeInfo,
@@ -289,6 +291,7 @@ impl Source {
             Self::DawnHearingMap => ("dawn".into(), "get_hearing_map", json!({})),
             Self::DawnNetwork => ("dawn".into(), "get_network", json!({})),
             Self::UsteerClients => ("usteer".into(), "get_clients", json!({})),
+            Self::UsteerRemoteInfo => ("usteer".into(), "remote_info", json!({})),
             Self::Mwan3Status => ("mwan3".into(), "status", json!({ "section": "interfaces" })),
             Self::PoeInfo => ("poe".into(), "info", json!({})),
             Self::Ping(target) => {
@@ -396,6 +399,7 @@ pub fn device_plan() -> Vec<Source> {
         Source::DawnHearingMap,
         Source::DawnNetwork,
         Source::UsteerClients,
+        Source::UsteerRemoteInfo,
         Source::Mwan3Status,
         Source::PoeInfo,
     ]);

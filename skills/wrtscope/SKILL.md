@@ -124,9 +124,9 @@ person if there is an old device that was away in that week: it cannot connect a
 line that starts with `old rates:` says why there is no change of the rates.
 
 For the power, the measured problem is a client that stays on a weak AP while another AP hears it
-better. It needs DAWN. Tell the person that less power does not force the client to move, and that
-other clients at the edge of this AP get a weaker signal. A line that starts with `power:` says why
-there is no change of the power.
+better. It needs DAWN or usteer. Tell the person that less power does not force the client to
+move, and that other clients at the edge of this AP get a weaker signal. A line that starts with
+`power:` says why there is no change of the power.
 
 The limit for weak clients is for the same problem, and it needs a week of data. Tell the person that
 a device which was away in that week can be locked out at the edge of this AP. Ask if there is such a

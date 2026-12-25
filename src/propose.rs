@@ -20,7 +20,8 @@ use crate::action::{
     Channel, HtMode, OldRates, Power, RadioName, Refuse, Setting, channel_of, power_of, refuse_of,
     setting_like,
 };
-use crate::check::{BETTER_DB, BUSY_PERCENT, bssids, by_mac, heard, one_each, ssids};
+use crate::check::{BETTER_DB, BUSY_PERCENT, bssids, one_each, ssids};
+use crate::hearing::HearingMap;
 use crate::ledger::Baseline;
 use crate::metrics::{Metric, Point, Stat, of_interval};
 use crate::neighbors::{
@@ -711,9 +712,7 @@ fn seen(
     let mut out: BTreeMap<Mac, Seen> = BTreeMap::new();
     let mut mapped = false;
     for (read, shot) in track.shots.iter().enumerate() {
-        let map = reply(shot.device, &Source::DawnHearingMap)
-            .ok()
-            .and_then(Value::as_object);
+        let map = HearingMap::of(shot.device).ok();
         mapped |= map.is_some();
         let names = ssids(shot);
         for (mac, point) in one_each(shot) {
@@ -730,10 +729,10 @@ fn seen(
                 at_ms: point.at_ms,
                 value: here,
             });
-            let (Some(map), Some(ssid)) = (map, names.get(&point.ifname)) else {
+            let (Some(map), Some(ssid)) = (&map, names.get(&point.ifname)) else {
                 continue;
             };
-            for (ap, there) in heard(&by_mac(map, ssid), &mac, own, &owners) {
+            for (ap, there) in map.elsewhere(ssid, &mac, own, &owners) {
                 let known = input
                     .tracks
                     .get(ap)
@@ -745,7 +744,7 @@ fn seen(
         }
     }
     if !mapped {
-        return Err("needs DAWN, which shows how other APs hear a client".to_string());
+        return Err("needs DAWN or usteer, which show how other APs hear a client".to_string());
     }
     Ok(out)
 }
@@ -1045,12 +1044,7 @@ impl Week {
         let owners = bssids(&tracks, |r| r.on_air() && !r.disabled);
         for (own, track) in tracks.iter().enumerate() {
             for shot in &track.shots {
-                let (Some(id), Some(map)) = (
-                    &shot.device.id,
-                    reply(shot.device, &Source::DawnHearingMap)
-                        .ok()
-                        .and_then(Value::as_object),
-                ) else {
+                let (Some(id), Ok(map)) = (&shot.device.id, HearingMap::of(shot.device)) else {
                     continue;
                 };
                 for (radio, _) in client_counts(shot.device) {
@@ -1064,7 +1058,7 @@ impl Week {
                     };
                     let elsewhere = names
                         .get(&point.ifname)
-                        .map(|ssid| heard(&by_mac(map, ssid), &point.mac, own, &owners))
+                        .map(|ssid| map.elsewhere(ssid, &point.mac, own, &owners))
                         .and_then(|all| all.into_values().max());
                     let key = (id.clone(), point.radio);
                     let weak = self.weak.entry(key).or_default();

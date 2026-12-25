@@ -11,6 +11,7 @@ pub mod collect;
 pub mod diff;
 pub mod events;
 pub mod fingerprint;
+mod hearing;
 pub mod inventory;
 pub mod ledger;
 pub mod metrics;

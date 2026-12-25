@@ -3,7 +3,7 @@
 mod applied;
 mod capacity;
 mod clients;
-pub(crate) use clients::{BETTER_DB, BUSY_PERCENT, bssids, by_mac, heard, one_each, ssids};
+pub(crate) use clients::{BETTER_DB, BUSY_PERCENT, bssids, one_each, ssids};
 mod compare;
 mod coverage;
 mod events;

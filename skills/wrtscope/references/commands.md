@@ -87,7 +87,8 @@ $ wrtscope config acl
           "get"
         ],
         "usteer": [
-          "get_clients"
+          "get_clients",
+          "remote_info"
         ]
       },
       "uci": [
@@ -383,8 +384,8 @@ INDET roaming.ssid_settings_differ: ap-one/radio0 SSID "example": cannot compare
 INDET roaming.ssid_settings_differ: ap-two/radio0 SSID "example": cannot compare the password
 INDET governance.wireless_config_not_applied: ap-one radio0: the running config is not reported
 INDET governance.wireless_config_not_applied: ap-two radio0: the running config is not reported
-INDET roaming.client_alternate_ap_observed: ap-one: needs DAWN
-INDET roaming.client_alternate_ap_observed: ap-two: needs DAWN
+INDET roaming.client_alternate_ap_observed: ap-one: needs DAWN or usteer
+INDET roaming.client_alternate_ap_observed: ap-two: needs DAWN or usteer
 INDET ap_health.port_errors_or_flaps_climbing: ap-one lan1: link changes are not collected
 INDET ap_health.port_errors_or_flaps_climbing: ap-two lan1: link changes are not collected
 INDET ap_health.memory_or_storage_low: ap-one: not reported, or a total of 0: memory, root, tmp

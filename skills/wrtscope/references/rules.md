@@ -407,12 +407,12 @@ Words used below:
 
 ## roaming.client_alternate_ap_observed
 
-- Looks at: the DAWN hearing map in each read: clients at -72 dBm or less on one AP that
-  another AP hears on the same SSID.
+- Looks at: the DAWN hearing map, or the client list of usteer, in each read:
+  clients at -72 dBm or less on one AP that another AP hears on the same SSID.
 - Info: the other AP hears the client 6 dB better or more in 3 or more reads.
 - Warn: never.
-- INDET: no DAWN hearing map (usteer replies are not read yet), no BSSID of another AP, or
-  the map has none of the SSIDs.
+- INDET: no DAWN or usteer, no BSSID of another AP, usteer knows no other AP, or the data has
+  none of the SSIDs. `usteer.remote_info: refused by the ACL` needs a new ACL from `config acl`.
 - Causes: the client keeps its AP, or the client moved. The map can hold old values.
 - Next: `wrtscope events --since 1d`, `wrtscope inspect clients`.
 - A person can: compare the two places. Steering changes are a person's choice.

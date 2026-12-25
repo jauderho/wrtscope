@@ -275,7 +275,7 @@ Everything here is read through ubus. "Base" means a normal image with LuCI.
 | Kernel files | `file.read`, exact paths | `/proc/stat`, thermal and hwmon sensors, `carrier_changes`, bridge port state | Base. Sensors vary |
 | Hostnames | DHCP leases file | Client names | The DHCP server only |
 | Events | `log.read` | hostapd, netifd, kernel and login messages | Base |
-| Steering | `dawn.get_hearing_map` or `usteer.get_clients` | Signal of one client at several APs at the same time | Optional: `dawn` (Measured) or `usteer` |
+| Steering | `dawn.get_hearing_map`, or `usteer.get_clients` with `usteer.remote_info` | Signal of one client at several APs at the same time | Optional: `dawn` (Measured) or `usteer` (Sourced) |
 | Neighbors | `iwinfo.scan` | Nearby BSSs with channel, width and signal | Base, opt-in |
 | PoE | `poe` ubus object, or `pse` in port status | Budget and per-port power | Optional: `realtek-poe`. `pse` is in netifd's main branch, not 25.12 |
 | WAN tracking | `mwan3.status` | State of each WAN interface, such as `online` or `offline` | Optional: `mwan3` (Sourced for 23.05, 24.10 and the main branch) |
@@ -574,10 +574,10 @@ tests.
 |---|---|---|---|
 | Set a fixed channel | `wireless` `channel` | 1, 6, 12, 15 to 19 | Neighbor data for the target channel. Without it, no proposal. Never move a mesh or uplink radio |
 | Set channel width, one step narrower | `wireless` `htmode` | 3, 6, 15, 16, 19 | A fixed channel, a scan, and enough free air for half the width |
-| Lower the transmit power by 3 dB | `wireless` `txpower` | 4, 5, 15, 21, 24 | Within `txpowerlist`, a fixed channel, and DAWN. Clients near the edge keep enough signal |
+| Lower the transmit power by 3 dB | `wireless` `txpower` | 4, 5, 15, 21, 24 | Within `txpowerlist`, a fixed channel, and DAWN or `usteer`. Clients near the edge keep enough signal |
 | Turn off 802.11b rates | `wireless` `legacy_rates` | 9, 19 | 2.4 GHz, a fixed channel, and a week in which each client used a newer standard |
 | Correct other WLAN options | `dtim_period`, `ieee80211k`, `ieee80211w` | 9 | No current client depends on the old value |
-| Refuse weak clients | `wireless` `rssi_reject_assoc_rssi` | 7, 21, 24, 25 | A fixed channel, DAWN, and a week in which another AP heard each weak client well |
+| Refuse weak clients | `wireless` `rssi_reject_assoc_rssi` | 7, 21, 24, 25 | A fixed channel, DAWN or `usteer`, and a week in which another AP heard each weak client well |
 | Adjust steering | `dawn` or `usteer` thresholds and kicking | 8, 25, 26 | Same daemon version on all APs |
 | Enlarge the log buffer | `system` `log_size` | Event coverage | Enough free memory |
 
@@ -757,7 +757,12 @@ newest 100 snapshots, which is 25 hours at one each 15 minutes. Limits:
 - Rule 15 becomes a Warn when both radios measured 40% or more airtime that is not theirs. An
   upper bound does not count, because it can be our own traffic.
 - Rule 24 counts only APs that hear the client on the SSID it uses. DAWN's hearing map uses the
-  same SSID names as OpenWrt (Measured). `usteer` replies are not read yet.
+  same SSID names as OpenWrt (Measured).
+- `usteer.get_clients` names the node that hears a client, but not its BSSID or SSID. Both are in
+  `usteer.remote_info`, so an ACL from before this reply was read needs an update. `usteer` keeps
+  the signal of a client that is not connected for 120 seconds by default. This is Sourced and
+  tested on built data only, because no sampled device runs `usteer`. If both daemons run, DAWN is
+  used.
 
 Counter deltas, `series`, and rules 17 to 19, 21 to 24, 29 to 33 and 35.
 → verify: property tests show that no reset, reboot or roam produces a negative or invented
@@ -872,8 +877,8 @@ the new value. Still open:
 
 **Less power** is for a client that stays on a weak access point:
 
-- It needs `client_signal_dbm` under `[improve]`, two access points on the same band, and DAWN, whose
-  hearing map shows how the other access points hear a client. The map can hold old values.
+- It needs `client_signal_dbm` under `[improve]`, two access points on the same band, and DAWN or
+  `usteer`, which show how the other access points hear a client. This can hold old values.
 - The problem: in 12 reads or more, and at least half of its reads, another access point hears the
   client 6 dB better on the same band. 2.4 GHz is always heard better than 5 GHz, so another band
   proves nothing.

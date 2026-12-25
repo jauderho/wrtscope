@@ -39,6 +39,7 @@ mod t {
     const CLIENTS: &str = "hostapd.get_clients:w0";
     const HEARING: &str = "dawn.get_hearing_map";
     const USTEER: &str = "usteer.get_clients";
+    const NODES: &str = "usteer.remote_info";
     const INFO: &str = "iwinfo.info:w0";
 
     /// One read of one AP. Counters are the increase since the read before.
@@ -61,7 +62,8 @@ mod t {
         rebooted: bool,
         down: bool,
         hearing: Option<Value>,
-        usteer: bool,
+        /// The clients and the nodes of other devices.
+        usteer: Option<(Value, Value)>,
     }
 
     /// An AP with one busy and healthy client.
@@ -81,7 +83,7 @@ mod t {
             rebooted: false,
             down: false,
             hearing: Some(json!({})),
-            usteer: false,
+            usteer: None,
         }
     }
 
@@ -155,8 +157,9 @@ mod t {
         if let Some(map) = &read.hearing {
             replies.insert(HEARING.to_string(), map.clone());
         }
-        if read.usteer {
-            replies.insert(USTEER.to_string(), json!({}));
+        if let Some((clients, nodes)) = &read.usteer {
+            replies.insert(USTEER.to_string(), clients.clone());
+            replies.insert(NODES.to_string(), nodes.clone());
         }
         let record = |source: &str, outcome| FetchRecord {
             source: source.to_string(),
@@ -168,7 +171,7 @@ mod t {
             .keys()
             .map(|s| record(s, FetchOutcome::Ok))
             .collect();
-        for source in [HEARING, USTEER] {
+        for source in [HEARING, USTEER, NODES] {
             if !replies.contains_key(source) {
                 records.push(record(source, FetchOutcome::Absent));
             }
@@ -964,6 +967,18 @@ mod t {
                 Severity::Info,
                 &["ap-three hears"],
             );
+            // Two levels for the same AP: the stronger one counts.
+            for snapshot in &mut all {
+                let map = &mut snapshot.devices[0].responses[HEARING]["net-a"];
+                map[first] = json!({bssid(1): {"signal": -60}});
+                map[second] = json!({bssid(1): {"signal": -70}});
+            }
+            fires(
+                &run(&all, &[], &[]),
+                ALTERNATE,
+                Severity::Info,
+                &["at ap-two -60.0 dBm"],
+            );
         }
     }
 
@@ -1016,16 +1031,7 @@ mod t {
     #[test]
     fn client_alternate_ap_without_data() {
         let report = one_ap(3, |_, r| r.hearing = None);
-        unknown(&report, ALTERNATE, "ap-one: needs DAWN");
-        let report = one_ap(3, |_, r| {
-            r.hearing = None;
-            r.usteer = true;
-        });
-        unknown(
-            &report,
-            ALTERNATE,
-            "ap-one: usteer replies are not read yet",
-        );
+        unknown(&report, ALTERNATE, "ap-one: needs DAWN or usteer");
         let report = one_ap(3, |_, r| r.hearing = Some(json!([])));
         unknown(&report, ALTERNATE, "unexpected shape");
         let mut all = snapshots(&[ap("ap-one", 3, |_, r| r.hearing = None)]);
@@ -1046,6 +1052,135 @@ mod t {
         }
         let report = run(&all, &[], &[]);
         assert_eq!(reasons(&report, ALTERNATE).len(), 2, "{report:#?}");
+    }
+
+    /// The node name that usteer gives to the AP with this number.
+    fn node(index: usize) -> String {
+        format!("192.0.2.{index}#hostapd.w0")
+    }
+
+    /// The replies of usteer on ap-one, in the shape of its source: a client by node, and the
+    /// BSSID of a node in a second reply.
+    fn usteer(own: i64, heard: &[(usize, i64)]) -> (Value, Value) {
+        let mut levels = json!({"hostapd.w0": {"connected": true, "signal": own}});
+        let mut nodes = json!({});
+        for (index, signal) in heard {
+            levels[node(*index)] = json!({"connected": false, "signal": signal});
+            nodes[node(*index)] = json!({"bssid": bssid(*index), "ssid": "net-a", "freq": 2437,
+                "n_assoc": 0, "noise": -95, "load": 10, "max_assoc": 0,
+                "roam_events": {"source": 0, "target": 0}});
+        }
+        (json!({CLIENT: levels}), nodes)
+    }
+
+    /// As `roam`, with usteer in place of DAWN on each AP. `edit` changes the replies on ap-one.
+    fn roam_usteer(
+        own: i64,
+        heard: &[(usize, i64)],
+        edit: impl Fn(&mut Value, &mut Value),
+    ) -> Report {
+        let idle = |name| {
+            ap(name, 3, |_, r| {
+                r.client = false;
+                r.hearing = None;
+                r.usteer = Some((
+                    json!({}),
+                    json!({node(9): {"bssid": bssid(0), "ssid": "net-a"}}),
+                ));
+            })
+        };
+        let one = ap("ap-one", 3, |_, r| {
+            r.signal = own;
+            r.hearing = None;
+            let (mut clients, mut nodes) = usteer(own, heard);
+            edit(&mut clients, &mut nodes);
+            r.usteer = Some((clients, nodes));
+        });
+        check(&[one, idle("ap-two"), idle("ap-three")])
+    }
+
+    #[test]
+    fn client_alternate_ap_with_usteer() {
+        let same = |_: &mut Value, _: &mut Value| {};
+        let report = roam_usteer(-72, &[(1, -66), (2, -70)], same);
+        fires(
+            &report,
+            ALTERNATE,
+            Severity::Info,
+            &[
+                "ap-two hears",
+                "at ap-one -72.0 dBm, at ap-two -66.0 dBm, in 3 reads",
+            ],
+        );
+        // DAWN and usteer give the same finding.
+        let dawn = roam(3, -72, &[(1, -66), (2, -70)]);
+        assert_eq!(
+            of(&report, ALTERNATE)[0].evidence(),
+            of(&dawn, ALTERNATE)[0].evidence()
+        );
+        quiet(&roam_usteer(-72, &[(1, -67)], same), ALTERNATE);
+        // 255 is "no signal", and not a very good one.
+        quiet(&roam_usteer(-80, &[(1, 255)], same), ALTERNATE);
+        // A node with another SSID, without a BSSID, or that is not in the list of nodes.
+        let other_ssid = |_: &mut Value, nodes: &mut Value| {
+            nodes[node(1)]["ssid"] = json!("net-b");
+        };
+        quiet(
+            &roam_usteer(-80, &[(1, -40), (2, -79)], other_ssid),
+            ALTERNATE,
+        );
+        let no_bssid = |_: &mut Value, nodes: &mut Value| {
+            nodes[node(1)]["bssid"].take();
+        };
+        quiet(
+            &roam_usteer(-80, &[(1, -40), (2, -79)], no_bssid),
+            ALTERNATE,
+        );
+        let no_node = |_: &mut Value, nodes: &mut Value| {
+            nodes.as_object_mut().unwrap().remove(&node(1));
+        };
+        quiet(&roam_usteer(-80, &[(1, -40), (2, -79)], no_node), ALTERNATE);
+    }
+
+    #[test]
+    fn usteer_without_data() {
+        // No other AP runs usteer, or its messages do not arrive.
+        let alone = roam_usteer(-80, &[], |_, _| {});
+        unknown(
+            &alone,
+            ALTERNATE,
+            "ap-one: usteer knows no other access point",
+        );
+        let odd_ssid = roam_usteer(-80, &[(1, -40)], |_, nodes| {
+            nodes[node(1)]["ssid"] = json!("x");
+        });
+        unknown(&odd_ssid, ALTERNATE, "none of the SSIDs of this device");
+        let shape = roam_usteer(-80, &[(1, -40)], |clients, _| *clients = json!([]));
+        unknown(&shape, ALTERNATE, "usteer.get_clients: unexpected shape");
+        let shape = roam_usteer(-80, &[(1, -40)], |_, nodes| *nodes = json!(1));
+        unknown(&shape, ALTERNATE, "usteer.remote_info: unexpected shape");
+        // Snapshots and logins from before this reply was read.
+        for (outcome, why) in [
+            (None, "usteer.remote_info: not collected"),
+            (
+                Some(FetchOutcome::Denied),
+                "usteer.remote_info: refused by the ACL",
+            ),
+            (Some(FetchOutcome::Absent), "usteer.remote_info is absent"),
+        ] {
+            let mut all = snapshots(&[ap("ap-one", 3, |_, r| {
+                r.hearing = None;
+                r.usteer = Some(usteer(-80, &[(1, -40)]));
+            })]);
+            for snapshot in &mut all {
+                let records = &mut snapshot.devices[0].records;
+                records.retain(|r| r.source != NODES || outcome.is_some());
+                for record in records.iter_mut().filter(|r| r.source == NODES) {
+                    record.outcome = outcome.clone().unwrap();
+                }
+            }
+            unknown(&run(&all, &[], &[]), ALTERNATE, why);
+        }
     }
 
     /// Survey and client airtime in ms of 900000 active.

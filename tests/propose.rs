@@ -1357,7 +1357,7 @@ mod t {
                 last(s).responses["iwinfo.txpowerlist:w0"] =
                     json!({"results": [{"dbm": 19}, {"dbm": 23}]});
             }),
-            ("needs DAWN", |s| {
+            ("needs DAWN or usteer", |s| {
                 for snapshot in s {
                     snapshot.devices[0].responses.remove("dawn.get_hearing_map");
                 }
@@ -1712,6 +1712,50 @@ mod t {
         before.iter().for_each(|s| other.add(s));
         let found = wrtscope::propose::propose(&all, REFUSE, &other);
         assert!(refuse_reason(&found).starts_with("a week of client signals"));
+    }
+
+    /// The same facts as the DAWN map of the first device, as usteer replies.
+    fn as_usteer(site: &mut [Snapshot]) {
+        for snapshot in site {
+            let one = &mut snapshot.devices[0];
+            let map = one.responses.remove("dawn.get_hearing_map").unwrap();
+            one.records.retain(|r| r.source != "dawn.get_hearing_map");
+            let mut record = one.records[0].clone();
+            record.source = "dawn.get_hearing_map".to_string();
+            record.outcome = FetchOutcome::Absent;
+            one.records.push(record);
+            let (mut clients, mut nodes) = (json!({}), json!({}));
+            for ap in 2..4 {
+                let node = format!("192.0.2.{ap}#hostapd.w0");
+                nodes[&node] = json!({"bssid": mac(0x10 + ap), "ssid": "net-a"});
+            }
+            for (client, aps) in map["net-a"].as_object().unwrap() {
+                for ap in 2..4 {
+                    if let Some(body) = aps.get(mac(0x10 + ap)) {
+                        clients[client][format!("192.0.2.{ap}#hostapd.w0")] = body.clone();
+                    }
+                }
+            }
+            put(one, "usteer.get_clients", clients);
+            put(one, "usteer.remote_info", nodes);
+        }
+    }
+
+    #[test]
+    fn usteer_gives_the_same_actions_as_dawn() {
+        let dawn = far(T0);
+        let mut usteer = dawn.clone();
+        as_usteer(&mut usteer);
+        let week = |all: &[Snapshot], usteer: bool| {
+            let mut before = days_before(&dawn);
+            if usteer {
+                as_usteer(&mut before);
+            }
+            with_week(all, &before)
+        };
+        let expected = format!("{:?}", week(&dawn, false));
+        assert!(expected.contains("rssi_reject_assoc_rssi") || expected.contains("Refuse"));
+        assert_eq!(format!("{:?}", week(&usteer, true)), expected);
     }
 
     #[test]

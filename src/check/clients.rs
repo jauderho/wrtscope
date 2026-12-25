@@ -3,10 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value;
-
 use super::{Finding, Report, Severity, window};
-use crate::radio::{Missing, Radio, radios, reply};
+use crate::hearing::HearingMap;
+use crate::radio::{Radio, radios, reply};
 use crate::registry::Source;
 use crate::series::{
     Airtime, ClientDelta, ClientPoint, Shot, Sum, Track, airtime, client_counts, client_deltas,
@@ -961,77 +960,6 @@ pub(crate) fn ssids(shot: &Shot) -> BTreeMap<IfName, String> {
         .collect()
 }
 
-/// The hearing map of one SSID by client. A map can spell one MAC in upper and lower case.
-pub(crate) type ByClient<'a> = BTreeMap<Mac, Vec<&'a serde_json::Map<String, Value>>>;
-
-pub(crate) fn by_mac<'a>(map: &'a serde_json::Map<String, Value>, ssid: &str) -> ByClient<'a> {
-    let mut clients = ByClient::new();
-    for (mac, aps) in map
-        .get(ssid)
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        if let (Ok(mac), Some(aps)) = (Mac::parse(mac), aps.as_object()) {
-            clients.entry(mac).or_default().push(aps);
-        }
-    }
-    clients
-}
-
-/// The strongest signal at which each other device heard this client on the SSID that it uses.
-/// The client cannot roam to another SSID, and another SSID is often another band.
-pub(crate) fn heard(
-    map: &ByClient,
-    client: &Mac,
-    own: usize,
-    owners: &BTreeMap<Mac, Option<usize>>,
-) -> BTreeMap<usize, i64> {
-    let mut best: BTreeMap<usize, i64> = BTreeMap::new();
-    let entries = map
-        .get(client)
-        .into_iter()
-        .flatten()
-        .flat_map(|aps| aps.iter());
-    for (bssid, body) in entries {
-        let owner = Mac::parse(bssid)
-            .ok()
-            .and_then(|m| owners.get(&m).copied().flatten());
-        let signal = body
-            .get("signal")
-            .and_then(Value::as_i64)
-            .filter(|s| *s < 0);
-        if let (Some(owner), Some(signal)) = (owner, signal)
-            && owner != own
-        {
-            let known = best.entry(owner).or_insert(signal);
-            *known = signal.max(*known);
-        }
-    }
-    best
-}
-
-/// Why no read has a hearing map.
-fn no_map(track: &Track, newest: &Shot) -> String {
-    let absent = |shot: &Shot| {
-        matches!(
-            reply(shot.device, &Source::DawnHearingMap),
-            Err(Missing::Absent)
-        )
-    };
-    if track
-        .shots
-        .iter()
-        .any(|s| absent(s) && reply(s.device, &Source::UsteerClients).is_ok())
-    {
-        return "usteer replies are not read yet".to_string();
-    }
-    match reply(newest.device, &Source::DawnHearingMap) {
-        Err(Missing::Unknown(why)) => why,
-        _ => "needs DAWN".to_string(),
-    }
-}
-
 /// Signals of this AP and of the other one, at one read.
 type Pairs = Vec<(u64, i64, i64)>;
 
@@ -1039,30 +967,18 @@ fn alternate(report: &mut Report, devices: &[(usize, History)], tracks: &[Track]
     let owners = bssids(tracks, |_| true);
     for (index, device) in devices {
         let name = device.name;
-        let Some((track, newest)) = tracks.get(*index).and_then(|t| Some((t, t.shots.last()?)))
-        else {
+        let Some(track) = tracks.get(*index) else {
             continue;
         };
-        let maps: Vec<Option<&serde_json::Map<String, Value>>> = track
+        let maps: Vec<Result<HearingMap, String>> = track
             .shots
             .iter()
-            .map(|s| {
-                reply(s.device, &Source::DawnHearingMap)
-                    .ok()
-                    .and_then(Value::as_object)
-            })
+            .map(|s| HearingMap::of(s.device))
             .collect();
-        if maps.iter().all(Option::is_none) {
-            let why = if track
-                .shots
-                .iter()
-                .any(|s| reply(s.device, &Source::DawnHearingMap).is_ok())
-            {
-                "dawn.get_hearing_map: unexpected shape".to_string()
-            } else {
-                no_map(track, newest)
-            };
-            report.unknown(ALTERNATE, format!("{name}: {why}"));
+        if maps.iter().all(Result::is_err) {
+            if let Some(Err(why)) = maps.last() {
+                report.unknown(ALTERNATE, format!("{name}: {why}"));
+            }
             continue;
         }
         let other_ap = devices.iter().any(|(i, _)| i != index);
@@ -1074,25 +990,15 @@ fn alternate(report: &mut Report, devices: &[(usize, History)], tracks: &[Track]
             continue;
         }
         let names: Vec<BTreeMap<IfName, String>> = track.shots.iter().map(ssids).collect();
-        let known = |map: &serde_json::Map<String, Value>| {
-            map.is_empty()
-                || names
-                    .iter()
-                    .flat_map(BTreeMap::values)
-                    .any(|n| map.contains_key(n))
-        };
-        // Without this, another spelling of the names would look like a healthy network.
-        if !maps.iter().flatten().any(|map| known(map)) {
-            report.unknown(
-                ALTERNATE,
-                format!("{name}: the hearing map has none of the SSIDs of this device"),
-            );
+        let gaps = maps.iter().flatten();
+        let gaps = gaps.map(|map| map.gap(names.iter().flat_map(BTreeMap::values)));
+        if let Some(Some(why)) = gaps.min() {
+            report.unknown(ALTERNATE, format!("{name}: {why}"));
             continue;
         }
-        let mut indexed: BTreeMap<(usize, &str), ByClient> = BTreeMap::new();
         let mut seen: BTreeMap<(&Mac, usize), Pairs> = BTreeMap::new();
         for (read, point) in &device.points {
-            let (Some(Some(map)), Some(own)) = (maps.get(*read), point.signal_dbm) else {
+            let (Some(Ok(map)), Some(own)) = (maps.get(*read), point.signal_dbm) else {
                 continue;
             };
             let Some(ssid) = names.get(*read).and_then(|n| n.get(&point.ifname)) else {
@@ -1101,10 +1007,7 @@ fn alternate(report: &mut Report, devices: &[(usize, History)], tracks: &[Track]
             if level(own) > limit {
                 continue;
             }
-            let by_client = indexed
-                .entry((*read, ssid.as_str()))
-                .or_insert_with(|| by_mac(map, ssid));
-            for (other, signal) in heard(by_client, &point.mac, *index, &owners) {
+            for (other, signal) in map.elsewhere(ssid, &point.mac, *index, &owners) {
                 if signal >= own.saturating_add(BETTER_DB) {
                     seen.entry((&point.mac, other))
                         .or_default()

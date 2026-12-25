@@ -151,7 +151,7 @@ fn track_rows(table: Table, track: &Track) -> Vec<(u64, Cells)> {
     rows
 }
 
-/// As `load_trimmed`, without the hearing map.
+/// As `load_trimmed`, without the replies of the steering daemons about clients.
 pub(super) fn load_one(
     ctx: &Ctx,
     store: &Store,
@@ -159,10 +159,17 @@ pub(super) fn load_one(
     notes: &mut Vec<String>,
 ) -> Result<Option<Snapshot>> {
     let mut snapshot = load_trimmed(ctx, store, reference, notes)?;
-    // Only `check` and `propose` use it.
-    let hearing = Source::DawnHearingMap.name();
+    // Only `check` and `propose` use them.
+    let steering = [
+        Source::DawnHearingMap,
+        Source::UsteerClients,
+        Source::UsteerRemoteInfo,
+    ]
+    .map(|source| source.name());
     for device in snapshot.iter_mut().flat_map(|s| &mut s.devices) {
-        device.responses.remove(&hearing);
+        for name in &steering {
+            device.responses.remove(name);
+        }
     }
     Ok(snapshot)
 }
