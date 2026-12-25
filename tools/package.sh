@@ -90,6 +90,10 @@ binary="target/${TARGET}/release/wrtscope"
 if [[ "$TARGET" == *-linux-musl ]]; then
   export "CC_${TARGET//-/_}=musl-gcc"
 fi
+# The cargo config of a person can have flags such as target-cpu=native. Then the binary would not
+# run on an older computer. A RUSTFLAGS variable that is set, also when empty, replaces them.
+unset CARGO_ENCODED_RUSTFLAGS
+export RUSTFLAGS=""
 run cargo build --release --locked --target "$TARGET"
 
 if [[ "$TARGET" == *-apple-darwin ]]; then
