@@ -108,6 +108,27 @@ mod t {
         assert_eq!(first.entries.len(), 9);
     }
 
+    /// When its buffer is full, the log service can put stale rows before the oldest entry.
+    #[test]
+    fn stale_rows_before_the_oldest_entry_are_not_entries() {
+        let first = next(None, read(rows(10..20, T0), T0));
+        let at = T0 + 2 * MIN;
+        for stale in [&[976_695_354][..], &[809_115_714, 976_695_354], &[25]] {
+            let mut all: Vec<Value> = stale.iter().map(|id| row(*id, at, "x: stale")).collect();
+            all.extend(rows(20..25, at));
+            let second = next(Some(&first), read(all.clone(), at));
+            assert_eq!(second.gap, None, "{stale:?}");
+            assert_eq!(second.covers_from_ms, T0);
+            assert_eq!(ids(&second), [20, 21, 22, 23, 24]);
+            assert_eq!(second.unreadable, stale.len() as u64);
+            assert_eq!(second.buffer_ms, Some(5000));
+            // Entries that are really lost are still counted.
+            all.remove(stale.len());
+            let second = next(Some(&first), read(all, at));
+            assert_eq!(second.gap, Some(Gap::Lost { entries: 1 }));
+        }
+    }
+
     #[test]
     fn a_restart_is_a_gap() {
         let first = next(None, read(rows(10..20, T0), T0));

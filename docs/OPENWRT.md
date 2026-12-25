@@ -220,6 +220,10 @@ entry (Sourced: `ubox/log/syslog.c`). If the oldest entry returned has an id abo
 `cursor + 1`, entries were lost, and a `Gap` is written. An id lower than the cursor, or a
 new boot, means the buffer restarted, which is also a `Gap`.
 
+With a full buffer, a reply can start with one or two stale rows that have any id. This occurred two
+times in a day, and looked like 900 million lost entries (Measured). The ids only go
+up, so all rows before the last step down are dropped and counted as unreadable.
+
 The buffer is 128 KB on a default install and lives in RAM. With a 64 KB
 buffer, real devices held about 650 entries with unbroken ids, covering 46 minutes and
 less, down to **6 minutes** (Measured). Most entries were 802.11k beacon traffic caused by the

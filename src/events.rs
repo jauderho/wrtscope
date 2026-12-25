@@ -69,7 +69,7 @@ pub struct Batch {
     pub last: Option<Cursor>,
     /// Entries that were left out because they are known noise.
     pub skipped: u64,
-    /// Rows that have no id, time or text.
+    /// Rows that have no id, time or text, and stale rows before the oldest entry.
     pub unreadable: u64,
     pub entries: Vec<Entry>,
 }
@@ -106,7 +106,7 @@ impl LogRead {
             .iter()
             .filter(|row| !blank(row))
             .collect();
-        let entries: Vec<Entry> = rows
+        let mut entries: Vec<Entry> = rows
             .iter()
             .filter_map(|row| {
                 let number = |name: &str| row.get(name)?.as_u64();
@@ -120,6 +120,15 @@ impl LogRead {
                 })
             })
             .collect();
+        // The ids of the log service only go up. When its buffer is full, it can put stale rows
+        // with any id before the oldest entry.
+        let stale = entries.windows(2).rposition(|pair| match pair {
+            [a, b] => a.id >= b.id,
+            _ => false,
+        });
+        if let Some(index) = stale {
+            entries.drain(..=index);
+        }
         Some(Self {
             read_ms,
             boot_ms,
