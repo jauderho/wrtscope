@@ -196,6 +196,10 @@ enum Command {
         /// The approval of a person, without a terminal: the same id again
         #[arg(long, value_name = "ID")]
         approve: Option<String>,
+        /// Approve now and wait until this time, 24 hours at most: <n>m, <n>h or
+        /// YYYY-MM-DDThh:mm:ssZ
+        #[arg(long, value_name = "WHEN")]
+        at: Option<String>,
         /// Show the calls, and send none
         #[arg(long)]
         dryrun: bool,
@@ -595,8 +599,9 @@ fn dispatch(ctx: &Ctx, command: Command, out: &mut String) -> Result<u8> {
         Command::Apply {
             id,
             approve,
+            at,
             dryrun,
-        } => change::apply_command(ctx, out, &id, approve.as_deref(), dryrun),
+        } => change::apply_command(ctx, out, &id, approve.as_deref(), at.as_deref(), dryrun),
         Command::Undo {
             id,
             approve,

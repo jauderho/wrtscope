@@ -126,6 +126,9 @@ first, and scan one device at a time. A scan can stop a radio. When the output h
 radio sends nothing since the scan, tell the owner at once and give the restart command. Do not
 run it without their approval.
 
+The clients of the radio lose the connection for some seconds. Offer `--at` for a quiet time, and
+say the time in the time zone of the person: `--at` uses UTC.
+
 `wrtscope apply` records the predictions, makes the change, and watches the radio. When a check
 fails, the device gets the old config back. Then report the result line:
 

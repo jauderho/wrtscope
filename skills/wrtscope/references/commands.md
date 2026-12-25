@@ -551,8 +551,14 @@ Makes one proposed change, after a person approved it. `--dryrun` shows the call
 none. Without a terminal, `--approve` with the same id is the approval of the person. Exit `0`
 when the change was kept, `1` when it was rolled back or is open, `2` when nothing was sent.
 
+`--at` waits until a quiet time in the next 24 hours: `90m`, `6h` or a UTC time. The approval comes
+first. After the wait, the proposal must still be there, and the newest snapshot must not be older
+than 30 minutes, so `wrtscope collect` must run during the wait. The computer must stay awake.
+Ctrl-C stops the wait, and nothing is changed.
+
 ```sh
 wrtscope apply c-0123456789ab --dryrun
+wrtscope apply c-0123456789ab --at 2026-01-02T03:00:00Z
 ```
 
 ## undo

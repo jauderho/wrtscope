@@ -556,7 +556,10 @@ out or weaken security.
   terminal, `apply` shows the exact change and asks. Elsewhere it needs `--approve` with the
   hash of the proposal.
 - **Production is the default assumption.** Each proposal names the clients that lose their
-  connection. `apply --at`, to set a quiet time, is planned.
+  connection. `apply --at` starts it at a quiet
+  time, up to 24 hours later. The person approves first. After the wait, all checks run again with
+  the newest snapshot, and an edited config or another change stops it. wrtscope must stay open and
+  the computer awake: a start that is more than 5 minutes late does not occur.
 - **`INDET` never leads to a change.** Neither does a threshold that is still graded Assumed.
   So `propose` stays silent until the owner sets a limit of their own under `[improve]` in the
   config, one for each action. That makes it a decision of the owner, and not a guess of wrtscope.
@@ -619,7 +622,7 @@ Other differences:
 | `explain <rule>` | New. Prints the page about one rule: what it means, what else can cause it, and what disproves it |
 | `config audit-helper` | New, not built. Prints the optional audit script for review |
 | `propose` | New, offline. Turns findings into proposals, or says why there is none |
-| `apply <id>` | New. Makes one approved change. `--dryrun` prints the calls and makes none |
+| `apply <id>` | New. Makes one approved change. `--at` waits for a quiet time. `--dryrun` prints the calls and makes none |
 | `undo <id>` | New. Restores the values from before a change |
 | `changes` | New. Lists the changes and how each ended. `--resolve` reads the device to settle an open one. `--clear` permits changes again after a rollback |
 | `doctor --device` | Checks reachability and TLS. **Fails if the read-only login can write**, by asking `session.access` about write permissions. Lists what the write login may change, if there is one |

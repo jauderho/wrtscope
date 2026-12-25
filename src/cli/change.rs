@@ -26,12 +26,19 @@ use wrtscope::types::{now_unix_millis, utc};
 use wrtscope::uci;
 
 use super::collect::key_path;
+use super::diff::{absolute, span_ms};
 use super::series::load_trimmed;
 use super::{CLEAN, CONTENT, COULD_NOT_RUN, Ctx, env, json, ledger as read_ledger, warn};
 
 const HOUR_MS: u64 = 3_600_000;
 /// Values that settle a prediction: two hours at one each 15 minutes.
 const MIN_SAMPLES: usize = 8;
+/// The longest wait of `--at`. The evidence and a scan are not older than this either.
+const MAX_WAIT_MS: u64 = 24 * HOUR_MS;
+/// A start that is later than this is not the time that the person approved.
+const MAX_LATE_MS: u64 = 5 * 60_000;
+/// Time between two looks at the clock. One long sleep would not see that the computer slept.
+const LOOK: Duration = Duration::from_secs(5);
 
 struct Started(Instant);
 
@@ -320,6 +327,22 @@ fn device<'a>(inventory: &'a Inventory, name: &str) -> Result<&'a Device> {
         .with_context(|| format!("no device named {name} in the config"))
 }
 
+/// The write login of `target`, and with `all` the read login of each other device.
+fn logins(
+    inventory: &Inventory,
+    target: &Device,
+    all: bool,
+) -> Result<(DeviceAccess, Vec<(String, DeviceAccess)>)> {
+    let access = target.apply_access(inventory.timeout, &env)?;
+    let mut others = Vec::new();
+    for other in inventory.devices.iter().filter(|d| d.name != target.name) {
+        if all {
+            others.push((other.name.clone(), other.access(inventory.timeout, &env)?));
+        }
+    }
+    Ok((access, others))
+}
+
 /// Runs `order` and writes each step down. The id of the change is in `change`.
 fn execute(
     data: &Data,
@@ -330,14 +353,8 @@ fn execute(
 ) -> Result<Change> {
     let inventory = &data.inventory;
     let target = device(inventory, &change.device)?;
-    let access = target.apply_access(inventory.timeout, &env)?;
-    let mut accesses = Vec::new();
     // An undo must not wait for another device that is down.
-    if change.undoes.is_none() {
-        for other in inventory.devices.iter().filter(|d| d.name != target.name) {
-            accesses.push((other.name.clone(), other.access(inventory.timeout, &env)?));
-        }
-    }
+    let (access, accesses) = logins(inventory, target, change.undoes.is_none())?;
     let secrets = Fingerprinter::load_or_create(&key_path(inventory))?;
     let session =
         WriteSession::connect(&access).with_context(|| format!("{}: write login", target.name))?;
@@ -455,27 +472,22 @@ fn finish(out: &mut String, change: &Change) -> Result<u8> {
     })
 }
 
-pub(super) fn apply_command(
-    ctx: &Ctx,
-    out: &mut String,
-    id: &str,
-    approve: Option<&str>,
-    dry: bool,
-) -> Result<u8> {
+/// A proposal that can start now.
+struct Ready {
+    data: Data,
+    proposal: Proposal,
+    waiting: Vec<String>,
+    anchor_ms: u64,
+}
+
+/// Everything that can be checked without a device. With `--at` it runs again after the wait.
+fn ready(ctx: &Ctx, id: &str) -> Result<Ready> {
     let data = load(ctx)?;
-    let Some(proposal) = data.outcome.proposals.iter().find(|p| p.id == id) else {
+    let Some(proposal) = data.outcome.proposals.iter().find(|p| p.id == id).cloned() else {
         bail!(
             "there is no proposal {id} now. An edit of the config or new data makes a proposal void: run `wrtscope propose`"
         );
     };
-    let order = Order {
-        radio: proposal.radio.clone(),
-        from: proposal.from,
-        to: proposal.to,
-        config: Some(proposal.config.clone()),
-    };
-    let text = describe(proposal);
-    // Before the approval, so that nobody approves what cannot start.
     let access = device(&data.inventory, &proposal.device)?
         .apply_username
         .is_some();
@@ -501,34 +513,137 @@ pub(super) fn apply_command(
         bail!("{why}");
     }
     let anchor_ms = data.snapshots.last().map_or(0, |s| s.taken_ms);
-    predictions(proposal, now_ms, anchor_ms)?;
+    predictions(&proposal, now_ms, anchor_ms)?;
+    Ok(Ready {
+        data,
+        proposal,
+        waiting,
+        anchor_ms,
+    })
+}
+
+/// The time that `--at WHEN` means.
+fn start_at(when: &str, now_ms: u64) -> Result<u64> {
+    // A date alone would be midnight UTC, which few people mean.
+    let full = || absolute(when).filter(|_| when.len() > 10);
+    let relative = span_ms(when).map(|span| now_ms.saturating_add(span));
+    let Some(start) = relative.or_else(full) else {
+        bail!("cannot read the time {when:?}: use <n>m, <n>h or YYYY-MM-DDThh:mm:ssZ (UTC)");
+    };
+    if start <= now_ms {
+        bail!("{} is not in the future", utc(start));
+    }
+    if start - now_ms > MAX_WAIT_MS {
+        bail!("{} is more than 24 hours away", utc(start));
+    }
+    Ok(start)
+}
+
+/// Waits until `start`. `Err` when the computer was asleep at that time.
+fn wait(
+    start: u64,
+    mut now: impl FnMut() -> Option<u64>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<()> {
+    loop {
+        let now_ms = now().context("cannot read the clock")?;
+        if now_ms > start.saturating_add(MAX_LATE_MS) {
+            bail!(
+                "it is {}, and the change was approved for {}: this computer was asleep. Nothing \
+                 was changed",
+                utc(now_ms),
+                utc(start)
+            );
+        }
+        let Some(left) = start.checked_sub(now_ms).filter(|ms| *ms > 0) else {
+            return Ok(());
+        };
+        sleep(LOOK.min(Duration::from_millis(left)));
+    }
+}
+
+pub(super) fn apply_command(
+    ctx: &Ctx,
+    out: &mut String,
+    id: &str,
+    approve: Option<&str>,
+    at: Option<&str>,
+    dry: bool,
+) -> Result<u8> {
+    // Before the approval, so that nobody approves what cannot start.
+    let mut now = ready(ctx, id)?;
+    let mut text = describe(&now.proposal);
+    let now_ms = now_unix_millis().context("cannot read the clock")?;
+    let start = at.map(|when| start_at(when, now_ms)).transpose()?;
+    if let Some(start) = start {
+        let minutes = (start - now_ms).div_ceil(60_000);
+        writeln!(
+            text,
+            "  starts at {}, in {} h {} min, when this proposal is still valid then",
+            utc(start),
+            minutes / 60,
+            minutes % 60
+        )?;
+    }
     if dry {
-        dryrun(out, &text, &order, known_timer(&data, proposal))?;
+        let timer = known_timer(&now.data, &now.proposal);
+        dryrun(out, &text, &order(&now.proposal), timer)?;
         return Ok(CLEAN);
     }
-    let approved = approval(&text, id, approve)?;
+    if start.is_some() {
+        // A password that is missing must not be found in the night.
+        let inventory = &now.data.inventory;
+        logins(inventory, device(inventory, &now.proposal.device)?, true)?;
+    }
+    let mut approved = approval(&text, id, approve)?;
+    if let Some(start) = start {
+        warn(&format!(
+            "waiting until {}. Keep this computer awake, and `wrtscope collect` running. Ctrl-C \
+             stops it, and nothing is changed",
+            utc(start)
+        ));
+        wait(start, now_unix_millis, std::thread::sleep)?;
+        now = ready(ctx, id).context("nothing was changed")?;
+        approved = format!("{approved} at {}, for {}", utc(now_ms), utc(start));
+    }
+    let Ready {
+        data,
+        proposal,
+        waiting,
+        anchor_ms,
+    } = now;
     // The person took time. The prediction must be older than the change, and not much older.
     let now_ms = now_unix_millis().context("cannot read the clock")?;
-    let entries = predictions(proposal, now_ms, anchor_ms)?;
+    let entries = predictions(&proposal, now_ms, anchor_ms)?;
+    let order = order(&proposal);
     let change = Change {
         schema: CHANGE_SCHEMA,
         id: format!("{id}@{now_ms}"),
         at_ms: now_ms,
         state: State::Started,
         why: "started".to_string(),
-        device: proposal.device.clone(),
-        mac: proposal.mac.clone(),
-        radio: proposal.radio.clone(),
+        device: proposal.device,
+        mac: proposal.mac,
+        radio: proposal.radio,
         from: proposal.from,
         to: proposal.to,
         approved,
-        evidence: proposal.evidence.clone(),
+        evidence: proposal.evidence,
         prediction: entries.first().map(|e| e.id.clone()),
         undoes: None,
         timer_s: None,
     };
     let done = execute(&data, &order, change, &entries, &waiting)?;
     finish(out, &done)
+}
+
+fn order(proposal: &Proposal) -> Order {
+    Order {
+        radio: proposal.radio.clone(),
+        from: proposal.from,
+        to: proposal.to,
+        config: Some(proposal.config.clone()),
+    }
 }
 
 fn find(store: &Store, id: &str) -> Result<Change> {
@@ -731,6 +846,64 @@ mod tests {
             (None, Some(50.0))
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_start_is_in_the_next_24_hours() -> Result<()> {
+        // 2026-01-01T00:00:00Z.
+        let now = 1_767_225_600_000;
+        assert_eq!(start_at("90m", now)?, now + 90 * 60_000);
+        assert_eq!(start_at("24h", now)?, now + 24 * HOUR_MS);
+        // A time in seconds is the end of that second.
+        assert_eq!(
+            start_at("2026-01-01T03:00:00Z", now)?,
+            now + 3 * HOUR_MS + 999
+        );
+        for (bad, part) in [
+            ("0m", "not in the future"),
+            ("2025-12-31T23:59:59Z", "not in the future"),
+            ("25h", "more than 24 hours"),
+            ("1441m", "more than 24 hours"),
+            ("2026-01-02", "cannot read"),
+            ("03:00", "cannot read"),
+            ("2026-01-01T03:00:00", "cannot read"),
+            ("-1h", "cannot read"),
+            ("", "cannot read"),
+        ] {
+            let Err(error) = start_at(bad, now) else {
+                bail!("{bad:?} was accepted");
+            };
+            assert!(error.to_string().contains(part), "{bad:?}: {error}");
+        }
+        Ok(())
+    }
+
+    /// Runs `wait` from 0 with a clock that also jumps by `jump_ms` at the first sleep.
+    fn waited(start: u64, jump_ms: u64) -> (Result<()>, u64) {
+        let clock = std::cell::Cell::new(0u64);
+        let mut jump = jump_ms;
+        let done = wait(
+            start,
+            || Some(clock.get()),
+            |time| {
+                let ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+                clock.set(clock.get() + ms + std::mem::take(&mut jump));
+            },
+        );
+        (done, clock.get())
+    }
+
+    #[test]
+    fn a_wait_ends_at_the_start_or_refuses() {
+        let (done, at) = waited(3 * HOUR_MS + 7, 0);
+        assert!(done.is_ok());
+        assert_eq!(at, 3 * HOUR_MS + 7, "not before and not after");
+        // The computer sleeps for some time. 5 minutes late is the most.
+        let slept = |late: u64| waited(HOUR_MS, HOUR_MS - 5000 + late).0;
+        assert!(slept(0).is_ok());
+        assert!(slept(MAX_LATE_MS).is_ok());
+        let why = slept(MAX_LATE_MS + 1).map_err(|e| e.to_string());
+        assert!(why.is_err_and(|e| e.contains("was asleep")));
     }
 
     #[test]

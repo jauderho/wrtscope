@@ -16,7 +16,7 @@ mod t {
     use wrtscope::propose::{Bound, Guard, Limits, MAX_SCAN_AGE_MS, Outcome, propose};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
     use wrtscope::store::Store;
-    use wrtscope::types::{Mac, Site, now_unix_millis};
+    use wrtscope::types::{Mac, Site, now_unix_millis, utc};
 
     const T0: u64 = 1_768_046_400_000;
     const QUARTER: u64 = 900_000;
@@ -1630,6 +1630,97 @@ mod t {
             &["apply", &id, "--approve", &id],
             "older than 30 minutes",
         );
+    }
+
+    /// `--at` some seconds from now. `during` runs while the command waits.
+    fn apply_later(home: &Home, id: &str, during: impl FnOnce()) -> String {
+        let start = utc(now_unix_millis().unwrap() + 3000);
+        std::thread::scope(|scope| {
+            let args = ["apply", id, "--approve", id, "--at", &start];
+            let waiting = scope.spawn(move || {
+                let begun = std::time::Instant::now();
+                (home.run(&args), begun.elapsed())
+            });
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            assert!(!waiting.is_finished());
+            during();
+            let ((code, out, err), time) = waiting.join().unwrap();
+            assert_eq!(code, 2, "{out}");
+            assert!(time.as_secs() >= 2, "{time:?}");
+            assert!(err.contains(&format!("waiting until {start}")), "{err}");
+            err
+        })
+    }
+
+    fn approved() -> (Vec<Snapshot>, String, Home) {
+        let snapshots = fresh();
+        let id = propose(&snapshots, LIMIT).proposals[0].id.clone();
+        let home = Home::new(ASK, &snapshots);
+        (snapshots, id, home)
+    }
+
+    #[test]
+    fn a_later_start_goes_on_when_nothing_changed() {
+        let (_, id, home) = approved();
+        // As far as the device, which does not answer.
+        let err = apply_later(&home, &id, || {});
+        assert!(err.contains("write login"), "{err}");
+    }
+
+    #[test]
+    fn a_later_start_sees_an_edit_of_the_config() {
+        let (snapshots, id, home) = approved();
+        let err = apply_later(&home, &id, || {
+            let mut newest = snapshots[12].clone();
+            newest.taken_ms += 30_000;
+            let uci = &mut newest.devices[0].responses["uci.wireless"];
+            uci["values"]["main"]["isolate"] = json!("1");
+            home.store().append(&newest).unwrap();
+        });
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert!(err.contains("there is no proposal"), "{err}");
+    }
+
+    #[test]
+    fn a_later_start_sees_another_change() {
+        let (_, id, home) = approved();
+        let err = apply_later(&home, &id, || {
+            let line = change("c-1@1", State::Open);
+            let added = home.store().append_change(&line, |_, _| None);
+            added.unwrap().unwrap();
+        });
+        assert!(err.contains("not settled"), "{err}");
+        assert!(home.store().ledger().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_later_start_is_shown_and_refused_early() {
+        let (_, id, home) = approved();
+        let (code, out, err) = home.run(&["apply", &id, "--at", "90m", "--dryrun"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains(", in 1 h 30 min, when this proposal"), "{out}");
+        for (args, part) in [
+            // Without an approval, so that a fault here cannot wait for a day.
+            (&["--at", "25h"][..], "24 hours"),
+            (&["--at", "3m"], "a person must approve"),
+        ] {
+            let (code, _, err) = home.run(&[&["apply", id.as_str()], args].concat());
+            assert_eq!(code, 2);
+            assert!(err.contains(part), "{part}: {err}");
+        }
+        // A password that is missing is found before the wait.
+        let output = Command::new(env!("CARGO_BIN_EXE_wrtscope"))
+            .env_clear()
+            .env("HOME", home.0.path())
+            .env("WRTSCOPE_CONFIG", home.0.path().join("config.toml"))
+            .env("WRTSCOPE_APPLY_PASSWORD", "y")
+            .current_dir(home.0.path())
+            .args(["apply", &id, "--approve", &id, "--at", "3m"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(err.contains("WRTSCOPE_PASSWORD"), "{err}");
+        assert!(!err.contains("waiting until"), "{err}");
     }
 
     #[test]

@@ -19,7 +19,7 @@ use super::{CLEAN, CONTENT, Ctx, json, ledger, logs};
 pub(super) const DAY_MS: u64 = 86_400_000;
 
 /// `YYYY-MM-DD` or `YYYY-MM-DDThh:mm:ssZ`, as the last ms that it names.
-fn absolute(text: &str) -> Option<u64> {
+pub(super) fn absolute(text: &str) -> Option<u64> {
     let number = |from: usize, to: usize| -> Option<u64> { text.get(from..to)?.parse().ok() };
     let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
     let midnight = utc_midnight(year, month, day)?;

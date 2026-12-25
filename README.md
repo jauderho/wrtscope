@@ -69,6 +69,7 @@ wrtscope collect --neighbors --device ap-office   # a scan disturbs clients for 
 wrtscope propose                # the change that the evidence supports, or why there is none
 wrtscope apply <ID> --dryrun    # the calls, without sending them
 wrtscope apply <ID>             # shows the change, and asks you to type the id
+wrtscope apply <ID> --at 6h     # the same, but it starts 6 hours later
 wrtscope changes                # what was changed, and how it ended
 wrtscope undo <CHANGE>
 ```
