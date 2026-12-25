@@ -531,6 +531,16 @@ tests.
 | Adjust steering | `dawn` or `usteer` thresholds and kicking | 8, 25, 26 | Same daemon version on all APs |
 | Enlarge the log buffer | `system` `log_size` | Event coverage | Enough free memory |
 
+**The last four actions are not built**, because a change needs a measured problem and a number that
+shows the effect:
+
+| Action | What is missing |
+|---|---|
+| Correct WLAN options | No metric shows the effect of `dtim_period`, `ieee80211k` or `ieee80211w`. Only `legacy_rates` could be graded, by airtime. On the access points that were read, all four had good or default values (Measured) |
+| Adjust association limits | A week of client signal history. A limit that is too strict locks clients out, and no metric shows a client that is not there |
+| Adjust steering | A write to the config of the daemon on all access points at once, which is more than one change on one device |
+| Enlarge the log buffer | Write access to `system`, which is more than Wi-Fi, and a restart of the log service that clears the log. Entries were lost only when nothing collected for 25 minutes (Measured). A poll every 2 minutes, or remote syslog, prevents this without a change |
+
 **Advice only.** These findings give a person instructions and never an action: firmware (11),
 cables, PoE and ports (27 to 30), CPU, heat and reboots (31 to 33), mesh placement (35), WAN
 (36), client devices (22, 23), and a radio that failed to start.
