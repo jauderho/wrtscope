@@ -750,8 +750,9 @@ newest 100 snapshots, which is 25 hours at one each 15 minutes. Limits:
   `lan4`). Ports behind a `swconfig` switch have no counters, so they are `INDET`. The
   spanning tree state comes from the bridge port of the same names: Info when a port is blocked in
   the newest two reads. Changes of the state are not counted, because the kernel has no counter.
-  A real loop in a container gave the blocked state through the read-only ACL (Measured). The
-  sampled devices have STP off and no blocked port (Measured).
+  Tested with two containers as switches and two links between them, on x86_64 and arm64: one port
+  is reported, the finding ends when the other link fails, and it comes back with the link
+  (Measured). The sampled devices have STP off and no blocked port (Measured).
 - Rule 35 is `INDET` for the signal-to-noise ratio where noise is not reported. Link losses are
   counted there too. They come from `connected_time` and the list of peers in each read, so more
   losses between two reads count as one. The limit of three in 24 hours is uniscope's. Tested on

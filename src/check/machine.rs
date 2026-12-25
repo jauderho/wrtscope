@@ -351,13 +351,15 @@ fn blocked_ports(report: &mut Report, track: &Track) {
             continue;
         }
         let run = track.shots.iter().rev();
-        let run: Vec<u64> = run
+        let mut run: Vec<u64> = run
             .take_while(|shot| state(shot, port) == Ok(true))
             .map(|shot| shot.at_ms)
             .collect();
         if run.len() < BLOCKED_READS {
             continue;
         }
+        // Oldest first.
+        run.reverse();
         report.find(
             PORT_ERRORS,
             Severity::Info,

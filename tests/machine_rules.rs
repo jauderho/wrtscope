@@ -580,6 +580,8 @@ mod t {
         let report = last(2, "4\n");
         let text = one(&report, PORTS, Severity::Info);
         assert!(text.contains("newest 2 reads; threshold: 2"), "{text}");
+        let window = "1970-01-01T01:00:00Z to 1970-01-01T01:15:00Z";
+        assert!(text.contains(window), "{text}");
         assert!(of(&report, PORTS)[0].summary().contains("ap-one lan1"));
         // A new link is blocked for some seconds, and a port without a link is state 0.
         quiet(&last(1, "4"), PORTS);
