@@ -527,17 +527,16 @@ tests.
 | Set channel width, one step narrower | `wireless` `htmode` | 3, 6, 15, 16, 19 | A fixed channel, a scan, and enough free air for half the width |
 | Lower the transmit power by 3 dB | `wireless` `txpower` | 4, 5, 15, 21, 24 | Within `txpowerlist`, a fixed channel, and DAWN. Clients near the edge keep enough signal |
 | Correct WLAN options | `legacy_rates`, `dtim_period`, `ieee80211k`, `ieee80211w` | 9 | No current client depends on the old value |
-| Adjust association limits | `rssi_reject_assoc_rssi`, `rssi_ignore_probe_request` | 7 | Client signal history covers a week |
+| Refuse weak clients | `wireless` `rssi_reject_assoc_rssi` | 7, 21, 24, 25 | A fixed channel, DAWN, and a week in which another AP heard each weak client well |
 | Adjust steering | `dawn` or `usteer` thresholds and kicking | 8, 25, 26 | Same daemon version on all APs |
 | Enlarge the log buffer | `system` `log_size` | Event coverage | Enough free memory |
 
-**The last four actions are not built**, because a change needs a measured problem and a number that
+**The other three actions are not built**, because a change needs a measured problem and a number that
 shows the effect:
 
 | Action | What is missing |
 |---|---|
 | Correct WLAN options | No metric shows the effect of `dtim_period`, `ieee80211k` or `ieee80211w`. Only `legacy_rates` could be graded, by airtime. On the access points that were read, all four had good or default values (Measured) |
-| Adjust association limits | A week of client signal history. A limit that is too strict locks clients out, and no metric shows a client that is not there |
 | Adjust steering | A write to the config of the daemon on all access points at once, which is more than one change on one device |
 | Enlarge the log buffer | Write access to `system`, which is more than Wi-Fi, and a restart of the log service that clears the log. Entries were lost only when nothing collected for 25 minutes (Measured). A poll every 2 minutes, or remote syslog, prevents this without a change |
 
@@ -772,8 +771,8 @@ snapshots of a real access point (Measured).
 
 ### Phase 6: improve
 
-**Three actions are built: a fixed channel, a narrower channel, and less power.** The other actions
-of the catalog are plans. All were tested with the real rpcd and uhttpd of OpenWrt 25.12.7 in a container, with a made-up radio
+**Four actions are built: a fixed channel, a narrower channel, less power, and a limit for weak
+clients.** The other actions of the catalog are plans. The first three were tested with the real rpcd and uhttpd of OpenWrt 25.12.7 in a container, with a made-up radio
 that follows the config, also with an undo and with a radio that does not come up. For the width and
 the power, a radio that ignores the new value was tested too. For the channel: `apply` is
 killed in the window, someone applies without rollback, and the config was edited, also by a
@@ -838,6 +837,28 @@ the new value. Still open:
 - A client selects its access point, so less power does not force a move. The 3 dB, the 6 dB and
   the least power of 10 dBm are not calibrated. On recorded data of real access points it found no
   such client. It never proposes more power.
+
+**A limit for weak clients** is for the same problem. hostapd then refuses a client that it hears
+weaker than the limit, so the client must use another access point:
+
+- It needs `refuse_weaker_than_dbm` under `[improve]`, from -90 to -75. This is the value that is
+  set. It comes after less power and before the width.
+- The problem is the same as for less power, with a client that is weaker than the limit.
+- It can lock a client out, so it needs a week: 48 reads or more in each of the last 7 days, with the
+  hearing map. When a client was weaker than 3 dB above the limit in 3 reads or more, and no other
+  access point heard it at 6 dB above the limit or better, there is no proposal. These numbers are
+  not calibrated.
+- A new client, or one that was away in that week, can still be locked out, and no metric shows a
+  client that is not there. The proposal says so.
+- It never changes a limit that a person set. The undo removes the option again.
+- hostapd refuses at the association only, so a connected client stays (Sourced:
+  `src/ap/ieee802_11.c`). The restart of the radio makes all clients connect again.
+- hostapd uses the limit only when it was built with MBO, and does not tell it. The health check
+  takes the limit from `network.wireless.status`, which shows what netifd gave to hostapd. The
+  Wi-Fi scripts of 23.05.5 and 25.12.7 report it in a container without a radio (Measured). The
+  grade shows if it has an effect.
+- `apply` and `undo` of this action were tested on a fake device only, and not with the real rpcd or
+  on a real radio. On the recorded data of real access points there was no such client.
 
 `propose`, `apply`, `undo`, the write login and the action catalog. Start with one action, the
 fixed channel, and add the others one by one.

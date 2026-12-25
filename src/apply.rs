@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::action::{Channel, Power, RadioName, Setting, WriteCall, channel_of, setting_like};
+use crate::action::{
+    Channel, Power, RadioName, Refuse, Setting, WriteCall, channel_of, setting_like,
+};
 use crate::fingerprint::Fingerprinter;
 use crate::propose::{address, config_hash, config_hash_with};
 use crate::radio::{op_class_width, width};
@@ -112,7 +114,7 @@ pub fn timer_s(sections: &[Section], radio: &RadioName, to: &Setting) -> u32 {
     match to {
         Setting::Channel(to) => timeout_s(*to, wide()),
         Setting::Width(mode) => timeout_s(channel(), mode.width()),
-        Setting::Power(_) => timeout_s(channel(), wide()),
+        Setting::Power(_) | Setting::Refuse(_) => timeout_s(channel(), wide()),
     }
 }
 
@@ -140,16 +142,21 @@ struct OnAir {
     width: Option<u64>,
     /// In dBm. `None` when it was not asked for, or iwinfo does not tell it.
     txpower: Option<i64>,
+    /// `rssi_reject_assoc_rssi` that netifd gave to hostapd. hostapd itself does not tell it.
+    refuse: Option<i64>,
 }
 
 /// Each interface of `radio`. `Err` when one of them does not transmit. `power` also asks
 /// iwinfo for the power, which only a change of the power needs.
 fn on_air(device: &impl Fetcher, radio: &RadioName, power: bool) -> Result<Vec<OnAir>, String> {
     let status = read(device, &Source::WirelessStatus)?;
-    let ifaces = status
-        .get(radio.as_str())
+    let body = status.get(radio.as_str());
+    let ifaces = body
         .and_then(|r| r.get("interfaces")?.as_array())
         .ok_or("the radio is not in network.wireless.status")?;
+    let refuse = body
+        .and_then(|r| r.get("config")?.get("rssi_reject_assoc_rssi"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
     let mut out = Vec::new();
     for iface in ifaces {
         let name = iface
@@ -169,6 +176,7 @@ fn on_air(device: &impl Fetcher, radio: &RadioName, power: bool) -> Result<Vec<O
             channel: channel.ok_or_else(|| format!("{name}: the channel is not known"))?,
             width: class.and_then(op_class_width),
             txpower: power.then(|| txpower(device, name)).flatten(),
+            refuse,
         });
     }
     if out.is_empty() {
@@ -238,6 +246,19 @@ fn as_wanted(
         }
         // An undo can restore an option that is not set, and then there is no number to compare.
         Setting::Power(_) if undo => Ok(()),
+        Setting::Refuse(refuse) => {
+            let want = match refuse {
+                Refuse::Never => None,
+                Refuse::Below(n) => Some(i64::from(*n)),
+            };
+            if air.iter().any(|a| a.refuse != want) {
+                return Err("the limit for weak clients is not in effect".to_string());
+            }
+            match channel {
+                Some(Channel::Fixed(n)) if !undo => on(n),
+                _ => Ok(()),
+            }
+        }
         Setting::Power(power) => {
             if let Power::Dbm(want) = power {
                 let want = i64::from(*want);
@@ -380,7 +401,9 @@ pub fn run(
         if setting_like(&sections, &order.radio, &order.to) != Some(order.from) {
             let address = address(&order.radio, &order.to);
             return Err(match order.from {
-                Setting::Power(Power::Unset) => format!("{address} is set now"),
+                Setting::Power(Power::Unset) | Setting::Refuse(Refuse::Never) => {
+                    format!("{address} is set now")
+                }
                 from => format!("{address} is not {from} any more"),
             });
         }

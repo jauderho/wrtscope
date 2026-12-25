@@ -154,6 +154,37 @@ impl fmt::Display for Power {
     }
 }
 
+/// The `rssi_reject_assoc_rssi` of a `wifi-device` section: hostapd refuses a client that it hears
+/// weaker than this, in dBm. Without the option, every client can connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refuse {
+    Never,
+    Below(i8),
+}
+
+impl Refuse {
+    /// Values that wrtscope sets. A stricter one would refuse clients that work well.
+    pub const RANGE: std::ops::RangeInclusive<i8> = -90..=-75;
+
+    /// `None` for a text that is not in `RANGE`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let value = text.parse().ok().filter(|n| Self::RANGE.contains(n))?;
+        // The undo writes the same text again.
+        (value.to_string() == text).then_some(Self::Below(value))
+    }
+}
+
+impl fmt::Display for Refuse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Never => f.write_str("not set"),
+            Self::Below(n) => write!(f, "{n} dBm"),
+        }
+    }
+}
+
 /// The value of one option that can be changed. In JSON it is the value alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -161,6 +192,7 @@ pub enum Setting {
     Channel(Channel),
     Width(HtMode),
     Power(Power),
+    Refuse(Refuse),
 }
 
 impl Setting {
@@ -171,6 +203,7 @@ impl Setting {
             Self::Channel(_) => "channel",
             Self::Width(_) => "htmode",
             Self::Power(_) => "txpower",
+            Self::Refuse(_) => "rssi_reject_assoc_rssi",
         }
     }
 
@@ -180,7 +213,8 @@ impl Setting {
     #[must_use]
     pub fn uci_text(&self) -> String {
         match self {
-            Self::Power(Power::Unset) => String::new(),
+            Self::Power(Power::Unset) | Self::Refuse(Refuse::Never) => String::new(),
+            Self::Refuse(Refuse::Below(n)) => n.to_string(),
             Self::Power(Power::Dbm(n)) => n.to_string(),
             Self::Channel(channel) => channel.to_string(),
             Self::Width(mode) => mode.to_string(),
@@ -194,6 +228,7 @@ impl fmt::Display for Setting {
             Self::Channel(channel) => channel.fmt(f),
             Self::Width(mode) => mode.fmt(f),
             Self::Power(power) => power.fmt(f),
+            Self::Refuse(refuse) => refuse.fmt(f),
         }
     }
 }
@@ -213,6 +248,12 @@ impl From<HtMode> for Setting {
 impl From<Power> for Setting {
     fn from(power: Power) -> Self {
         Self::Power(power)
+    }
+}
+
+impl From<Refuse> for Setting {
+    fn from(refuse: Refuse) -> Self {
+        Self::Refuse(refuse)
     }
 }
 
@@ -341,6 +382,19 @@ pub fn power_of(sections: &[Section], radio: &RadioName) -> Option<Power> {
     }
 }
 
+/// The `rssi_reject_assoc_rssi` option of a radio. `None` when the radio has no section, or the
+/// value is not one that wrtscope sets.
+#[must_use]
+pub fn refuse_of(sections: &[Section], radio: &RadioName) -> Option<Refuse> {
+    match radio_section(sections, radio)?
+        .options
+        .get("rssi_reject_assoc_rssi")
+    {
+        None => Some(Refuse::Never),
+        Some(value) => Refuse::parse(&crate::uci::text(value)?),
+    }
+}
+
 /// The `channel` option of a radio in the sections of `wireless`. `None` when it is not set or
 /// is not a channel.
 #[must_use]
@@ -349,7 +403,7 @@ pub fn channel_of(sections: &[Section], radio: &RadioName) -> Option<Channel> {
 }
 
 /// The present value of the option that `like` is about. `None` when it is not a value of that
-/// kind. A channel or htmode that is not set is also `None`. A power that is not set is a value.
+/// kind. A channel or htmode that is not set is also `None`. The other two can be not set.
 #[must_use]
 pub fn setting_like(sections: &[Section], radio: &RadioName, like: &Setting) -> Option<Setting> {
     let text = || radio_option(sections, radio, like.option());
@@ -357,5 +411,6 @@ pub fn setting_like(sections: &[Section], radio: &RadioName, like: &Setting) -> 
         Setting::Channel(_) => Channel::parse(&text()?).map(Setting::Channel),
         Setting::Width(_) => HtMode::parse(&text()?).map(Setting::Width),
         Setting::Power(_) => power_of(sections, radio).map(Setting::Power),
+        Setting::Refuse(_) => refuse_of(sections, radio).map(Setting::Refuse),
     }
 }

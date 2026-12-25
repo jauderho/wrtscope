@@ -7,7 +7,7 @@ mod t {
     use std::time::Duration;
 
     use serde_json::{Value, json};
-    use wrtscope::action::{self, Channel, HtMode, Power, RadioName, Setting, WriteCall};
+    use wrtscope::action::{self, Channel, HtMode, Power, RadioName, Refuse, Setting, WriteCall};
     use wrtscope::apply::{
         CHANGE_SCHEMA, Change, Clock, End, Order, State, WriteError, Writer, all_on_air, blocked,
         current, resolved, run, timeout_s, timer_s,
@@ -62,6 +62,10 @@ mod t {
         Power(i64),
         /// After a change, iwinfo tells no power.
         NoPower,
+        /// After a change, netifd still tells the old limit for weak clients.
+        OldLimit,
+        /// netifd tells the limit for weak clients as a text.
+        TextLimit,
     }
 
     /// The power of a radio with no `txpower` in the file.
@@ -83,6 +87,10 @@ mod t {
         txpower: RefCell<String>,
         /// The txpower at the start. Another one in the file is a change.
         start_power: &'static str,
+        /// The limit for weak clients in the file. Empty when the option is not set.
+        refuse: RefCell<String>,
+        /// The limit at the start. Another one in the file is a change.
+        start_refuse: &'static str,
         /// What iwinfo tells before a change, when it is not what the file says.
         power_before: Option<Option<i64>>,
         staged: RefCell<Option<Staged>>,
@@ -94,8 +102,8 @@ mod t {
         sent: RefCell<Vec<&'static str>>,
     }
 
-    /// Channel, htmode and txpower.
-    type Staged = (String, String, String);
+    /// Channel, htmode, txpower and the limit for weak clients.
+    type Staged = (String, String, String, String);
 
     impl Device {
         fn new(faults: &[Fault]) -> Self {
@@ -109,6 +117,8 @@ mod t {
                 country: RefCell::new("DE".to_string()),
                 txpower: RefCell::new(String::new()),
                 start_power: "",
+                refuse: RefCell::new(String::new()),
+                start_refuse: "",
                 power_before: None,
                 staged: RefCell::new(None),
                 saved: RefCell::new(None),
@@ -132,6 +142,15 @@ mod t {
             Self {
                 txpower: RefCell::new(txpower.to_string()),
                 start_power: txpower,
+                ..Self::new(faults)
+            }
+        }
+
+        /// A device that starts with a limit for weak clients in the file.
+        fn refusing(refuse: &'static str, faults: &[Fault]) -> Self {
+            Self {
+                refuse: RefCell::new(refuse.to_string()),
+                start_refuse: refuse,
                 ..Self::new(faults)
             }
         }
@@ -171,11 +190,12 @@ mod t {
         }
 
         /// Puts the values in the file, and gives the ones before.
-        fn swap(&self, (channel, htmode, txpower): Staged) -> Staged {
+        fn swap(&self, (channel, htmode, txpower, refuse): Staged) -> Staged {
             (
                 self.file.replace(channel),
                 self.htmode.replace(htmode),
                 self.txpower.replace(txpower),
+                self.refuse.replace(refuse),
             )
         }
 
@@ -186,6 +206,7 @@ mod t {
                     self.file.borrow().clone(),
                     self.htmode.borrow().clone(),
                     self.txpower.borrow().clone(),
+                    self.refuse.borrow().clone(),
                 )
             };
             self.staged.borrow().clone().unwrap_or_else(file)
@@ -200,11 +221,15 @@ mod t {
 
         fn body(&self, name: &str) -> Value {
             let file = self.file.borrow().clone();
-            let (shown, shown_mode, shown_power) = self.shown();
+            let (shown, shown_mode, shown_power, shown_refuse) = self.shown();
             let htmode = self.htmode.borrow().clone();
             let country = self.country.borrow().clone();
             let txpower = self.txpower.borrow().clone();
-            let moved = file != "36" || htmode != "HE80" || txpower != self.start_power;
+            let refuse = self.refuse.borrow().clone();
+            let moved = file != "36"
+                || htmode != "HE80"
+                || txpower != self.start_power
+                || refuse != self.start_refuse;
             match name {
                 "uci.wireless" => {
                     let mut out = json!({"values": {
@@ -217,6 +242,9 @@ mod t {
                     }});
                     if !shown_power.is_empty() {
                         out["values"]["radio0"]["txpower"] = json!(shown_power);
+                    }
+                    if !shown_refuse.is_empty() {
+                        out["values"]["radio0"]["rssi_reject_assoc_rssi"] = json!(shown_refuse);
                     }
                     out
                 }
@@ -242,7 +270,23 @@ mod t {
                     if !(moved && self.has(Fault::OneMissing)) {
                         list.push(json!({"ifname": "w1"}));
                     }
-                    json!({"radio0": {"interfaces": list}, "radio1": {"disabled": true}})
+                    let mut config = json!({});
+                    let limit = if moved && self.has(Fault::OldLimit) {
+                        self.start_refuse
+                    } else {
+                        &refuse
+                    };
+                    if !limit.is_empty() {
+                        config["rssi_reject_assoc_rssi"] = if self.has(Fault::TextLimit) {
+                            json!(limit)
+                        } else {
+                            json!(limit.parse::<i64>().unwrap())
+                        };
+                    }
+                    json!({
+                        "radio0": {"interfaces": list, "config": config},
+                        "radio1": {"disabled": true},
+                    })
                 }
                 _ => {
                     let channel = match file.parse::<u64>() {
@@ -326,14 +370,16 @@ mod t {
                     self.sets
                         .borrow_mut()
                         .push(call.call().args["values"].clone());
-                    let (mut channel, mut htmode, mut txpower) = self.shown();
+                    let (mut channel, mut htmode, mut txpower, mut refuse) = self.shown();
                     match value {
                         Setting::Channel(to) => channel = to.to_string(),
                         Setting::Width(to) => htmode = to.to_string(),
                         // As `uci.set`: an empty value deletes the option.
                         Setting::Power(_) => txpower = value.uci_text(),
+                        Setting::Refuse(_) => refuse = value.uci_text(),
                     }
-                    self.staged.replace(Some((channel, htmode, txpower)));
+                    self.staged
+                        .replace(Some((channel, htmode, txpower, refuse)));
                     Ok(())
                 }
                 WriteCall::Apply { timeout_s } => {
@@ -1331,6 +1377,179 @@ mod t {
         ] {
             let found = timer_s(&sections(channel, htmode), &radio(), &dbm(20));
             assert_eq!(found, want, "{channel} {htmode}");
+        }
+    }
+
+    // --- The limit for weak clients ---
+
+    const NOT_IN_EFFECT: &str = "the limit for weak clients is not in effect";
+
+    fn below(n: i8) -> Setting {
+        Refuse::Below(n).into()
+    }
+
+    fn weak(device: &Device) -> Order {
+        Order {
+            from: Refuse::Never.into(),
+            to: below(-82),
+            ..order(device)
+        }
+    }
+
+    fn no_limit() -> Order {
+        Order {
+            radio: radio(),
+            from: below(-82),
+            to: Refuse::Never.into(),
+            config: None,
+        }
+    }
+
+    /// Runs the order, waits until nothing can happen any more, and gives the limit in the file.
+    fn limited(device: &Device, order: &Order) -> (End, String) {
+        let end = go(device, order);
+        device.now.set(device.now.get() + 5000);
+        device.tick();
+        let refuse = device.refuse.borrow().clone();
+        (end, refuse)
+    }
+
+    #[test]
+    fn a_healthy_limit_change_is_kept() {
+        // netifd can tell the number as a text.
+        for faults in [&[][..], &[Fault::TextLimit]] {
+            let device = Device::new(faults);
+            assert_eq!(
+                limited(&device, &weak(&device)),
+                (End::Kept, "-82".to_string()),
+                "{faults:?}"
+            );
+            assert_eq!(*device.sent.borrow(), ["set", "apply", "confirm"]);
+            assert_eq!(
+                *device.sets.borrow(),
+                [json!({"rssi_reject_assoc_rssi": "-82"})]
+            );
+        }
+    }
+
+    #[test]
+    fn undo_of_a_limit_removes_the_option() {
+        // The channel is not compared for an undo.
+        for faults in [&[][..], &[Fault::WrongChannel]] {
+            let device = Device::refusing("-82", faults);
+            assert_eq!(
+                limited(&device, &no_limit()),
+                (End::Kept, String::new()),
+                "{faults:?}"
+            );
+            assert_eq!(
+                *device.sets.borrow(),
+                [json!({"rssi_reject_assoc_rssi": ""})]
+            );
+            let body = device.body("uci.wireless");
+            let option = body["values"]["radio0"].get("rssi_reject_assoc_rssi");
+            assert!(option.is_none(), "{body}");
+        }
+    }
+
+    #[test]
+    fn each_fault_of_a_limit_change_ends_in_the_old_config() {
+        for (fault, part) in [
+            (Fault::OldLimit, NOT_IN_EFFECT),
+            (Fault::WrongChannel, "on channel 40 and not on 36"),
+            (Fault::Silent, "not on air"),
+        ] {
+            let device = Device::new(&[fault]);
+            let (end, refuse) = limited(&device, &weak(&device));
+            let End::RolledBack(why) = end else {
+                panic!("{fault:?}: {end:?}");
+            };
+            assert!(why.contains(part), "{fault:?}: {why}");
+            assert_eq!(refuse, "", "{fault:?}");
+            assert!(!device.sent.borrow().contains(&"confirm"), "{fault:?}");
+        }
+        let device = Device::refusing("-82", &[Fault::OldLimit]);
+        let (end, refuse) = limited(&device, &no_limit());
+        assert_eq!(end, End::RolledBack(NOT_IN_EFFECT.to_string()));
+        assert_eq!(refuse, "-82");
+        assert!(!device.sent.borrow().contains(&"confirm"));
+    }
+
+    #[test]
+    fn a_limit_that_someone_else_set_is_not_replaced() {
+        let device = Device::new(&[]);
+        let order = weak(&device);
+        device.refuse.replace("-80".to_string());
+        let why = "wireless.radio0.rssi_reject_assoc_rssi is set now".to_string();
+        assert_eq!(go(&device, &order), End::NotStarted(why));
+        assert!(device.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_limit_change_is_settled_from_the_device() {
+        let c = Change {
+            from: Refuse::Never.into(),
+            to: below(-82),
+            ..change("a", State::Started)
+        };
+        let later = T0 + 100_000;
+        let look = |c: &Change, device: &Device| resolved(c, later, device, &secrets()).0;
+        let moved = |refuse: &str, faults: &[Fault]| {
+            let device = Device::new(faults);
+            device.refuse.replace(refuse.to_string());
+            device
+        };
+        assert_eq!(look(&c, &moved("-82", &[])), State::Kept);
+        assert_eq!(look(&c, &moved("", &[])), State::RolledBack);
+        assert_eq!(look(&c, &moved("-82", &[Fault::OldLimit])), State::Open);
+        assert_eq!(look(&c, &moved("-80", &[])), State::Open);
+    }
+
+    #[test]
+    fn values_and_texts_of_a_limit() {
+        for (text, want) in [("-90", -90), ("-82", -82), ("-75", -75)] {
+            assert_eq!(Refuse::parse(text), Some(Refuse::Below(want)), "{text}");
+        }
+        for bad in [
+            "-91", "-74", "0", "", "-082", "+82", " -82", "82", "-82.0", "auto",
+        ] {
+            assert_eq!(Refuse::parse(bad), None, "{bad}");
+        }
+        assert_eq!(Refuse::Never.to_string(), "not set");
+        assert_eq!(below(-82).to_string(), "-82 dBm");
+        for (setting, form) in [
+            (Setting::from(Refuse::Never), json!("never")),
+            (below(-82), json!({"below": -82})),
+        ] {
+            assert_eq!(serde_json::to_value(setting).unwrap(), form);
+            let back: Setting = serde_json::from_value(form).unwrap();
+            assert!(matches!(back, Setting::Refuse(_)), "{back:?}");
+            assert_eq!(back, setting);
+        }
+    }
+
+    #[test]
+    fn the_limit_is_read_from_the_config() {
+        let sections = |refuse: &str| {
+            let device = Device::new(&[]);
+            device.refuse.replace(refuse.to_string());
+            uci::sections(&device.body("uci.wireless")).unwrap()
+        };
+        let other = RadioName::parse("radio9").unwrap();
+        for (text, want) in [
+            ("", Some(Refuse::Never)),
+            ("-82", Some(Refuse::Below(-82))),
+            ("-60", None),
+        ] {
+            let found = sections(text);
+            assert_eq!(action::refuse_of(&found, &radio()), want, "{text}");
+            assert_eq!(
+                action::setting_like(&found, &radio(), &below(-75)),
+                want.map(Setting::Refuse),
+                "{text}"
+            );
+            assert_eq!(action::refuse_of(&found, &other), None, "{text}");
+            assert_eq!(action::setting_like(&found, &other, &below(-75)), None);
         }
     }
 }

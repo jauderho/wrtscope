@@ -15,7 +15,7 @@ use wrtscope::fingerprint::Fingerprinter;
 use wrtscope::inventory::{Device, Inventory};
 use wrtscope::ledger::{Claim, Entry, LEDGER_SCHEMA, Prediction};
 use wrtscope::metrics::{Metric, Stat};
-use wrtscope::propose::{Bound, GRADE_HOURS, Limits, Outcome, Proposal, address, propose};
+use wrtscope::propose::{Bound, GRADE_HOURS, Limits, Outcome, Proposal, Week, address, propose};
 use wrtscope::radio::reply;
 use wrtscope::record::Snapshot;
 use wrtscope::registry::{Source, UciPackage};
@@ -75,8 +75,23 @@ fn load(ctx: &Ctx) -> Result<Data> {
         airtime: inventory.airtime_limit,
         retry: inventory.retry_limit,
         signal: inventory.signal_limit,
+        refuse: inventory.refuse_limit,
     };
-    let outcome = propose(&snapshots, limits);
+    let mut week = Week::new(limits.refuse);
+    if limits.refuse.is_some() {
+        snapshots.iter().for_each(|s| week.add(s));
+        // The older ones are read one at a time, because a week can be too large for the memory.
+        let start = list
+            .last()
+            .map_or(0, |r| r.taken_ms.saturating_sub(Week::SPAN_MS));
+        let older = list.iter().rev().skip(WINDOW);
+        for reference in older.take_while(|r| r.taken_ms >= start) {
+            if let Some(snapshot) = load_trimmed(ctx, &store, reference, &mut notes)? {
+                week.add(&snapshot);
+            }
+        }
+    }
+    let outcome = propose(&snapshots, limits, &week);
     Ok(Data {
         inventory,
         store,
@@ -273,6 +288,10 @@ fn predictions(p: &Proposal, now_ms: u64, anchor_ms: u64) -> Result<Vec<Entry>> 
             Setting::Power(_) => {
                 format!("with {} the client {} uses a better AP", p.to, p.graded)
             }
+            Setting::Refuse(_) => format!(
+                "the client {} uses a better AP when this one refuses it below {}",
+                p.graded, p.to
+            ),
         },
         metric: p.metric,
         subject: p.graded.clone(),

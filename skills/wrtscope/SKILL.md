@@ -104,7 +104,7 @@ Then say what to collect next, and for how long.
 ## Let wrtscope make a change
 
 `wrtscope propose` gives at most one change for a radio: the first of these that has
-evidence: a fixed channel, 3 dB less power, half the channel width. It needs a measured problem and a
+evidence: a fixed channel, 3 dB less power, a limit that refuses weak clients, half the channel width. It needs a measured problem and a
 limit that the owner set. For the channel and the width it also needs a scan of the last 24 hours. "no
 proposal" is a normal answer. Say the reason that it prints. Do not work around it.
 
@@ -116,6 +116,11 @@ For the power, the measured problem is a client that stays on a weak AP while an
 better. It needs DAWN. Tell the person that less power does not force the client to move, and that
 other clients at the edge of this AP get a weaker signal. A line that starts with `power:` says why
 there is no change of the power.
+
+The limit for weak clients is for the same problem, and it needs a week of data. Tell the person that
+a device which was away in that week can be locked out at the edge of this AP. Ask if there is such a
+device. After the change, ask if a device is offline: wrtscope cannot see it. A line that starts with
+`weak clients:` says why there is no limit.
 
 For the width, the measured problem is the retry index of the radio. Tell the person that the highest
 speed falls to about half, and that far clients can also cause the retries. A line that starts with

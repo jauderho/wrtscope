@@ -9,21 +9,26 @@ mod t {
     use std::process::Command;
 
     use serde_json::{Value, json};
-    use wrtscope::action::{Channel, HtMode, Power, RadioName, Setting};
+    use wrtscope::action::{Channel, HtMode, Power, RadioName, Refuse, Setting};
     use wrtscope::apply::{CHANGE_SCHEMA, Change, State};
     use wrtscope::inventory::Inventory;
     use wrtscope::metrics::Metric;
-    use wrtscope::propose::{Bound, Guard, Limits, MAX_SCAN_AGE_MS, Outcome, propose};
+    use wrtscope::propose::{Bound, Guard, Limits, MAX_SCAN_AGE_MS, Outcome, Week};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
     use wrtscope::store::Store;
     use wrtscope::types::{Mac, Site, now_unix_millis, utc};
 
     const T0: u64 = 1_768_046_400_000;
     const QUARTER: u64 = 900_000;
+    fn propose(snapshots: &[Snapshot], limits: Limits) -> Outcome {
+        wrtscope::propose::propose(snapshots, limits, &Week::default())
+    }
+
     const LIMIT: Limits = Limits {
         airtime: Some(40.0),
         retry: None,
         signal: None,
+        refuse: None,
     };
 
     /// How an AP is, for all of its reads.
@@ -257,10 +262,9 @@ mod t {
     #[test]
     fn no_limit_no_proposal() {
         let found = propose(&site(&[ONE, TWO], T0), Limits::default());
-        assert!(
-            reason(&found, "site")
-                .contains("airtime_not_self_pct, client_signal_dbm or radio_retry_pct")
-        );
+        assert!(reason(&found, "site").contains(
+            "airtime_not_self_pct, client_signal_dbm, refuse_weaker_than_dbm or radio_retry_pct"
+        ));
         assert!(reason(&propose(&[], LIMIT), "site").contains("no snapshot"));
         assert!(
             reason(&propose(&site(&[ONE], T0), airtime(60.1)), "ap-one/radio0")
@@ -649,6 +653,7 @@ mod t {
         airtime: Some(40.0),
         retry: Some(30.0),
         signal: None,
+        refuse: None,
     };
 
     fn retry(limit: f64) -> Limits {
@@ -656,6 +661,7 @@ mod t {
             airtime: None,
             retry: Some(limit),
             signal: None,
+            refuse: None,
         }
     }
 
@@ -1070,6 +1076,7 @@ mod t {
         airtime: None,
         retry: None,
         signal: Some(-72.0),
+        refuse: None,
     };
 
     /// The weak client of ap-one, a strong one, and a third one that some tests add.
@@ -1474,6 +1481,7 @@ mod t {
             airtime: Some(40.0),
             retry: Some(30.0),
             signal: Some(-72.0),
+            refuse: None,
         };
         let busy = sticky(&[ONE, TWO], T0, 13);
         let found = propose(&busy, all_limits);
@@ -1579,6 +1587,276 @@ mod t {
             add_signal_limit(&home, good);
             let inventory = Inventory::load(&home.0.path().join("config.toml")).unwrap();
             assert_eq!(inventory.signal_limit, good.parse().ok());
+        }
+    }
+
+    const REFUSE: Limits = Limits {
+        airtime: None,
+        retry: None,
+        signal: None,
+        refuse: Some(-80),
+    };
+
+    /// As `usual`, but the client is at -85 dBm.
+    fn far(start: u64) -> Vec<Snapshot> {
+        let mut all = sticky(&[WIDE, TWO], start, 13);
+        for read in 0..13 {
+            signal(&mut all, read, &weak(), Some(-85));
+        }
+        all
+    }
+
+    /// The newest read again each 30 minutes, for the 7 days before it: 48 reads in each day.
+    fn days_before(all: &[Snapshot]) -> Vec<Snapshot> {
+        let last = all.last().unwrap();
+        let mut out: Vec<Snapshot> = (0..7 * 48)
+            .map(|n| {
+                let mut copy = last.clone();
+                copy.taken_ms -= n * 2 * QUARTER;
+                copy
+            })
+            .collect();
+        out.reverse();
+        out
+    }
+
+    fn with_week(all: &[Snapshot], before: &[Snapshot]) -> Outcome {
+        let mut week = Week::new(REFUSE.refuse);
+        before.iter().for_each(|s| week.add(s));
+        wrtscope::propose::propose(all, REFUSE, &week)
+    }
+
+    fn refuse_reason(found: &Outcome) -> String {
+        assert!(found.proposals.is_empty(), "{:?}", found.proposals);
+        let mut all = found
+            .skipped
+            .iter()
+            .filter(|s| s.subject == "ap-one/radio0");
+        let reason = all.find_map(|s| s.reason.strip_prefix("weak clients: "));
+        reason.expect("a reason").to_string()
+    }
+
+    #[test]
+    fn a_limit_for_a_client_that_stays_weak() {
+        let all = far(T0);
+        let found = with_week(&all, &days_before(&all));
+        assert_eq!(graded(&found), weak());
+        let p = &found.proposals[0];
+        assert_eq!(p.address(), "wireless.radio0.rssi_reject_assoc_rssi");
+        assert_eq!(
+            (p.from, p.to),
+            (Refuse::Never.into(), Refuse::Below(-80).into())
+        );
+        assert_eq!(p.metric, Metric::ClientSignal);
+        assert_eq!(p.bound, Bound::Above(-80.0));
+        let guard = Guard {
+            metric: Metric::RadioRetry,
+            subject: "ap-one/radio0".to_string(),
+            bound: Bound::Below(50.0),
+        };
+        assert_eq!(p.guards, [guard]);
+        assert!(p.evidence[0].ends_with("your limit is -80.0 dBm"));
+        assert!(p.evidence[1].starts_with("ap-two hears it at -60.0 dBm"));
+        assert_eq!(
+            p.evidence[2],
+            "in the last week, 1 clients were near or below the limit here, and another AP heard \
+             each of them well in all but at most 2 reads"
+        );
+        assert!(p.evidence[3].contains("can be locked out"));
+        assert!(p.evidence[4].contains("without MBO"));
+    }
+
+    #[test]
+    fn the_limit_needs_a_client_below_it() {
+        // hostapd accepts a client that is exactly at the limit.
+        for (level, proposed) in [(-81, true), (-80, false)] {
+            let mut all = far(T0);
+            for read in 0..13 {
+                signal(&mut all, read, &weak(), Some(level));
+            }
+            let found = with_week(&all, &days_before(&all));
+            assert_eq!(found.proposals.len(), usize::from(proposed), "{level}");
+        }
+    }
+
+    #[test]
+    fn the_limit_needs_a_full_week() {
+        let all = far(T0);
+        let before = days_before(&all);
+        let short =
+            "a week of client signals is needed, and 6 of the last 7 days have 48 reads or more";
+        // The oldest day has 47 reads, and then a day in the middle.
+        assert_eq!(refuse_reason(&with_week(&all, &before[1..])), short);
+        let mut gap = before.clone();
+        gap.remove(150);
+        assert_eq!(refuse_reason(&with_week(&all, &gap)), short);
+        // A read twice is one read.
+        gap.push(gap[149].clone());
+        assert_eq!(refuse_reason(&with_week(&all, &gap)), short);
+        // A read without the hearing map, or without the list of clients, says nothing.
+        for source in ["dawn.get_hearing_map", "iwinfo.assoclist:w0"] {
+            let mut blind = before.clone();
+            blind[150].devices[0].responses.remove(source);
+            assert_eq!(refuse_reason(&with_week(&all, &blind)), short, "{source}");
+        }
+        let why = refuse_reason(&propose(&all, REFUSE));
+        assert!(why.contains("and 0 of the last 7 days"), "{why}");
+        // A week that was counted for another limit proves nothing.
+        let mut other = Week::new(Some(-85));
+        before.iter().for_each(|s| other.add(s));
+        let found = wrtscope::propose::propose(&all, REFUSE, &other);
+        assert!(refuse_reason(&found).starts_with("a week of client signals"));
+    }
+
+    #[test]
+    fn a_client_that_has_no_other_ap_stops_the_limit() {
+        let all = far(T0);
+        let with = |reads: usize, level: i64, there: Option<i64>| {
+            let mut before = days_before(&all);
+            for read in 0..reads {
+                signal(&mut before, read, &third(), Some(level));
+                if let Some(there) = there {
+                    hears(&mut before, read, &third(), 2, there);
+                }
+            }
+            with_week(&all, &before)
+        };
+        assert_eq!(
+            refuse_reason(&with(3, -88, None)),
+            format!(
+                "the client {} was weak here in 3 reads of the last week (lowest -88 dBm) while \
+                 no other AP was known to hear it well, so the limit can lock it out",
+                third()
+            )
+        );
+        assert_eq!(with(2, -88, None).proposals.len(), 1);
+        // Up to 3 dB above the limit is near it.
+        assert!(refuse_reason(&with(3, -78, None)).contains("lock it out"));
+        assert_eq!(with(3, -77, None).proposals.len(), 1);
+        // The other AP must hear it 6 dB above the limit.
+        assert!(refuse_reason(&with(3, -88, Some(-75))).contains("lock it out"));
+        assert_eq!(with(3, -88, Some(-74)).proposals.len(), 1);
+    }
+
+    #[test]
+    fn the_limit_needs_a_radio_that_has_none_and_stays_on_its_channel() {
+        for (option, value, reason) in [
+            (
+                "rssi_reject_assoc_rssi",
+                "-85",
+                "the radio already has a limit for weak clients",
+            ),
+            (
+                "rssi_reject_assoc_rssi",
+                "0",
+                "the radio already has a limit for weak clients",
+            ),
+            (
+                "channel",
+                "auto",
+                "the channel is automatic, so the radio could move at the same time",
+            ),
+        ] {
+            let mut all = far(T0);
+            for s in &mut all {
+                let one = &mut s.devices[0].responses["uci.wireless"];
+                one["values"]["radio0"][option] = json!(value);
+            }
+            let found = with_week(&all, &days_before(&all));
+            assert_eq!(refuse_reason(&found), reason, "{option} {value}");
+        }
+        let mut alone = sticky(&[WIDE], T0, 13);
+        for read in 0..13 {
+            signal(&mut alone, read, &weak(), Some(-85));
+        }
+        assert_eq!(
+            refuse_reason(&with_week(&alone, &days_before(&alone))),
+            "no other AP of ours is on this band"
+        );
+    }
+
+    #[test]
+    fn the_limit_comes_after_the_power_and_before_the_width() {
+        let all = far(T0);
+        let mut week = Week::new(REFUSE.refuse);
+        days_before(&all).iter().for_each(|s| week.add(s));
+        let limits = Limits {
+            airtime: None,
+            retry: Some(30.0),
+            signal: Some(-72.0),
+            refuse: Some(-80),
+        };
+        let first = |limits| wrtscope::propose::propose(&all, limits, &week).proposals[0].to;
+        assert_eq!(first(limits), Power::Dbm(20).into());
+        let no_power = Limits {
+            signal: None,
+            ..limits
+        };
+        assert_eq!(first(no_power), Refuse::Below(-80).into());
+    }
+
+    fn add_refuse_limit(home: &Home, value: &str) {
+        let path = home.0.path().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let with = format!("[improve]\nrefuse_weaker_than_dbm = {value}\n");
+        std::fs::write(&path, text.replace("[improve]\n", &with)).unwrap();
+    }
+
+    #[test]
+    fn a_limit_proposal_reads_the_whole_week_from_the_store() {
+        let all = far(now_unix_millis().unwrap() - 12 * QUARTER - 60_000);
+        let mut before = days_before(&all);
+        // The newest reads are in `all` too.
+        before.retain(|s| s.taken_ms < all[0].taken_ms);
+        for read in 0..3 {
+            signal(&mut before, read, &third(), Some(-88));
+        }
+        let store = |before: &[Snapshot]| {
+            let mut stored = before.to_vec();
+            stored.extend(all.iter().cloned());
+            let home = Home::new(ASK, &stored);
+            add_refuse_limit(&home, "-80");
+            home
+        };
+        let (code, out, err) = store(&before).run(&["propose"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("in 3 reads of the last week"), "{out}");
+
+        for read in 0..3 {
+            signal(&mut before, read, &third(), None);
+        }
+        let home = store(&before);
+        let (code, out, err) = home.run(&["propose", "--json"]);
+        assert_eq!(code, 1, "{out}{err}");
+        let found: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(found["proposals"][0]["to"], json!({"below": -80}));
+        let id = found["proposals"][0]["id"].as_str().unwrap();
+        let (code, out, err) = home.run(&["apply", id, "--dryrun"]);
+        assert_eq!(code, 0, "{err}");
+        for part in [
+            "wireless.radio0.rssi_reject_assoc_rssi: not set -> -80 dBm\n",
+            "\"values\":{\"rssi_reject_assoc_rssi\":\"-80\"}",
+            "sets wireless.radio0.rssi_reject_assoc_rssi to not set again",
+        ] {
+            assert!(out.contains(part), "{part}: {out}");
+        }
+    }
+
+    #[test]
+    fn the_limit_for_weak_clients_is_checked() {
+        let range = "refuse_weaker_than_dbm must be a whole number from -90 to -75";
+        for (bad, part) in [("-91", range), ("-74", range), ("-80.5", "wrong value")] {
+            let home = Home::new(ASK, &[]);
+            add_refuse_limit(&home, bad);
+            let (code, _, err) = home.run(&["propose"]);
+            assert_eq!(code, 2, "{bad}");
+            assert!(err.contains(part), "{bad}: {err}");
+        }
+        for good in ["-90", "-75"] {
+            let home = Home::new(ASK, &[]);
+            add_refuse_limit(&home, good);
+            let inventory = Inventory::load(&home.0.path().join("config.toml")).unwrap();
+            assert_eq!(inventory.refuse_limit, good.parse().ok());
         }
     }
 

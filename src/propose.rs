@@ -4,7 +4,8 @@
 //! better place. Everything else is a reason for no proposal.
 //!
 //! The channel comes first, because it costs no speed. Then comes less power, for a client that
-//! stays on a weak AP: it is before the width, because a far client can be the cause of retries.
+//! stays on a weak AP, or a limit that refuses it there. Both are before the width, because a far
+//! client can be the cause of retries.
 //! A narrower width is judged by the retries of the radio: some drivers count the airtime of
 //! others only on the primary 20 MHz, so that number cannot show what a narrower channel gains.
 
@@ -14,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::action::{Channel, HtMode, Power, RadioName, Setting, channel_of, power_of};
+use crate::action::{
+    Channel, HtMode, Power, RadioName, Refuse, Setting, channel_of, power_of, refuse_of,
+};
 use crate::check::{BETTER_DB, BUSY_PERCENT, bssids, by_mac, heard, one_each, ssids};
 use crate::ledger::Baseline;
 use crate::metrics::{Metric, Point, Stat, of_interval};
@@ -24,7 +27,9 @@ use crate::neighbors::{
 use crate::radio::{Band, Radio, radios, reply};
 use crate::record::{DeviceSnapshot, Snapshot};
 use crate::registry::{Source, UciPackage};
-use crate::series::{Airtime, Interval, Track, airtime, client_points, percent, tracks};
+use crate::series::{
+    Airtime, Interval, Track, airtime, client_counts, client_points, percent, tracks,
+};
 use crate::types::{IfName, Mac, utc};
 use crate::uci::{self, Section};
 
@@ -295,6 +300,7 @@ struct Input<'a> {
     tracks: Vec<Track<'a>>,
     /// BSSIDs of our own interfaces.
     own: HashSet<Mac>,
+    week: &'a Week,
 }
 
 /// What each attempt needs to know about a radio.
@@ -693,7 +699,7 @@ fn seen(
     input: &Input,
     track: &Track,
     radio: &Radio,
-    others: &BTreeSet<&str>,
+    others: &BTreeSet<String>,
 ) -> Result<BTreeMap<Mac, Seen>, String> {
     let band = radio.operating.band;
     let owners = bssids(&input.tracks, |r| r.operating.band == band);
@@ -786,21 +792,13 @@ fn less_power(
     Ok((from, air, to))
 }
 
-fn power_proposal(
+/// Our other APs that are on air on `band`.
+fn others_on(
     input: &Input,
     device: &DeviceSnapshot,
-    radio: &Radio,
-    limit: f64,
-) -> Result<Proposal, String> {
-    let say = |text: &str| Err(text.to_string());
-    let Basis {
-        band,
-        mac,
-        name,
-        sections,
-        ..
-    } = basis(device, radio)?;
-    let others: BTreeSet<&str> = input
+    band: Band,
+) -> Result<BTreeSet<String>, String> {
+    let others: BTreeSet<String> = input
         .all
         .iter()
         .filter(|(other, _)| **other != device.name)
@@ -810,19 +808,31 @@ fn power_proposal(
                     .any(|r| !r.disabled && r.on_air() && r.operating.band == Some(band))
             })
         })
-        .map(|(other, _)| other.as_str())
+        .map(|(other, _)| other.clone())
         .collect();
     if others.is_empty() {
-        return say("no other AP of ours is on this band");
+        return Err("no other AP of ours is on this band".to_string());
     }
-    let (from, air, to) = less_power(device, radio, &sections, &name)?;
+    Ok(others)
+}
 
-    let track = input
-        .tracks
-        .iter()
-        .find(|t| t.name == device.name)
-        .ok_or("no measurement is recorded")?;
-    let clients = seen(input, track, radio, &others)?;
+/// The client of a radio that stays weak while another AP hears it best of all such clients.
+struct Stuck {
+    client: Mac,
+    baseline: Baseline,
+    /// Its signal is above this when it moved.
+    bound: f64,
+    evidence: Vec<String>,
+}
+
+/// `limit` is what a client must be at or below. `yours` is what the owner wrote in the config.
+fn stuck(
+    input: &Input,
+    device: &DeviceSnapshot,
+    clients: &BTreeMap<Mac, Seen>,
+    limit: f64,
+    yours: f64,
+) -> Result<Stuck, String> {
     let (client, seen_here, better) = clients
         .iter()
         .filter_map(|(mac, seen)| Some((mac, seen, seen.sticky(limit)?)))
@@ -837,15 +847,74 @@ fn power_proposal(
     let other = input.tracks.get(better.ap).map(|t| t.name);
     let other = other.ok_or("the other AP is not known")?;
     let baseline = Baseline::of(&seen_here.here).ok_or("the signal of the client is not known")?;
-    let bound = limit.max(baseline.p90);
+    let bound = yours.max(baseline.p90);
     let there = Stat::Median
         .of(better.pairs.iter().map(|p| p.1))
         .filter(|there| *there > bound)
         .ok_or("the other AP does not hear the client well enough")?;
+    let evidence = vec![
+        format!(
+            "{client} has {:.1} dBm at {} (median of {} reads, p10 {:.1} dBm, p90 {:.1} dBm), your \
+             limit is {yours:.1} dBm",
+            baseline.median, device.name, baseline.samples, baseline.p10, baseline.p90
+        ),
+        format!(
+            "{other} hears it at {there:.1} dBm on the same band, {:.1} dB better, in {} reads. The \
+             map can hold old values",
+            better.difference,
+            better.pairs.len()
+        ),
+    ];
+    Ok(Stuck {
+        client: client.clone(),
+        baseline,
+        bound,
+        evidence,
+    })
+}
+
+fn own_track<'a>(input: &'a Input, device: &DeviceSnapshot) -> Result<&'a Track<'a>, String> {
+    let track = input.tracks.iter().find(|t| t.name == device.name);
+    track.ok_or_else(|| "no measurement is recorded".to_string())
+}
+
+/// The retries must not grow. They also show harm on a radio whose clients all moved.
+fn retry_guard(track: &Track, radio: &Radio) -> Result<Guard, String> {
+    let retry = retry_baseline(&retries(track, radio).0)?;
+    Ok(Guard {
+        metric: Metric::RadioRetry,
+        subject: format!("{}/{}", track.name, radio.name),
+        bound: Bound::Below(retry.p90 + GUARD_POINTS),
+    })
+}
+
+fn power_proposal(
+    input: &Input,
+    device: &DeviceSnapshot,
+    radio: &Radio,
+    limit: f64,
+) -> Result<Proposal, String> {
+    let Basis {
+        band,
+        mac,
+        name,
+        sections,
+        ..
+    } = basis(device, radio)?;
+    let others = others_on(input, device, band)?;
+    let (from, air, to) = less_power(device, radio, &sections, &name)?;
+    let track = own_track(input, device)?;
+    let clients = seen(input, track, radio, &others)?;
+    let Stuck {
+        client,
+        baseline,
+        bound,
+        mut evidence,
+    } = stuck(input, device, &clients, limit, limit)?;
 
     let rest: Vec<(&Mac, &Seen, f64)> = clients
         .iter()
-        .filter(|(mac, s)| *mac != client && (s.newest || s.here.len() >= SEEN_READS))
+        .filter(|(mac, s)| **mac != client && (s.newest || s.here.len() >= SEEN_READS))
         .filter_map(|(mac, s)| Some((mac, s, s.median()?)))
         .collect();
     let step = f64::from(i32::try_from(STEP_DB).unwrap_or(i32::MAX));
@@ -859,25 +928,14 @@ fn power_proposal(
              less power can cut it off"
         ));
     }
-    let retry = retry_baseline(&retries(track, radio).0)?;
+    let guard = retry_guard(track, radio)?;
 
     let option = match from {
         Power::Unset => "not set".to_string(),
         Power::Dbm(_) => format!("set to {from}"),
     };
     let weakest = rest.iter().map(|r| r.2).min_by(f64::total_cmp);
-    let evidence = vec![
-        format!(
-            "{client} has {:.1} dBm at {} (median of {} reads, p10 {:.1} dBm, p90 {:.1} dBm), your \
-             limit is {limit:.1} dBm",
-            baseline.median, device.name, baseline.samples, baseline.p10, baseline.p90
-        ),
-        format!(
-            "{other} hears it at {there:.1} dBm on the same band, {:.1} dB better, in {} reads. The \
-             map can hold old values",
-            better.difference,
-            better.pairs.len()
-        ),
+    evidence.extend([
         format!("the radio sends with {air} dBm, and txpower is {option}"),
         weakest.map_or_else(
             || "no other client of this radio".to_string(),
@@ -890,14 +948,193 @@ fn power_proposal(
         ),
         "the client selects its AP: less power makes a move more likely, but does not force it"
             .to_string(),
-    ];
+    ]);
     let (from, to) = (Setting::from(from), Setting::from(to));
     let config = config_hash(&sections);
-    let guard = Guard {
-        metric: Metric::RadioRetry,
-        subject: format!("{}/{}", device.name, radio.name),
-        bound: Bound::Below(retry.p90 + GUARD_POINTS),
-    };
+    Ok(Proposal {
+        id: id(&mac, &name, from, to, &config),
+        device: device.name.clone(),
+        graded: client.to_string(),
+        mac,
+        radio: name,
+        from,
+        to,
+        config,
+        evidence,
+        clients: clients_of(track, radio),
+        metric: Metric::ClientSignal,
+        bound: Bound::Above(bound),
+        baseline,
+        guards: vec![guard],
+    })
+}
+
+/// One proposal needs this many days, each with half of its reads.
+const WEEK_DAYS: u64 = 7;
+const DAY_MS: u64 = 86_400_000;
+const DAY_READS: usize = 48;
+/// A signal changes by this much from one frame to the next.
+const SPREAD_DB: i64 = 3;
+
+/// How the clients of a radio were heard at a weak signal.
+#[derive(Debug, Default)]
+struct Weak {
+    /// Weak reads in which no other AP of ours heard the client well.
+    alone: usize,
+    lowest: i64,
+}
+
+/// What a week says about the clients that a radio would refuse. It keeps counts only, so that a
+/// week of snapshots does not have to be in memory.
+#[derive(Debug, Default)]
+pub struct Week {
+    limit: Option<i8>,
+    /// Time of each read that has the clients of the radio and the hearing map, by device and radio.
+    reads: BTreeMap<(Mac, String), BTreeSet<u64>>,
+    weak: BTreeMap<(Mac, String), BTreeMap<Mac, Weak>>,
+}
+
+impl Week {
+    /// How long before the newest snapshot the data must start.
+    pub const SPAN_MS: u64 = WEEK_DAYS * DAY_MS;
+
+    #[must_use]
+    pub fn new(limit: Option<i8>) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+
+    /// Adds one snapshot. The order does not matter.
+    pub fn add(&mut self, snapshot: &Snapshot) {
+        let Some(limit) = self.limit.map(i64::from) else {
+            return;
+        };
+        let tracks = tracks(std::slice::from_ref(snapshot));
+        // A client that another AP hears on any band can connect there.
+        let owners = bssids(&tracks, |r| r.on_air() && !r.disabled);
+        for (own, track) in tracks.iter().enumerate() {
+            for shot in &track.shots {
+                let (Some(id), Some(map)) = (
+                    &shot.device.id,
+                    reply(shot.device, &Source::DawnHearingMap)
+                        .ok()
+                        .and_then(Value::as_object),
+                ) else {
+                    continue;
+                };
+                for (radio, _) in client_counts(shot.device) {
+                    let reads = self.reads.entry((id.clone(), radio)).or_default();
+                    reads.insert(snapshot.taken_ms);
+                }
+                let names = ssids(shot);
+                for point in client_points(shot) {
+                    let Some(signal) = point.signal_dbm.filter(|s| *s < limit + SPREAD_DB) else {
+                        continue;
+                    };
+                    let elsewhere = names
+                        .get(&point.ifname)
+                        .map(|ssid| heard(&by_mac(map, ssid), &point.mac, own, &owners))
+                        .and_then(|all| all.into_values().max());
+                    let key = (id.clone(), point.radio);
+                    let weak = self.weak.entry(key).or_default();
+                    let weak = weak.entry(point.mac).or_default();
+                    weak.lowest = weak.lowest.min(signal);
+                    if elsewhere.is_none_or(|there| there < limit + BETTER_DB) {
+                        weak.alone += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `Ok` with a line of evidence when nobody would be locked out in the week before `now_ms`.
+    fn safe(&self, mac: &Mac, radio: &str, now_ms: u64, limit: i8) -> Result<String, String> {
+        let key = (mac.clone(), radio.to_string());
+        let mut days: BTreeMap<u64, usize> = BTreeMap::new();
+        for at in self.reads.get(&key).into_iter().flatten() {
+            let age = now_ms.saturating_sub(*at) / DAY_MS;
+            *days.entry(age).or_default() += 1;
+        }
+        let full = (0..WEEK_DAYS)
+            .filter(|day| days.get(day).is_some_and(|n| *n >= DAY_READS))
+            .count();
+        if self.limit != Some(limit) || u64::try_from(full) != Ok(WEEK_DAYS) {
+            return Err(format!(
+                "a week of client signals is needed, and {full} of the last {WEEK_DAYS} days have \
+                 {DAY_READS} reads or more"
+            ));
+        }
+        let weak = self.weak.get(&key);
+        let locked_out = weak
+            .into_iter()
+            .flatten()
+            .filter(|(_, w)| w.alone >= SEEN_READS)
+            // The first MAC of the most reads.
+            .min_by_key(|(_, w)| std::cmp::Reverse(w.alone));
+        if let Some((client, w)) = locked_out {
+            return Err(format!(
+                "the client {client} was weak here in {} reads of the last week (lowest {} dBm) \
+                 while no other AP was known to hear it well, so the limit can lock it out",
+                w.alone, w.lowest
+            ));
+        }
+        Ok(format!(
+            "in the last week, {} clients were near or below the limit here, and another AP heard \
+             each of them well in all but at most {} reads",
+            weak.map_or(0, BTreeMap::len),
+            SEEN_READS - 1
+        ))
+    }
+}
+
+fn refuse_proposal(
+    input: &Input,
+    device: &DeviceSnapshot,
+    radio: &Radio,
+    limit: i8,
+) -> Result<Proposal, String> {
+    let Basis {
+        band,
+        mac,
+        name,
+        sections,
+        ..
+    } = basis(device, radio)?;
+    let others = others_on(input, device, band)?;
+    if refuse_of(&sections, &name) != Some(Refuse::Never) {
+        return Err("the radio already has a limit for weak clients".to_string());
+    }
+    fixed_channel(radio, &sections, &name)?;
+    let track = own_track(input, device)?;
+    let clients = seen(input, track, radio, &others)?;
+    let level = f64::from(limit);
+    // hostapd refuses only what is weaker than the limit.
+    let Stuck {
+        client,
+        baseline,
+        bound,
+        mut evidence,
+    } = stuck(input, device, &clients, level - 1.0, level)?;
+    evidence.push(
+        input
+            .week
+            .safe(&mac, &radio.name, input.newest.taken_ms, limit)?,
+    );
+    evidence.extend([
+        "a client that is refused must use another AP. A new device, or one that was away in this \
+         week, can be locked out at the edge of this AP, and no number shows a client that is not \
+         there"
+            .to_string(),
+        "a hostapd without MBO ignores the limit, and only the grade shows it".to_string(),
+    ]);
+    let guard = retry_guard(track, radio)?;
+    let (from, to) = (
+        Setting::from(Refuse::Never),
+        Setting::from(Refuse::Below(limit)),
+    );
+    let config = config_hash(&sections);
     Ok(Proposal {
         id: id(&mac, &name, from, to, &config),
         device: device.name.clone(),
@@ -1028,6 +1265,8 @@ pub struct Limits {
     pub retry: Option<f64>,
     /// Signal of a client at its AP, in dBm.
     pub signal: Option<f64>,
+    /// The owner permits a radio to refuse clients below this, in dBm.
+    pub refuse: Option<i8>,
 }
 
 /// At most one proposal for a radio. Each attempt that gives none says why.
@@ -1051,6 +1290,12 @@ fn judge(input: &Input, device: &DeviceSnapshot, radio: &Radio, limits: Limits, 
             Err(reason) => skip(format!("power: {reason}")),
         }
     }
+    if let Some(limit) = limits.refuse {
+        match refuse_proposal(input, device, radio, limit) {
+            Ok(proposal) => return out.proposals.push(proposal),
+            Err(reason) => skip(format!("weak clients: {reason}")),
+        }
+    }
     if let Some(limit) = limits.retry {
         match width_proposal(input, device, radio, limit) {
             Ok(proposal) => out.proposals.push(proposal),
@@ -1059,9 +1304,10 @@ fn judge(input: &Input, device: &DeviceSnapshot, radio: &Radio, limits: Limits, 
     }
 }
 
-/// Judges each radio of the newest snapshot. `snapshots` is oldest first.
+/// Judges each radio of the newest snapshot. `snapshots` is oldest first. `week` is used only with
+/// `limits.refuse`.
 #[must_use]
-pub fn propose(snapshots: &[Snapshot], limits: Limits) -> Outcome {
+pub fn propose(snapshots: &[Snapshot], limits: Limits, week: &Week) -> Outcome {
     let mut out = Outcome::default();
     let skip = |subject: String, reason: String| Skipped { subject, reason };
     let Some(newest) = snapshots.last() else {
@@ -1073,8 +1319,8 @@ pub fn propose(snapshots: &[Snapshot], limits: Limits) -> Outcome {
         out.skipped.push(skip(
             "site".into(),
             "no limit is set. The limits of `check` are not calibrated, so they do not lead to a \
-             change. Set airtime_not_self_pct, client_signal_dbm or radio_retry_pct under [improve] \
-             in the config"
+             change. Set airtime_not_self_pct, client_signal_dbm, refuse_weaker_than_dbm or \
+             radio_retry_pct under [improve] in the config"
                 .into(),
         ));
         return out;
@@ -1107,6 +1353,7 @@ pub fn propose(snapshots: &[Snapshot], limits: Limits) -> Outcome {
         all,
         tracks: tracks(snapshots),
         own,
+        week,
     };
     for device in &newest.devices {
         match input.all.get(&device.name) {

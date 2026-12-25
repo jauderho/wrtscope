@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::action::Refuse;
 use crate::registry::Target;
 use crate::transport::{DeviceAccess, TlsPolicy, parse_base_url};
 use crate::types::Site;
@@ -62,6 +63,8 @@ pub struct Inventory {
     pub retry_limit: Option<f64>,
     /// A client that its AP hears at this level or weaker, in dBm, is a problem for the owner.
     pub signal_limit: Option<f64>,
+    /// The owner permits a radio to refuse clients that it hears weaker than this, in dBm.
+    pub refuse_limit: Option<i8>,
     pub devices: Vec<Device>,
 }
 
@@ -102,6 +105,7 @@ struct RawImprove {
     airtime_not_self_pct: Option<f64>,
     radio_retry_pct: Option<f64>,
     client_signal_dbm: Option<f64>,
+    refuse_weaker_than_dbm: Option<i8>,
 }
 
 #[derive(Deserialize)]
@@ -200,6 +204,10 @@ fn parse(text: &str) -> Result<Inventory, String> {
     if signal_limit.is_some_and(|d| !(-95.0..=-40.0).contains(&d)) {
         return Err("client_signal_dbm must be -95 to -40".to_string());
     }
+    let refuse_limit = raw.improve.refuse_weaker_than_dbm;
+    if refuse_limit.is_some_and(|d| !Refuse::RANGE.contains(&d)) {
+        return Err("refuse_weaker_than_dbm must be a whole number from -90 to -75".to_string());
+    }
     if raw.device.is_empty() {
         return Err("no [[device]] is listed".to_string());
     }
@@ -232,6 +240,7 @@ fn parse(text: &str) -> Result<Inventory, String> {
         airtime_limit,
         retry_limit,
         signal_limit,
+        refuse_limit,
         devices,
     })
 }
