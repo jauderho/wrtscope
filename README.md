@@ -61,7 +61,7 @@ wrtscope grade                  # after the deadline
 
 This is off for every device. To permit it, install the separate login from
 `wrtscope config acl --apply`, set `changes = "ask"` for the device, and set your own limits under
-`[improve]`: `airtime_not_self_pct` for a better channel, `radio_retry_pct` for a narrower one,
+`[improve]`: `airtime_not_self_pct` for a better channel, `radio_busy_pct` to turn off 802.11b rates, `radio_retry_pct` for a narrower one,
 `client_signal_dbm` for less power when a client stays on a weak AP, `refuse_weaker_than_dbm` to
 refuse such a client there.
 

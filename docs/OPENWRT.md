@@ -534,7 +534,8 @@ tests.
 | Set a fixed channel | `wireless` `channel` | 1, 6, 12, 15 to 19 | Neighbor data for the target channel. Without it, no proposal. Never move a mesh or uplink radio |
 | Set channel width, one step narrower | `wireless` `htmode` | 3, 6, 15, 16, 19 | A fixed channel, a scan, and enough free air for half the width |
 | Lower the transmit power by 3 dB | `wireless` `txpower` | 4, 5, 15, 21, 24 | Within `txpowerlist`, a fixed channel, and DAWN. Clients near the edge keep enough signal |
-| Correct WLAN options | `legacy_rates`, `dtim_period`, `ieee80211k`, `ieee80211w` | 9 | No current client depends on the old value |
+| Turn off 802.11b rates | `wireless` `legacy_rates` | 9, 19 | 2.4 GHz, a fixed channel, and a week in which each client used a newer standard |
+| Correct other WLAN options | `dtim_period`, `ieee80211k`, `ieee80211w` | 9 | No current client depends on the old value |
 | Refuse weak clients | `wireless` `rssi_reject_assoc_rssi` | 7, 21, 24, 25 | A fixed channel, DAWN, and a week in which another AP heard each weak client well |
 | Adjust steering | `dawn` or `usteer` thresholds and kicking | 8, 25, 26 | Same daemon version on all APs |
 | Enlarge the log buffer | `system` `log_size` | Event coverage | Enough free memory |
@@ -544,7 +545,7 @@ shows the effect:
 
 | Action | What is missing |
 |---|---|
-| Correct WLAN options | No metric shows the effect of `dtim_period`, `ieee80211k` or `ieee80211w`. Only `legacy_rates` could be graded, by airtime. On the access points that were read, all four had good or default values (Measured) |
+| Correct other WLAN options | No metric shows the effect of `dtim_period`, `ieee80211k` or `ieee80211w`. On the access points that were read, all had good or default values (Measured) |
 | Adjust steering | A write to the config of the daemon on all access points at once, which is more than one change on one device |
 | Enlarge the log buffer | Write access to `system`, which is more than Wi-Fi, and a restart of the log service that clears the log. Entries were lost only when nothing collected for 25 minutes (Measured). A poll every 2 minutes, or remote syslog, prevents this without a change |
 
@@ -779,8 +780,8 @@ snapshots of a real access point (Measured).
 
 ### Phase 6: improve
 
-**Four actions are built: a fixed channel, a narrower channel, less power, and a limit for weak
-clients.** The other actions of the catalog are plans. The first three were tested with the real rpcd and uhttpd of OpenWrt 25.12.7 in a container, with a made-up radio
+**Five actions are built: a fixed channel, a narrower channel, less power, a limit for weak
+clients, and no 802.11b rates.** The other actions of the catalog are plans. The first three were tested with the real rpcd and uhttpd of OpenWrt 25.12.7 in a container, with a made-up radio
 that follows the config, also with an undo and with a radio that does not come up. For the width and
 the power, a radio that ignores the new value was tested too. For the channel: `apply` is
 killed in the window, someone applies without rollback, and the config was edited, also by a
@@ -871,6 +872,26 @@ weaker than the limit, so the client must use another access point:
   netifd follows the file 1 to 2 seconds later (Measured).
 - It was not tested on a real radio. On the recorded data of real access points there was no such
   client.
+
+**No 802.11b rates** is for a busy radio at 2.4 GHz that still permits 1 to 11 Mbit/s. OpenWrt has
+these rates off by default, so this is for an old or edited config:
+
+- It needs `radio_busy_pct` under `[improve]`. It comes after the channel and before the power.
+- The problem is the busy time of the radio. The proof is the time that the radio itself sends,
+  because beacons and broadcasts use the slowest rate. The traffic of the clients changes this number
+  too, so the grade can be wrong in both directions.
+- It needs a week, with 48 reads or more in each of the last 7 days. Each client in it must have used
+  802.11n or later, or a rate above 11 Mbit/s, one time or more. If not, there is no proposal, and the
+  reason names the client. A device that was away in that week is not seen, and the proposal says so.
+- It changes `legacy_rates` from `1` to `0` only. With `cell_density` of 2 or more, `require_mode`,
+  rate lists or `hostapd_options`, there is no proposal, because these select rates too (Sourced:
+  `hostapd.sh` and `wifi/hostapd.uc`).
+- Without the slow rates, clients at the edge can lose the connection. The retry index is the second
+  prediction.
+- The health check takes the value from `network.wireless.status`. It does not see the rates on air.
+- A change, an undo and a radio that does not come up were tested with the real rpcd, uhttpd and
+  netifd of 23.05.5 and 25.12.7 in a container, with a made-up radio. It was not tested on a real
+  radio. None of the access points that were read has these rates on.
 
 `propose`, `apply`, `undo`, the write login and the action catalog. Start with one action, the
 fixed channel, and add the others one by one.

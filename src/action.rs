@@ -185,6 +185,37 @@ impl fmt::Display for Refuse {
     }
 }
 
+/// The `legacy_rates` of a `wifi-device` section: the 802.11b rates of 1 to 11 Mbit/s. OpenWrt has
+/// them off by default, and beacons use the slowest one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OldRates {
+    #[serde(rename = "old_rates_on")]
+    On,
+    #[serde(rename = "old_rates_off")]
+    Off,
+}
+
+impl OldRates {
+    /// Only the texts that LuCI writes, so that an undo writes the same text again.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "1" => Some(Self::On),
+            "0" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for OldRates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::On => "1",
+            Self::Off => "0",
+        })
+    }
+}
+
 /// The value of one option that can be changed. In JSON it is the value alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -193,6 +224,7 @@ pub enum Setting {
     Width(HtMode),
     Power(Power),
     Refuse(Refuse),
+    OldRates(OldRates),
 }
 
 impl Setting {
@@ -204,6 +236,7 @@ impl Setting {
             Self::Width(_) => "htmode",
             Self::Power(_) => "txpower",
             Self::Refuse(_) => "rssi_reject_assoc_rssi",
+            Self::OldRates(_) => "legacy_rates",
         }
     }
 
@@ -215,6 +248,7 @@ impl Setting {
         match self {
             Self::Power(Power::Unset) | Self::Refuse(Refuse::Never) => String::new(),
             Self::Refuse(Refuse::Below(n)) => n.to_string(),
+            Self::OldRates(rates) => rates.to_string(),
             Self::Power(Power::Dbm(n)) => n.to_string(),
             Self::Channel(channel) => channel.to_string(),
             Self::Width(mode) => mode.to_string(),
@@ -229,6 +263,7 @@ impl fmt::Display for Setting {
             Self::Width(mode) => mode.fmt(f),
             Self::Power(power) => power.fmt(f),
             Self::Refuse(refuse) => refuse.fmt(f),
+            Self::OldRates(rates) => rates.fmt(f),
         }
     }
 }
@@ -254,6 +289,12 @@ impl From<Power> for Setting {
 impl From<Refuse> for Setting {
     fn from(refuse: Refuse) -> Self {
         Self::Refuse(refuse)
+    }
+}
+
+impl From<OldRates> for Setting {
+    fn from(rates: OldRates) -> Self {
+        Self::OldRates(rates)
     }
 }
 
@@ -404,7 +445,7 @@ pub fn channel_of(sections: &[Section], radio: &RadioName) -> Option<Channel> {
 }
 
 /// The present value of the option that `like` is about. `None` when it is not a value of that
-/// kind. A channel or htmode that is not set is also `None`. The other two can be not set.
+/// kind. Only the power and the limit for weak clients can be not set. For the others, that is `None`.
 #[must_use]
 pub fn setting_like(sections: &[Section], radio: &RadioName, like: &Setting) -> Option<Setting> {
     let text = || radio_option(sections, radio, like.option());
@@ -413,5 +454,6 @@ pub fn setting_like(sections: &[Section], radio: &RadioName, like: &Setting) -> 
         Setting::Width(_) => HtMode::parse(&text()?).map(Setting::Width),
         Setting::Power(_) => power_of(sections, radio).map(Setting::Power),
         Setting::Refuse(_) => refuse_of(sections, radio).map(Setting::Refuse),
+        Setting::OldRates(_) => OldRates::parse(&text()?).map(Setting::OldRates),
     }
 }

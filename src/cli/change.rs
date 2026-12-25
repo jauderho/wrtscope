@@ -76,9 +76,10 @@ fn load(ctx: &Ctx) -> Result<Data> {
         retry: inventory.retry_limit,
         signal: inventory.signal_limit,
         refuse: inventory.refuse_limit,
+        busy: inventory.busy_limit,
     };
     let mut week = Week::new(limits.refuse);
-    if limits.refuse.is_some() {
+    if limits.refuse.is_some() || limits.busy.is_some() {
         snapshots.iter().for_each(|s| week.add(s));
         // The older ones are read one at a time, because a week can be too large for the memory.
         let start = list
@@ -287,6 +288,9 @@ fn predictions(p: &Proposal, now_ms: u64, anchor_ms: u64) -> Result<Vec<Entry>> 
             Setting::Width(_) => format!("htmode {} has fewer retries", p.to),
             Setting::Power(_) => {
                 format!("with {} the client {} uses a better AP", p.to, p.graded)
+            }
+            Setting::OldRates(_) => {
+                "without 802.11b rates the radio sends for less time".to_string()
             }
             Setting::Refuse(_) => format!(
                 "the client {} uses a better AP when this one refuses it below {}",

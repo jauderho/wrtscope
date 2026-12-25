@@ -104,13 +104,17 @@ Then say what to collect next, and for how long.
 ## Let wrtscope make a change
 
 `wrtscope propose` gives at most one change for a radio: the first of these that has
-evidence: a fixed channel, 3 dB less power, a limit that refuses weak clients, half the channel width. It needs a measured problem and a
+evidence: a fixed channel, no 802.11b rates, 3 dB less power, a limit that refuses weak clients, half the channel width. It needs a measured problem and a
 limit that the owner set. For the channel and the width it also needs a scan of the last 24 hours. "no
 proposal" is a normal answer. Say the reason that it prints. Do not work around it.
 
 It counts transmitters of others, not networks. The grouping is an estimate from the addresses.
 It can propose a channel that another AP of yours uses, only when the scans of both show that
 they do not hear each other. The evidence names that AP.
+
+For the 802.11b rates, the measured problem is a busy radio at 2.4 GHz. It needs a week of data. Ask the
+person if there is an old device that was away in that week: it cannot connect any more after the change. A
+line that starts with `old rates:` says why there is no change of the rates.
 
 For the power, the measured problem is a client that stays on a weak AP while another AP hears it
 better. It needs DAWN. Tell the person that less power does not force the client to move, and that

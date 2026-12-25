@@ -7,7 +7,9 @@ mod t {
     use std::time::Duration;
 
     use serde_json::{Value, json};
-    use wrtscope::action::{self, Channel, HtMode, Power, RadioName, Refuse, Setting, WriteCall};
+    use wrtscope::action::{
+        self, Channel, HtMode, OldRates, Power, RadioName, Refuse, Setting, WriteCall,
+    };
     use wrtscope::apply::{
         CHANGE_SCHEMA, Change, Clock, End, Order, State, WriteError, Writer, all_on_air, blocked,
         current, resolved, run, timeout_s, timer_s,
@@ -64,6 +66,8 @@ mod t {
         NoPower,
         /// After a change, netifd still tells the old limit for weak clients.
         OldLimit,
+        /// After a change, netifd still tells the old `legacy_rates`.
+        SameRates,
         /// netifd tells the limit for weak clients as a text.
         TextLimit,
     }
@@ -91,6 +95,10 @@ mod t {
         refuse: RefCell<String>,
         /// The limit at the start. Another one in the file is a change.
         start_refuse: &'static str,
+        /// The `legacy_rates` in the file. Empty when the option is not set.
+        rates: RefCell<String>,
+        /// The `legacy_rates` at the start. Another one in the file is a change.
+        start_rates: &'static str,
         /// What iwinfo tells before a change, when it is not what the file says.
         power_before: Option<Option<i64>>,
         staged: RefCell<Option<Staged>>,
@@ -102,8 +110,8 @@ mod t {
         sent: RefCell<Vec<&'static str>>,
     }
 
-    /// Channel, htmode, txpower and the limit for weak clients.
-    type Staged = (String, String, String, String);
+    /// Channel, htmode, txpower, the limit for weak clients and `legacy_rates`.
+    type Staged = (String, String, String, String, String);
 
     impl Device {
         fn new(faults: &[Fault]) -> Self {
@@ -119,6 +127,8 @@ mod t {
                 start_power: "",
                 refuse: RefCell::new(String::new()),
                 start_refuse: "",
+                rates: RefCell::new(String::new()),
+                start_rates: "",
                 power_before: None,
                 staged: RefCell::new(None),
                 saved: RefCell::new(None),
@@ -151,6 +161,15 @@ mod t {
             Self {
                 refuse: RefCell::new(refuse.to_string()),
                 start_refuse: refuse,
+                ..Self::new(faults)
+            }
+        }
+
+        /// A device that starts with `legacy_rates` in the file.
+        fn rated(rates: &'static str, faults: &[Fault]) -> Self {
+            Self {
+                rates: RefCell::new(rates.to_string()),
+                start_rates: rates,
                 ..Self::new(faults)
             }
         }
@@ -190,12 +209,13 @@ mod t {
         }
 
         /// Puts the values in the file, and gives the ones before.
-        fn swap(&self, (channel, htmode, txpower, refuse): Staged) -> Staged {
+        fn swap(&self, (channel, htmode, txpower, refuse, rates): Staged) -> Staged {
             (
                 self.file.replace(channel),
                 self.htmode.replace(htmode),
                 self.txpower.replace(txpower),
                 self.refuse.replace(refuse),
+                self.rates.replace(rates),
             )
         }
 
@@ -207,6 +227,7 @@ mod t {
                     self.htmode.borrow().clone(),
                     self.txpower.borrow().clone(),
                     self.refuse.borrow().clone(),
+                    self.rates.borrow().clone(),
                 )
             };
             self.staged.borrow().clone().unwrap_or_else(file)
@@ -221,7 +242,7 @@ mod t {
 
         fn body(&self, name: &str) -> Value {
             let file = self.file.borrow().clone();
-            let (shown, shown_mode, shown_power, shown_refuse) = self.shown();
+            let (shown, shown_mode, shown_power, shown_refuse, shown_rates) = self.shown();
             let htmode = self.htmode.borrow().clone();
             let country = self.country.borrow().clone();
             let txpower = self.txpower.borrow().clone();
@@ -229,7 +250,8 @@ mod t {
             let moved = file != "36"
                 || htmode != "HE80"
                 || txpower != self.start_power
-                || refuse != self.start_refuse;
+                || refuse != self.start_refuse
+                || *self.rates.borrow() != self.start_rates;
             match name {
                 "uci.wireless" => {
                     let mut out = json!({"values": {
@@ -245,6 +267,9 @@ mod t {
                     }
                     if !shown_refuse.is_empty() {
                         out["values"]["radio0"]["rssi_reject_assoc_rssi"] = json!(shown_refuse);
+                    }
+                    if !shown_rates.is_empty() {
+                        out["values"]["radio0"]["legacy_rates"] = json!(shown_rates);
                     }
                     out
                 }
@@ -282,6 +307,15 @@ mod t {
                         } else {
                             json!(limit.parse::<i64>().unwrap())
                         };
+                    }
+                    let rates = self.rates.borrow().clone();
+                    let rates = if self.has(Fault::SameRates) {
+                        self.start_rates
+                    } else {
+                        &rates
+                    };
+                    if !rates.is_empty() {
+                        config["legacy_rates"] = json!(rates == "1");
                     }
                     json!({
                         "radio0": {"interfaces": list, "config": config},
@@ -370,16 +404,18 @@ mod t {
                     self.sets
                         .borrow_mut()
                         .push(call.call().args["values"].clone());
-                    let (mut channel, mut htmode, mut txpower, mut refuse) = self.shown();
+                    let (mut channel, mut htmode, mut txpower, mut refuse, mut rates) =
+                        self.shown();
                     match value {
                         Setting::Channel(to) => channel = to.to_string(),
                         Setting::Width(to) => htmode = to.to_string(),
                         // As `uci.set`: an empty value deletes the option.
                         Setting::Power(_) => txpower = value.uci_text(),
                         Setting::Refuse(_) => refuse = value.uci_text(),
+                        Setting::OldRates(_) => rates = value.uci_text(),
                     }
                     self.staged
-                        .replace(Some((channel, htmode, txpower, refuse)));
+                        .replace(Some((channel, htmode, txpower, refuse, rates)));
                     Ok(())
                 }
                 WriteCall::Apply { timeout_s } => {
@@ -1550,6 +1586,87 @@ mod t {
             );
             assert_eq!(action::refuse_of(&found, &other), None, "{text}");
             assert_eq!(action::setting_like(&found, &other, &below(-75)), None);
+        }
+    }
+
+    // --- 802.11b rates ---
+
+    /// Runs a change of `legacy_rates`, and gives the value in the file when all is over.
+    fn rated(device: &Device, from: OldRates, to: OldRates, undo: bool) -> (End, String) {
+        let order = Order {
+            from: from.into(),
+            to: to.into(),
+            ..order(device)
+        };
+        let config = order.config.clone().filter(|_| !undo);
+        let end = go(device, &Order { config, ..order });
+        device.now.set(device.now.get() + 5000);
+        device.tick();
+        let rates = device.rates.borrow().clone();
+        (end, rates)
+    }
+
+    #[test]
+    fn old_rates_go_off_and_come_back() {
+        let device = Device::rated("1", &[]);
+        let end = rated(&device, OldRates::On, OldRates::Off, false);
+        assert_eq!(end, (End::Kept, "0".to_string()));
+        assert_eq!(*device.sets.borrow(), [json!({"legacy_rates": "0"})]);
+        // The channel is not compared for an undo.
+        for faults in [&[][..], &[Fault::WrongChannel]] {
+            let device = Device::rated("0", faults);
+            let end = rated(&device, OldRates::Off, OldRates::On, true);
+            assert_eq!(end, (End::Kept, "1".to_string()), "{faults:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_change_of_old_rates_ends_in_the_old_config() {
+        for (fault, part) in [
+            (Fault::SameRates, "the new legacy_rates is not in effect"),
+            (Fault::WrongChannel, "on channel 40 and not on 36"),
+            (Fault::Silent, "not on air"),
+        ] {
+            let device = Device::rated("1", &[fault]);
+            let (end, rates) = rated(&device, OldRates::On, OldRates::Off, false);
+            let End::RolledBack(why) = end else {
+                panic!("{fault:?}: {end:?}");
+            };
+            assert!(why.contains(part), "{fault:?}: {why}");
+            assert_eq!(rates, "1", "{fault:?}");
+        }
+        let device = Device::rated("0", &[Fault::SameRates]);
+        let (end, rates) = rated(&device, OldRates::Off, OldRates::On, true);
+        assert!(matches!(end, End::RolledBack(_)), "{end:?}");
+        assert_eq!(rates, "0");
+        // Someone else turned them off, or removed the option.
+        for now in ["0", ""] {
+            let device = Device::rated(now, &[]);
+            let (end, _) = rated(&device, OldRates::On, OldRates::Off, false);
+            assert!(matches!(end, End::NotStarted(_)), "{end:?}");
+            assert!(device.sent.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn texts_of_old_rates() {
+        for (text, want) in [
+            ("1", Some(OldRates::On)),
+            ("0", Some(OldRates::Off)),
+            ("on", None),
+            ("true", None),
+            ("", None),
+        ] {
+            assert_eq!(OldRates::parse(text), want, "{text}");
+        }
+        for (value, text) in [
+            (OldRates::On, "old_rates_on"),
+            (OldRates::Off, "old_rates_off"),
+        ] {
+            let setting = Setting::from(value);
+            assert_eq!(serde_json::to_value(setting).unwrap(), json!(text));
+            let back: Setting = serde_json::from_value(json!(text)).unwrap();
+            assert_eq!(back, setting);
         }
     }
 }

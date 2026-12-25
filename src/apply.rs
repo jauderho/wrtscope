@@ -11,7 +11,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::action::{
-    Channel, Power, RadioName, Refuse, Setting, WriteCall, channel_of, setting_like,
+    Channel, OldRates, Power, RadioName, Refuse, Setting, WriteCall, channel_of, setting_like,
 };
 use crate::fingerprint::Fingerprinter;
 use crate::propose::{address, config_hash, config_hash_with};
@@ -114,7 +114,9 @@ pub fn timer_s(sections: &[Section], radio: &RadioName, to: &Setting) -> u32 {
     match to {
         Setting::Channel(to) => timeout_s(*to, wide()),
         Setting::Width(mode) => timeout_s(channel(), mode.width()),
-        Setting::Power(_) | Setting::Refuse(_) => timeout_s(channel(), wide()),
+        Setting::Power(_) | Setting::Refuse(_) | Setting::OldRates(_) => {
+            timeout_s(channel(), wide())
+        }
     }
 }
 
@@ -144,6 +146,8 @@ struct OnAir {
     txpower: Option<i64>,
     /// `rssi_reject_assoc_rssi` that netifd gave to hostapd. hostapd itself does not tell it.
     refuse: Option<i64>,
+    /// `legacy_rates`, from the same place.
+    old_rates: Option<bool>,
 }
 
 /// Each interface of `radio`. `Err` when one of them does not transmit. `power` also asks
@@ -157,6 +161,9 @@ fn on_air(device: &impl Fetcher, radio: &RadioName, power: bool) -> Result<Vec<O
     let refuse = body
         .and_then(|r| r.get("config")?.get("rssi_reject_assoc_rssi"))
         .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+    let old_rates = body
+        .and_then(|r| r.get("config")?.get("legacy_rates"))
+        .and_then(uci::boolean);
     let mut out = Vec::new();
     for iface in ifaces {
         let name = iface
@@ -177,6 +184,7 @@ fn on_air(device: &impl Fetcher, radio: &RadioName, power: bool) -> Result<Vec<O
             width: class.and_then(op_class_width),
             txpower: power.then(|| txpower(device, name)).flatten(),
             refuse,
+            old_rates,
         });
     }
     if out.is_empty() {
@@ -253,6 +261,16 @@ fn as_wanted(
             };
             if air.iter().any(|a| a.refuse != want) {
                 return Err("the limit for weak clients is not in effect".to_string());
+            }
+            match channel {
+                Some(Channel::Fixed(n)) if !undo => on(n),
+                _ => Ok(()),
+            }
+        }
+        Setting::OldRates(rates) => {
+            let want = *rates == OldRates::On;
+            if air.iter().any(|a| a.old_rates != Some(want)) {
+                return Err("the new legacy_rates is not in effect".to_string());
             }
             match channel {
                 Some(Channel::Fixed(n)) if !undo => on(n),

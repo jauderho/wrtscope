@@ -292,6 +292,43 @@ pub fn client_points(shot: &Shot) -> Vec<ClientPoint> {
     out
 }
 
+/// Rates of 802.11b end here, in kbit/s.
+const OLD_RATE_KBPS: u64 = 11_000;
+
+/// Each client by radio, and whether this read proves that it does not need 802.11b rates: it uses
+/// 802.11n or later, or a rate that 802.11b does not have.
+pub(crate) fn modern_clients(device: &DeviceSnapshot) -> Vec<(String, Mac, bool)> {
+    let new = |row: &Value| {
+        let is = |name| row.get(name).and_then(Value::as_bool) == Some(true);
+        ["ht", "vht", "he", "eht"].into_iter().any(is)
+    };
+    let mut out = Vec::new();
+    for (radio, names) in ap_interfaces(device) {
+        for ifname in names {
+            let body = reply(device, &Source::HostapdClients(ifname.clone())).ok();
+            let hostapd: BTreeMap<Mac, &Value> = body
+                .and_then(|b| b.get("clients")?.as_object())
+                .into_iter()
+                .flatten()
+                .filter_map(|(mac, row)| Some((Mac::parse(mac).ok()?, row)))
+                .collect();
+            for (mac, row) in clients(device, &ifname) {
+                let fast = |side: &Value| {
+                    let rate = side.get("rate").and_then(Value::as_u64);
+                    rate.is_some_and(|r| r > OLD_RATE_KBPS)
+                };
+                let modern = hostapd.get(&mac).copied().is_some_and(new)
+                    || [row.get("rx"), row.get("tx")]
+                        .into_iter()
+                        .flatten()
+                        .any(|side| new(side) || fast(side));
+                out.push((radio.name.clone(), mac, modern));
+            }
+        }
+    }
+    out
+}
+
 /// The number of clients of each radio. A radio with a list that was not read is left out.
 #[must_use]
 pub fn client_counts(device: &DeviceSnapshot) -> Vec<(String, u32)> {

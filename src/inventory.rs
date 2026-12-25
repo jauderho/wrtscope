@@ -65,6 +65,9 @@ pub struct Inventory {
     pub signal_limit: Option<f64>,
     /// The owner permits a radio to refuse clients that it hears weaker than this, in dBm.
     pub refuse_limit: Option<i8>,
+    /// Share of the time, in percent, that a 2.4 GHz radio can be busy before the owner calls it a
+    /// problem.
+    pub busy_limit: Option<f64>,
     pub devices: Vec<Device>,
 }
 
@@ -106,6 +109,7 @@ struct RawImprove {
     radio_retry_pct: Option<f64>,
     client_signal_dbm: Option<f64>,
     refuse_weaker_than_dbm: Option<i8>,
+    radio_busy_pct: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -208,6 +212,10 @@ fn parse(text: &str) -> Result<Inventory, String> {
     if refuse_limit.is_some_and(|d| !Refuse::RANGE.contains(&d)) {
         return Err("refuse_weaker_than_dbm must be a whole number from -90 to -75".to_string());
     }
+    let busy_limit = raw.improve.radio_busy_pct;
+    if busy_limit.is_some_and(|p| !(1.0..=100.0).contains(&p)) {
+        return Err("radio_busy_pct must be 1 to 100".to_string());
+    }
     if raw.device.is_empty() {
         return Err("no [[device]] is listed".to_string());
     }
@@ -241,6 +249,7 @@ fn parse(text: &str) -> Result<Inventory, String> {
         retry_limit,
         signal_limit,
         refuse_limit,
+        busy_limit,
         devices,
     })
 }

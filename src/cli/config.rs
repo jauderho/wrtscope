@@ -60,6 +60,7 @@ site = "home"
 
 # [improve]
 # airtime_not_self_pct = 40 # share of airtime used by others that you call a problem, 1 to 100
+# radio_busy_pct = 50       # a 2.4 GHz radio that is busy this much is a problem, 1 to 100. For old 802.11b rates. Needs a week of data
 # radio_retry_pct = 30      # retries of a radio that you call a problem, 1 to 100. The scale differs between drivers
 # client_signal_dbm = -72  # a client that its AP hears weaker than this is a problem, -95 to -40
 # refuse_weaker_than_dbm = -82 # an AP may refuse clients that it hears weaker than this, -90 to -75. Needs a week of data

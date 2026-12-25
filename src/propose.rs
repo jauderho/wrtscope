@@ -3,7 +3,8 @@
 //! A proposal needs a measured problem, a limit that the owner set, and data that shows a
 //! better place. Everything else is a reason for no proposal.
 //!
-//! The channel comes first, because it costs no speed. Then comes less power, for a client that
+//! The channel comes first, because it costs no speed. Then come the 802.11b rates, which no client
+//! may need. Then comes less power, for a client that
 //! stays on a weak AP, or a limit that refuses it there. Both are before the width, because a far
 //! client can be the cause of retries.
 //! A narrower width is judged by the retries of the radio: some drivers count the airtime of
@@ -16,7 +17,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::action::{
-    Channel, HtMode, Power, RadioName, Refuse, Setting, channel_of, power_of, refuse_of,
+    Channel, HtMode, OldRates, Power, RadioName, Refuse, Setting, channel_of, power_of, refuse_of,
+    setting_like,
 };
 use crate::check::{BETTER_DB, BUSY_PERCENT, bssids, by_mac, heard, one_each, ssids};
 use crate::ledger::Baseline;
@@ -28,7 +30,8 @@ use crate::radio::{Band, Radio, radios, reply};
 use crate::record::{DeviceSnapshot, Snapshot};
 use crate::registry::{Source, UciPackage};
 use crate::series::{
-    Airtime, Interval, Track, airtime, client_counts, client_points, percent, tracks,
+    Airtime, Interval, Track, airtime, client_counts, client_points, modern_clients, percent,
+    tracks,
 };
 use crate::types::{IfName, Mac, utc};
 use crate::uci::{self, Section};
@@ -992,6 +995,21 @@ pub struct Week {
     /// Time of each read that has the clients of the radio and the hearing map, by device and radio.
     reads: BTreeMap<(Mac, String), BTreeSet<u64>>,
     weak: BTreeMap<(Mac, String), BTreeMap<Mac, Weak>>,
+    /// Time of each read that has the clients of the radio.
+    listed: BTreeMap<(Mac, String), BTreeSet<u64>>,
+    /// Each client, and whether one read proved that it does not need 802.11b rates.
+    modern: BTreeMap<(Mac, String), BTreeMap<Mac, bool>>,
+}
+
+/// How many of the 7 days before `now_ms` have enough reads.
+fn full_days(reads: Option<&BTreeSet<u64>>, now_ms: u64) -> u64 {
+    let mut days: BTreeMap<u64, usize> = BTreeMap::new();
+    for at in reads.into_iter().flatten() {
+        let age = now_ms.saturating_sub(*at) / DAY_MS;
+        *days.entry(age).or_default() += 1;
+    }
+    let full = |day: &u64| days.get(day).is_some_and(|n| *n >= DAY_READS);
+    (0..WEEK_DAYS).filter(full).map(|_| 1).sum()
 }
 
 impl Week {
@@ -1008,6 +1026,17 @@ impl Week {
 
     /// Adds one snapshot. The order does not matter.
     pub fn add(&mut self, snapshot: &Snapshot) {
+        for device in &snapshot.devices {
+            let Some(id) = &device.id else { continue };
+            for (radio, _) in client_counts(device) {
+                let listed = self.listed.entry((id.clone(), radio)).or_default();
+                listed.insert(snapshot.taken_ms);
+            }
+            for (radio, mac, modern) in modern_clients(device) {
+                let all = self.modern.entry((id.clone(), radio)).or_default();
+                *all.entry(mac).or_default() |= modern;
+            }
+        }
         let Some(limit) = self.limit.map(i64::from) else {
             return;
         };
@@ -1049,18 +1078,35 @@ impl Week {
         }
     }
 
+    /// `Ok` with a line of evidence when no client of the week before `now_ms` needs 802.11b rates.
+    fn no_old_client(&self, mac: &Mac, radio: &str, now_ms: u64) -> Result<String, String> {
+        let key = (mac.clone(), radio.to_string());
+        let full = full_days(self.listed.get(&key), now_ms);
+        if full != WEEK_DAYS {
+            return Err(format!(
+                "a week of clients is needed, and {full} of the last {WEEK_DAYS} days have \
+                 {DAY_READS} reads or more"
+            ));
+        }
+        let clients = self.modern.get(&key);
+        if let Some((client, _)) = clients.into_iter().flatten().find(|(_, modern)| !**modern) {
+            return Err(format!(
+                "the client {client} was here in the last week and never showed a rate above 11 \
+                 Mbit/s, so it can need the 802.11b rates"
+            ));
+        }
+        Ok(format!(
+            "in the last week, each of the {} clients of this radio used a newer standard than \
+             802.11b",
+            clients.map_or(0, BTreeMap::len)
+        ))
+    }
+
     /// `Ok` with a line of evidence when nobody would be locked out in the week before `now_ms`.
     fn safe(&self, mac: &Mac, radio: &str, now_ms: u64, limit: i8) -> Result<String, String> {
         let key = (mac.clone(), radio.to_string());
-        let mut days: BTreeMap<u64, usize> = BTreeMap::new();
-        for at in self.reads.get(&key).into_iter().flatten() {
-            let age = now_ms.saturating_sub(*at) / DAY_MS;
-            *days.entry(age).or_default() += 1;
-        }
-        let full = (0..WEEK_DAYS)
-            .filter(|day| days.get(day).is_some_and(|n| *n >= DAY_READS))
-            .count();
-        if self.limit != Some(limit) || u64::try_from(full) != Ok(WEEK_DAYS) {
+        let full = full_days(self.reads.get(&key), now_ms);
+        if self.limit != Some(limit) || full != WEEK_DAYS {
             return Err(format!(
                 "a week of client signals is needed, and {full} of the last {WEEK_DAYS} days have \
                  {DAY_READS} reads or more"
@@ -1087,6 +1133,130 @@ impl Week {
             SEEN_READS - 1
         ))
     }
+}
+
+/// The radio permits 802.11b rates only because of `legacy_rates`. With another option that selects
+/// rates, the effect of a change is not clear.
+fn old_rates(sections: &[Section], radio: &Radio, name: &RadioName) -> Result<(), String> {
+    let now = Setting::from(OldRates::Off);
+    if setting_like(sections, name, &now) != Some(OldRates::On.into()) {
+        return Err("legacy_rates is not 1, so there is nothing to turn off".to_string());
+    }
+    let dense = radio.option("cell_density");
+    if dense.is_some_and(|d| !["0", "1"].contains(&d.as_str())) {
+        return Err("cell_density also selects the rates".to_string());
+    }
+    let mut others = [
+        "require_mode",
+        "supported_rates",
+        "basic_rate",
+        "hostapd_options",
+    ]
+    .iter();
+    match others.find(|o| radio.uci.as_ref().is_some_and(|all| all.contains_key(**o))) {
+        Some(option) => Err(format!("{option} also selects the rates")),
+        None => Ok(()),
+    }
+}
+
+fn rates_proposal(
+    input: &Input,
+    device: &DeviceSnapshot,
+    radio: &Radio,
+    limit: f64,
+) -> Result<Proposal, String> {
+    let Basis {
+        band,
+        mac,
+        name,
+        sections,
+        ..
+    } = basis(device, radio)?;
+    if band != Band::G2 {
+        return Err("only 2.4 GHz has 802.11b rates".to_string());
+    }
+    old_rates(&sections, radio, &name)?;
+    fixed_channel(radio, &sections, &name)?;
+    let track = own_track(input, device)?;
+    let (mut busy, mut tx) = (Vec::new(), Vec::new());
+    for interval in track.intervals() {
+        let Some(air) = present_air(&interval, radio) else {
+            continue;
+        };
+        for (points, value) in [
+            (&mut busy, air.busy_percent()),
+            (&mut tx, percent(air.tx, air.active)),
+        ] {
+            points.extend(value.map(|value| Point {
+                from_ms: interval.from.at_ms,
+                at_ms: interval.to.at_ms,
+                value,
+            }));
+        }
+    }
+    let enough = |points: &[Point]| {
+        Baseline::of(points)
+            .filter(|b| b.samples >= MIN_INTERVALS)
+            .ok_or_else(|| {
+                format!(
+                    "{} intervals on this channel are recorded, {MIN_INTERVALS} are needed",
+                    points.len()
+                )
+            })
+    };
+    let busy = enough(&busy)?;
+    if busy.median < limit {
+        return Err(format!(
+            "no measured problem: the radio is busy {:.1}% of the time, the limit is {limit:.1}%",
+            busy.median
+        ));
+    }
+    let baseline = enough(&tx)?;
+    if baseline.p10 <= MIN_BOUND {
+        return Err("the radio itself sends too little for a gain".to_string());
+    }
+    let week = input
+        .week
+        .no_old_client(&mac, &radio.name, input.newest.taken_ms)?;
+    let evidence = vec![
+        format!(
+            "the radio is busy {:.1}% of the time (median of {} intervals, p10 {:.1}%, p90 {:.1}%), \
+             your limit is {limit:.1}%",
+            busy.median, busy.samples, busy.p10, busy.p90
+        ),
+        format!(
+            "it sends {:.1}% of the time itself (p10 {:.1}%, p90 {:.1}%). Beacons and broadcasts use \
+             a slow rate of 802.11b, and then use 6 Mbit/s or more",
+            baseline.median, baseline.p10, baseline.p90
+        ),
+        week,
+        "a device with only 802.11b that was away in this week cannot connect any more, and clients \
+         at the edge can lose the slowest rates"
+            .to_string(),
+        "the traffic of the clients also changes this number, so the grade can be wrong in both \
+         directions"
+            .to_string(),
+    ];
+    let guard = retry_guard(track, radio)?;
+    let (from, to) = (Setting::from(OldRates::On), Setting::from(OldRates::Off));
+    let config = config_hash(&sections);
+    Ok(Proposal {
+        id: id(&mac, &name, from, to, &config),
+        device: device.name.clone(),
+        graded: format!("{}/{}", device.name, radio.name),
+        mac,
+        radio: name,
+        from,
+        to,
+        config,
+        evidence,
+        clients: clients_of(track, radio),
+        metric: Metric::AirtimeTx,
+        // Better than nine of ten intervals before.
+        bound: Bound::Below(baseline.p10),
+        baseline,
+        guards: vec![guard],
+    })
 }
 
 fn refuse_proposal(
@@ -1267,6 +1437,8 @@ pub struct Limits {
     pub signal: Option<f64>,
     /// The owner permits a radio to refuse clients below this, in dBm.
     pub refuse: Option<i8>,
+    /// Share of the time that a 2.4 GHz radio is busy, in percent.
+    pub busy: Option<f64>,
 }
 
 /// At most one proposal for a radio. Each attempt that gives none says why.
@@ -1282,6 +1454,12 @@ fn judge(input: &Input, device: &DeviceSnapshot, radio: &Radio, limits: Limits, 
         match channel_proposal(input, device, radio, limit) {
             Ok(proposal) => return out.proposals.push(proposal),
             Err(reason) => skip(reason),
+        }
+    }
+    if let Some(limit) = limits.busy {
+        match rates_proposal(input, device, radio, limit) {
+            Ok(proposal) => return out.proposals.push(proposal),
+            Err(reason) => skip(format!("old rates: {reason}")),
         }
     }
     if let Some(limit) = limits.signal {
@@ -1305,7 +1483,7 @@ fn judge(input: &Input, device: &DeviceSnapshot, radio: &Radio, limits: Limits, 
 }
 
 /// Judges each radio of the newest snapshot. `snapshots` is oldest first. `week` is used only with
-/// `limits.refuse`.
+/// `limits.refuse` and `limits.busy`.
 #[must_use]
 pub fn propose(snapshots: &[Snapshot], limits: Limits, week: &Week) -> Outcome {
     let mut out = Outcome::default();
@@ -1319,8 +1497,8 @@ pub fn propose(snapshots: &[Snapshot], limits: Limits, week: &Week) -> Outcome {
         out.skipped.push(skip(
             "site".into(),
             "no limit is set. The limits of `check` are not calibrated, so they do not lead to a \
-             change. Set airtime_not_self_pct, client_signal_dbm, refuse_weaker_than_dbm or \
-             radio_retry_pct under [improve] in the config"
+             change. Set airtime_not_self_pct, client_signal_dbm, refuse_weaker_than_dbm, \
+             radio_busy_pct or radio_retry_pct under [improve] in the config"
                 .into(),
         ));
         return out;

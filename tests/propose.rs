@@ -9,7 +9,7 @@ mod t {
     use std::process::Command;
 
     use serde_json::{Value, json};
-    use wrtscope::action::{Channel, HtMode, Power, RadioName, Refuse, Setting};
+    use wrtscope::action::{Channel, HtMode, OldRates, Power, RadioName, Refuse, Setting};
     use wrtscope::apply::{CHANGE_SCHEMA, Change, State};
     use wrtscope::inventory::Inventory;
     use wrtscope::metrics::Metric;
@@ -29,6 +29,7 @@ mod t {
         retry: None,
         signal: None,
         refuse: None,
+        busy: None,
     };
 
     /// How an AP is, for all of its reads.
@@ -263,7 +264,7 @@ mod t {
     fn no_limit_no_proposal() {
         let found = propose(&site(&[ONE, TWO], T0), Limits::default());
         assert!(reason(&found, "site").contains(
-            "airtime_not_self_pct, client_signal_dbm, refuse_weaker_than_dbm or radio_retry_pct"
+            "airtime_not_self_pct, client_signal_dbm, refuse_weaker_than_dbm, radio_busy_pct or radio_retry_pct"
         ));
         assert!(reason(&propose(&[], LIMIT), "site").contains("no snapshot"));
         assert!(
@@ -654,6 +655,7 @@ mod t {
         retry: Some(30.0),
         signal: None,
         refuse: None,
+        busy: None,
     };
 
     fn retry(limit: f64) -> Limits {
@@ -662,6 +664,7 @@ mod t {
             retry: Some(limit),
             signal: None,
             refuse: None,
+            busy: None,
         }
     }
 
@@ -1077,6 +1080,7 @@ mod t {
         retry: None,
         signal: Some(-72.0),
         refuse: None,
+        busy: None,
     };
 
     /// The weak client of ap-one, a strong one, and a third one that some tests add.
@@ -1482,6 +1486,7 @@ mod t {
             retry: Some(30.0),
             signal: Some(-72.0),
             refuse: None,
+            busy: None,
         };
         let busy = sticky(&[ONE, TWO], T0, 13);
         let found = propose(&busy, all_limits);
@@ -1595,6 +1600,7 @@ mod t {
         retry: None,
         signal: None,
         refuse: Some(-80),
+        busy: None,
     };
 
     /// As `usual`, but the client is at -85 dBm.
@@ -1785,6 +1791,7 @@ mod t {
             retry: Some(30.0),
             signal: Some(-72.0),
             refuse: Some(-80),
+            busy: None,
         };
         let first = |limits| wrtscope::propose::propose(&all, limits, &week).proposals[0].to;
         assert_eq!(first(limits), Power::Dbm(20).into());
@@ -1857,6 +1864,230 @@ mod t {
             add_refuse_limit(&home, good);
             let inventory = Inventory::load(&home.0.path().join("config.toml")).unwrap();
             assert_eq!(inventory.refuse_limit, good.parse().ok());
+        }
+    }
+
+    const RATES: Limits = Limits {
+        airtime: None,
+        retry: None,
+        signal: None,
+        refuse: None,
+        busy: Some(50.0),
+    };
+
+    const LOW: Ap = Ap {
+        mhz: 2412,
+        channel: 1,
+        center: 1,
+        htmode: "HT20",
+        ..ONE
+    };
+
+    fn edit(all: &mut [Snapshot], source: &str, change: impl Fn(&mut Value)) {
+        for snapshot in all {
+            change(&mut snapshot.devices[0].responses[source]);
+        }
+    }
+
+    /// ap-one permits 802.11b rates at 2.4 GHz. It is busy, and its client uses 802.11n.
+    fn old(start: u64) -> Vec<Snapshot> {
+        let mut all = site_of(&[LOW], start, 13);
+        edit(&mut all, "uci.wireless", |body| {
+            body["values"]["radio0"]["legacy_rates"] = json!("1");
+        });
+        edit(&mut all, "hostapd.get_clients:w0", |body| {
+            body["clients"][mac(0x21)]["ht"] = json!(true);
+        });
+        all
+    }
+
+    fn rates_with(all: &[Snapshot], before: &[Snapshot]) -> Outcome {
+        let mut week = Week::new(None);
+        before.iter().for_each(|s| week.add(s));
+        wrtscope::propose::propose(all, RATES, &week)
+    }
+
+    fn rates_reason(found: &Outcome) -> String {
+        assert!(found.proposals.is_empty(), "{:?}", found.proposals);
+        let reason = found.skipped[0].reason.strip_prefix("old rates: ");
+        reason.expect("a reason").to_string()
+    }
+
+    #[test]
+    fn old_rates_go_off_on_a_busy_radio() {
+        let all = old(T0);
+        let found = rates_with(&all, &days_before(&all));
+        assert_eq!(found.proposals.len(), 1, "{found:?}");
+        let p = &found.proposals[0];
+        assert_eq!(p.address(), "wireless.radio0.legacy_rates");
+        assert_eq!((p.from, p.to), (OldRates::On.into(), OldRates::Off.into()));
+        assert_eq!(p.metric, Metric::AirtimeTx);
+        assert_eq!(p.graded, "ap-one/radio0");
+        let Bound::Below(bound) = p.bound else {
+            panic!("{:?}", p.bound)
+        };
+        assert!((bound - 5.0).abs() < 0.1, "{bound}");
+        assert_eq!(p.guards[0].metric, Metric::RadioRetry);
+        assert_eq!(
+            p.evidence[2],
+            "in the last week, each of the 1 clients of this radio used a newer standard than \
+             802.11b"
+        );
+        assert!(p.evidence[3].contains("cannot connect any more"));
+        // The owner's limit decides what is busy.
+        let quiet = Limits {
+            busy: Some(99.0),
+            ..RATES
+        };
+        let mut week = Week::new(None);
+        days_before(&all).iter().for_each(|s| week.add(s));
+        let found = wrtscope::propose::propose(&all, quiet, &week);
+        assert!(rates_reason(&found).starts_with("no measured problem"));
+    }
+
+    #[test]
+    fn a_client_that_can_need_old_rates_stops_the_change() {
+        let all = old(T0);
+        // The client of one read in the week, by its rates in kbit/s.
+        let with = |rx: u64, tx: u64, ht: bool| {
+            let mut before = days_before(&all);
+            let body = &mut before[100].devices[0].responses["iwinfo.assoclist:w0"];
+            body["results"].as_array_mut().unwrap().push(json!({
+                "mac": third(), "signal": -60,
+                "rx": {"rate": rx, "ht": ht}, "tx": {"rate": tx}}));
+            rates_with(&all, &before)
+        };
+        assert_eq!(
+            rates_reason(&with(11_000, 1000, false)),
+            format!(
+                "the client {} was here in the last week and never showed a rate above 11 Mbit/s, \
+                 so it can need the 802.11b rates",
+                third()
+            )
+        );
+        for (rx, tx, ht) in [
+            (12_000, 1000, false),
+            (1000, 54_000, false),
+            (1000, 1000, true),
+        ] {
+            assert_eq!(with(rx, tx, ht).proposals.len(), 1, "{rx} {tx} {ht}");
+        }
+    }
+
+    #[test]
+    fn old_rates_need_a_week_of_clients() {
+        let all = old(T0);
+        let before = days_before(&all);
+        let short = "a week of clients is needed, and 6 of the last 7 days have 48 reads or more";
+        assert_eq!(rates_reason(&rates_with(&all, &before[1..])), short);
+        let mut blind = before.clone();
+        blind[150].devices[0]
+            .responses
+            .remove("iwinfo.assoclist:w0");
+        assert_eq!(rates_reason(&rates_with(&all, &blind)), short);
+    }
+
+    #[test]
+    fn old_rates_need_a_radio_where_only_that_option_counts() {
+        for (option, value, reason) in [
+            (
+                "legacy_rates",
+                json!("0"),
+                "legacy_rates is not 1, so there is nothing to turn off",
+            ),
+            (
+                "legacy_rates",
+                json!("true"),
+                "legacy_rates is not 1, so there is nothing to turn off",
+            ),
+            (
+                "cell_density",
+                json!("2"),
+                "cell_density also selects the rates",
+            ),
+            (
+                "require_mode",
+                json!("n"),
+                "require_mode also selects the rates",
+            ),
+            (
+                "basic_rate",
+                json!(["1000"]),
+                "basic_rate also selects the rates",
+            ),
+            (
+                "channel",
+                json!("auto"),
+                "the channel is automatic, so the radio could move at the same time",
+            ),
+        ] {
+            let mut all = old(T0);
+            edit(&mut all, "uci.wireless", |body| {
+                body["values"]["radio0"][option] = value.clone();
+            });
+            let found = rates_with(&all, &days_before(&all));
+            assert_eq!(rates_reason(&found), reason, "{option}");
+        }
+        for density in ["0", "1"] {
+            let mut all = old(T0);
+            edit(&mut all, "uci.wireless", |body| {
+                body["values"]["radio0"]["cell_density"] = json!(density);
+            });
+            assert_eq!(rates_with(&all, &days_before(&all)).proposals.len(), 1);
+        }
+        let high = site_of(&[ONE], T0, 13);
+        assert_eq!(
+            rates_reason(&rates_with(&high, &days_before(&high))),
+            "only 2.4 GHz has 802.11b rates"
+        );
+    }
+
+    #[test]
+    fn a_radio_that_sends_almost_nothing_gains_nothing() {
+        let mut all = old(T0);
+        for (n, snapshot) in all.iter_mut().enumerate() {
+            let body = &mut snapshot.devices[0].responses["iwinfo.survey:w0"];
+            // 0.9% of the time.
+            body["results"][0]["tx_time"] = json!(n * 8100);
+        }
+        assert_eq!(
+            rates_reason(&rates_with(&all, &days_before(&all))),
+            "the radio itself sends too little for a gain"
+        );
+    }
+
+    #[test]
+    fn an_old_rates_proposal_from_the_store() {
+        let all = old(now_unix_millis().unwrap() - 12 * QUARTER - 60_000);
+        let mut stored = days_before(&all);
+        stored.retain(|s| s.taken_ms < all[0].taken_ms);
+        stored.extend(all.iter().cloned());
+        let with = |value: &str| {
+            let home = Home::new(ASK, &stored);
+            let path = home.0.path().join("config.toml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let limit = format!("[improve]\nradio_busy_pct = {value}\n");
+            std::fs::write(&path, text.replace("[improve]\n", &limit)).unwrap();
+            home
+        };
+        let home = with("50");
+        let (_, out, err) = home.run(&["propose", "--json"]);
+        let found: Value = serde_json::from_str(&out).expect(&err);
+        assert_eq!(found["proposals"][0]["to"], "old_rates_off", "{out}");
+        let id = found["proposals"][0]["id"].as_str().unwrap();
+        let (code, out, err) = home.run(&["apply", id, "--dryrun"]);
+        assert_eq!(code, 0, "{err}");
+        for part in [
+            "wireless.radio0.legacy_rates: 1 -> 0\n",
+            "\"values\":{\"legacy_rates\":\"0\"}",
+            "sets wireless.radio0.legacy_rates to 1 again",
+        ] {
+            assert!(out.contains(part), "{part}: {out}");
+        }
+        for bad in ["0.5", "101"] {
+            let (code, _, err) = with(bad).run(&["propose"]);
+            assert_eq!(code, 2);
+            assert!(err.contains("radio_busy_pct must be 1 to 100"), "{err}");
         }
     }
 
