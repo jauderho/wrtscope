@@ -54,6 +54,9 @@ $ wrtscope config acl
         "luci": [
           "getSwconfigPortState"
         ],
+        "luci-rpc": [
+          "getWirelessDevices"
+        ],
         "mwan3": [
           "status"
         ],

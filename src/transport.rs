@@ -37,6 +37,11 @@ const SESSION_SECONDS: u32 = 300;
 const DROP_TIMEOUT: Duration = Duration::from_secs(2);
 /// A scan takes some seconds, so a shorter limit is not applied to it.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+/// ubus status of a call with an argument that the object does not know.
+const INVALID_ARGUMENT: i64 = 2;
+const NO_FALLBACK: &str = "this release refuses the call over HTTPS, and \
+     luci-rpc.getWirelessDevices is not permitted or not there: install the new ACL of `wrtscope \
+     config acl` and the package rpcd-mod-luci";
 /// Five pings without a reply take some seconds.
 const PING_TIMEOUT: Duration = Duration::from_secs(20);
 /// The pause before a read is sent again after the connection broke.
@@ -263,8 +268,19 @@ impl Fetcher for Session {
             }
             _ => client.read(sid, object, call.method, &call.args, timeout),
         };
+        let (reply, second) = match (reply, source.fallback()) {
+            (Ok(Reply::Status(INVALID_ARGUMENT)), Some(call)) => {
+                let reply = client.read(sid, &call.object, call.method, &call.args, timeout);
+                (reply, Some(call))
+            }
+            (reply, _) => (reply, None),
+        };
         let (outcome, body) = match reply {
             Ok(Reply::Data(data)) => (FetchOutcome::Ok, Some(data)),
+            // The device has the data, so this is not `Absent`.
+            Ok(Reply::Status(3..=6) | Reply::RpcError(-32000 | -32002)) if second.is_some() => {
+                failed(NO_FALLBACK.into())
+            }
             Ok(Reply::Status(3..=5) | Reply::RpcError(-32000)) => (FetchOutcome::Absent, None),
             Ok(Reply::Status(6) | Reply::RpcError(-32002)) => (FetchOutcome::Denied, None),
             Ok(Reply::Status(7)) => failed("ubus timeout".into()),

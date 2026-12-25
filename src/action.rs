@@ -347,6 +347,7 @@ pub fn acl() -> Value {
                 "ubus": {
                     "hostapd.*": ["get_status"],
                     "iwinfo": ["info"],
+                    "luci-rpc": ["getWirelessDevices"],
                     "network.wireless": ["status"],
                     "session": ["access", "destroy"],
                     "uci": ["get"],

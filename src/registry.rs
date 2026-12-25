@@ -322,6 +322,18 @@ impl Source {
         }
     }
 
+    /// Another call with the same reply, for a device that answers the first one with "invalid
+    /// argument". uhttpd adds `ubus_rpc_session` to the arguments of each call, and the
+    /// `network.wireless` object of OpenWrt 25.12 refuses an argument that it does not know.
+    #[must_use]
+    pub fn fallback(&self) -> Option<UbusCall> {
+        matches!(self, Self::WirelessStatus).then(|| UbusCall {
+            object: "luci-rpc".into(),
+            method: "getWirelessDevices",
+            args: json!({}),
+        })
+    }
+
     /// Stable name used in snapshots, e.g. `system.board`, `uci.wireless`,
     /// `file:/proc/stat`, `iwinfo.survey:phy0-ap0`, `hostapd.get_status:phy0-ap0`.
     #[must_use]
@@ -443,7 +455,9 @@ pub fn acl(neighbors: bool, ping: Option<Target>) -> Value {
             }
             _ => {}
         }
-        ubus.entry(call.object).or_default().insert(call.method);
+        for call in [Some(call), source.fallback()].into_iter().flatten() {
+            ubus.entry(call.object).or_default().insert(call.method);
+        }
     }
     if let Some(target) = ping {
         file.insert(target.command(), json!(["exec"]));
@@ -545,6 +559,9 @@ mod tests {
         for s in all_sources().into_iter().chain(event_plan()).chain(scan) {
             let c = s.call();
             needed.insert(format!("ubus {} {}", acl_object(&c.object), c.method));
+            if let Some(c) = s.fallback() {
+                needed.insert(format!("ubus {} {}", c.object, c.method));
+            }
             if let Some(p) = c.args.get("config").and_then(Value::as_str) {
                 needed.insert(format!("uci {p}"));
             }

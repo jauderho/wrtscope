@@ -278,6 +278,53 @@ fn outcome_mapping() {
     );
 }
 
+/// uhttpd adds the session to the arguments, and the status call of OpenWrt 25.12 refuses it.
+#[test]
+fn the_wireless_status_has_a_second_call() {
+    let run = |first: Value, second: Value| {
+        let mock = serve(
+            None,
+            Arc::new(
+                move |r| match (r["params"][1].as_str(), r["params"][2].as_str()) {
+                    (_, Some("login")) => login_ok(json!({})),
+                    (_, Some("destroy")) => result(json!([0])),
+                    (Some("network.wireless"), Some("status")) => result(first.clone()),
+                    (Some("luci-rpc"), Some("getWirelessDevices")) => result(second.clone()),
+                    other => panic!("{other:?}"),
+                },
+            ),
+        );
+        let session = Session::connect(&access(&mock.url, TlsPolicy::Verify)).unwrap();
+        let got = session.fetch(&Source::WirelessStatus);
+        assert_eq!(got.record.source, "network.wireless.status");
+        (got, mock.seen.count("getWirelessDevices"))
+    };
+    let radio = json!({"radio0": {"up": true}});
+    let (got, calls) = run(json!([2]), json!([0, radio]));
+    assert_eq!((got.record.outcome, calls), (FetchOutcome::Ok, 1));
+    assert_eq!(got.body, Some(radio.clone()));
+    // Any other answer stands.
+    for (first, outcome) in [
+        (json!([0, radio]), FetchOutcome::Ok),
+        (json!([4]), FetchOutcome::Absent),
+        (json!([6]), FetchOutcome::Denied),
+    ] {
+        let (got, calls) = run(first, json!([0, {}]));
+        assert_eq!((got.record.outcome, calls), (outcome, 0));
+    }
+    // The device has Wi-Fi, so a missing second call must not look like a device without it.
+    for code in [3, 4, 5, 6] {
+        let (got, _) = run(json!([2]), json!([code]));
+        assert!(
+            reason(&got.record.outcome).contains("rpcd-mod-luci"),
+            "{code}"
+        );
+        assert!(got.body.is_none());
+    }
+    let (got, _) = run(json!([2]), json!([2]));
+    assert_eq!(reason(&got.record.outcome), "ubus status 2");
+}
+
 #[test]
 fn bad_replies_fail_without_quoting_them() {
     let bodies = [

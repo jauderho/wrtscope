@@ -264,7 +264,7 @@ Everything here is read through ubus. "Base" means a normal image with LuCI.
 |---|---|---|---|
 | Identity | `system.board`, `system.info` | Model, board name, release, kernel, uptime, clock, memory | Base |
 | Config | `uci.configs`, `uci.get` | Declared settings. Allow-list: `wireless`, `network`, `system`, `dhcp`, `firewall`, `usteer`, `dawn`, `mwan3`, `sqm`, `wifi_schedule` | Base |
-| Radio state | `network.wireless.status`, `iwinfo.info` | Interface-to-radio map, channel, center channel, power, noise, HT mode | Base |
+| Radio state | `network.wireless.status`, `iwinfo.info` | Interface-to-radio map, channel, center channel, power, noise, HT mode | Base. Over HTTPS on 25.12 also `rpcd-mod-luci` |
 | Power limits | `iwinfo.txpowerlist` | Highest permitted power | Base |
 | Airtime | `iwinfo.survey` | Active, busy, rx and tx time, noise per frequency | Base, from 23.05 to 25.12. Driver-dependent |
 | Clients | `iwinfo.assoclist` | Signal, average signal, noise, rates, packets, retries, connected time, mesh link state | Base |
@@ -346,6 +346,14 @@ Each needs a test.
     path that it points to, such as `/sys/devices/virtual/net/eth0/carrier_changes`
     (Measured in a container). The target is different on each model, so the ACL has a
     pattern: `/sys/devices/*/net/eth0/carrier_changes`.
+12. **`network.wireless.status` fails over HTTPS on 25.12.** `uhttpd` adds `ubus_rpc_session` to the
+    arguments of each call. netifd of 25.12.7 answers an argument that it does not know with
+    "invalid argument" (Measured in a container and on one access point). 23.05.5 accepts it.
+    wrtscope then calls `luci-rpc.getWirelessDevices` of `rpcd-mod-luci`, which gives the same reply
+    and an `iwinfo` part (Measured). Of the other calls, the ones to `system`, `network.*`, `log`,
+    `iwinfo`, `hostapd.*` and `dawn` accept the argument there. An ACL from before this
+    does not permit the second call, and the error text says so. The SSH bridge does not add the
+    argument, so it hides this.
 
 ## Rules: all 36 mapped
 
@@ -857,8 +865,12 @@ weaker than the limit, so the client must use another access point:
   takes the limit from `network.wireless.status`, which shows what netifd gave to hostapd. The
   Wi-Fi scripts of 23.05.5 and 25.12.7 report it in a container without a radio (Measured). The
   grade shows if it has an effect.
-- `apply` and `undo` of this action were tested on a fake device only, and not with the real rpcd or
-  on a real radio. On the recorded data of real access points there was no such client.
+- A change, an undo and a radio that does not come up were tested with the real rpcd, uhttpd and
+  netifd of 23.05.5 and 25.12.7 in a container, with a made-up radio. A netifd that does not report
+  the limit was tested on 23.05.5: the change was rolled back after 71 seconds. After a rollback,
+  netifd follows the file 1 to 2 seconds later (Measured).
+- It was not tested on a real radio. On the recorded data of real access points there was no such
+  client.
 
 `propose`, `apply`, `undo`, the write login and the action catalog. Start with one action, the
 fixed channel, and add the others one by one.
