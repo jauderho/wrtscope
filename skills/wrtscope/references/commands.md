@@ -244,6 +244,48 @@ $ wrtscope config acl
         ],
         "/sys/devices/*/net/lan4/carrier_changes": [
           "read"
+        ],
+        "/sys/class/net/eth0/brport/state": [
+          "read"
+        ],
+        "/sys/devices/*/net/eth0/brport/state": [
+          "read"
+        ],
+        "/sys/class/net/eth1/brport/state": [
+          "read"
+        ],
+        "/sys/devices/*/net/eth1/brport/state": [
+          "read"
+        ],
+        "/sys/class/net/wan/brport/state": [
+          "read"
+        ],
+        "/sys/devices/*/net/wan/brport/state": [
+          "read"
+        ],
+        "/sys/class/net/lan1/brport/state": [
+          "read"
+        ],
+        "/sys/devices/*/net/lan1/brport/state": [
+          "read"
+        ],
+        "/sys/class/net/lan2/brport/state": [
+          "read"
+        ],
+        "/sys/devices/*/net/lan2/brport/state": [
+          "read"
+        ],
+        "/sys/class/net/lan3/brport/state": [
+          "read"
+        ],
+        "/sys/devices/*/net/lan3/brport/state": [
+          "read"
+        ],
+        "/sys/class/net/lan4/brport/state": [
+          "read"
+        ],
+        "/sys/devices/*/net/lan4/brport/state": [
+          "read"
         ]
       }
     }

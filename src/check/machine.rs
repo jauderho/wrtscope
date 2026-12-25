@@ -8,7 +8,7 @@ use super::health::link_speed;
 use super::{Report, Severity, window};
 use crate::ports::switch_ports;
 use crate::radio::{self, Missing, reply};
-use crate::registry::{NetPort, Source};
+use crate::registry::{NetPort, ProcFile, Source};
 use crate::series::{self, Interval, Shot, Track};
 use crate::thresholds::Thresholds;
 use crate::types::{IfName, Mac, utc};
@@ -27,6 +27,10 @@ const SPEED_READS: usize = 2;
 const ERROR_INTERVALS: usize = 2;
 /// This many errors are too many also in one interval.
 const ERROR_SUM: u64 = 10;
+/// `BR_STATE_BLOCKING` of the kernel.
+const BLOCKED: u8 = 4;
+/// A new link is blocked for 30 seconds or less.
+const BLOCKED_READS: usize = 2;
 /// Down and up count separately, so this is two losses of the link.
 const LINK_CHANGES: u64 = 4;
 /// The newest samples that are compared with the earlier ones: 45 minutes, so that one short
@@ -68,6 +72,7 @@ pub(super) fn run(report: &mut Report, tracks: &[Track], limits: &Thresholds) {
         }
         port_speed(report, track);
         port_errors(report, track);
+        blocked_ports(report, track);
         cpu(report, track, limits.cpu_baseline_delta_pct);
         temperature(report, track, limits.device_temp_warn_c);
         reboot(report, track);
@@ -312,6 +317,69 @@ fn port_errors(report: &mut Report, track: &Track) {
             evidence,
             "Later intervals with no new errors and no link change, under the same traffic, \
              disprove a lasting fault.",
+        );
+    }
+}
+
+/// Ports that the spanning tree keeps blocked. For some seconds after each new link that is normal.
+fn blocked_ports(report: &mut Report, track: &Track) {
+    let name = track.name;
+    let state = |shot: &Shot, port: NetPort| {
+        match reply(shot.device, &Source::File(ProcFile::BridgeState(port))) {
+            Ok(body) => {
+                let text = body.get("data").and_then(Value::as_str);
+                text.and_then(|t| t.trim().parse::<u8>().ok())
+                    .filter(|state| *state <= BLOCKED)
+                    .map(|state| state == BLOCKED)
+                    .ok_or_else(|| "unexpected shape".to_string())
+            }
+            // The port is in no bridge.
+            Err(Missing::Absent) => Ok(false),
+            Err(Missing::Unknown(why)) => Err(why),
+        }
+    };
+    let Some(newest) = track.shots.last() else {
+        return;
+    };
+    let mut unknown = None;
+    for port in NetPort::ALL {
+        if !series::wired_ports(newest.device).contains_key(port.as_str()) {
+            continue;
+        }
+        if let Err(why) = state(newest, port) {
+            unknown = Some(why);
+            continue;
+        }
+        let run = track.shots.iter().rev();
+        let run: Vec<u64> = run
+            .take_while(|shot| state(shot, port) == Ok(true))
+            .map(|shot| shot.at_ms)
+            .collect();
+        if run.len() < BLOCKED_READS {
+            continue;
+        }
+        report.find(
+            PORT_ERRORS,
+            Severity::Info,
+            format!("{name} {}: the spanning tree blocks this port", port.as_str()),
+            vec![
+                format!(
+                    "blocked in the newest {} reads; threshold: {BLOCKED_READS}",
+                    run.len()
+                ),
+                reads(&run),
+                "there is a second path to the same network, such as a loop or a spare cable"
+                    .to_string(),
+                "this is normal for a spare path: the port carries traffic when the other path fails"
+                    .to_string(),
+            ],
+            "A later read in which the port is not blocked disproves this.",
+        );
+    }
+    if let Some(why) = unknown {
+        report.unknown(
+            PORT_ERRORS,
+            format!("{name}: the spanning tree state of a port is not known: {why}"),
         );
     }
 }

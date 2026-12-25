@@ -21,6 +21,7 @@ mod t {
     const STATUS: &str = "network.device.status";
     const SWITCH: &str = "luci.getSwconfigPortState";
     const FLAPS: &str = "file:/sys/class/net/lan1/carrier_changes";
+    const BRIDGE: &str = "file:/sys/class/net/lan1/brport/state";
     const STAT: &str = "file:/proc/stat";
     const TEMP: &str = "file:/sys/class/thermal/thermal_zone0/temp";
     const TYPE: &str = "file:/sys/class/thermal/thermal_zone0/type";
@@ -91,6 +92,7 @@ mod t {
         read.lan("1000F", 0);
         read.set(SWITCH, json!({"error": "No such switch"}));
         read.text(FLAPS, 1);
+        read.text(BRIDGE, "3\n");
         read.text(STAT, format!("cpu  {} 0 0 {} 0 0 0 0", n * 10, n * 90));
         read.text(TEMP, 60_000);
         read.text(TYPE, "cpu-thermal");
@@ -566,6 +568,33 @@ mod t {
         quiet(&report, MESH);
         let report = check(8, |_, r| r.fail(WIRELESS));
         indeterminate(&report, MESH, "network.wireless.status");
+    }
+
+    #[test]
+    fn port_blocked_by_the_spanning_tree() {
+        let last = |reads: u64, state: &'static str| {
+            check(6, move |n, r| {
+                r.text(BRIDGE, if n + reads >= 6 { state } else { "3" })
+            })
+        };
+        let report = last(2, "4\n");
+        let text = one(&report, PORTS, Severity::Info);
+        assert!(text.contains("newest 2 reads; threshold: 2"), "{text}");
+        assert!(of(&report, PORTS)[0].summary().contains("ap-one lan1"));
+        // A new link is blocked for some seconds, and a port without a link is state 0.
+        quiet(&last(1, "4"), PORTS);
+        for state in ["0", "1", "2", "3"] {
+            quiet(&last(6, state), PORTS);
+        }
+        // It ended.
+        quiet(
+            &check(6, |n, r| r.text(BRIDGE, if n < 5 { 4 } else { 3 })),
+            PORTS,
+        );
+        indeterminate(&check(6, |_, r| r.fail(BRIDGE)), PORTS, "timeout");
+        for bad in ["", "5", "x"] {
+            indeterminate(&last(6, bad), PORTS, "unexpected shape");
+        }
     }
 
     const PEER: &str = "02:00:00:00:00:01";

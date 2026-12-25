@@ -433,9 +433,10 @@ Words used below:
 ## ap_health.port_errors_or_flaps_climbing
 
 - Looks at: receive and transmit error differences and link change differences of wired
-  ports, in intervals without a restart. Link changes only for `eth0`, `eth1`, `wan` and
-  `lan1` to `lan4`.
-- Info: never.
+  ports, in intervals without a restart. Also the spanning tree state of bridge ports. Link
+  changes and that state only for `eth0`, `eth1`, `wan` and `lan1` to `lan4`.
+- Info: the spanning tree blocks a port in the newest 2 reads. There is a second path: a loop,
+  or a spare cable. Ask the person if it is on purpose.
 - Warn: errors in 2 or more intervals, or 10 or more errors, or 4 or more link changes.
 - INDET: no usable interval, counters not reported, or switch ports, which have no counters.
 - Causes: cable, connector, peer or driver. A peer that sleeps also changes the link.

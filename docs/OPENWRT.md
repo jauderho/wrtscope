@@ -417,7 +417,7 @@ Rule ids stay the same, so uniscope's explainers and habits carry over.
 | 27 | `ap_health.uplink_speed_below_max` | Adapt | Speed against local **and** peer modes. uniscope cannot separate a slow peer from a bad cable. Here, a link below what both ends advertise points at the cable. Two 100 Mbps ports were cleared this way, because their peers offer no more (Measured). On `swconfig` devices the peer is unknown, so keep uniscope's wording | 2 |
 | 28 | `ap_health.poe_budget_high` | Conditional | `poe.info` from `realtek-poe`, or `pse`. Same 75% and 85% lines | 7 |
 | 29 | `ap_health.port_speed_renegotiated` | Port | Port speed across snapshots | 3 |
-| 30 | `ap_health.port_errors_or_flaps_climbing` | Adapt | `rx_crc_errors`, `rx_errors`, `tx_errors`, and `carrier_changes` for flaps. Bridge port state for STP. No transition counter, so count changes from the log. Error counters are `INDET` behind a `swconfig` switch | 3 |
+| 30 | `ap_health.port_errors_or_flaps_climbing` | Adapt | `rx_crc_errors`, `rx_errors`, `tx_errors`, and `carrier_changes` for flaps. Bridge port state for STP: a port that stays blocked is Info. There is no transition counter. Error counters are `INDET` behind a `swconfig` switch | 3 |
 | 31 | `ap_health.cpu_elevated_above_baseline` | Adapt | `/proc/stat` deltas give a true average over the interval. Same 25-point rise | 3 |
 | 32 | `ap_health.device_temperature_elevated` | Adapt | Thermal zones and hwmon. Some devices have only a radio sensor, others also have a CPU sensor (Measured). Baseline per sensor, because radio chips run hotter than a chassis. `INDET` without sensors | 3 |
 | 33 | `ap_health.device_reboot_observed` | Port | `system.info` uptime. Also fire when uptime is shorter than the interval, which closes a blind spot uniscope documents | 3 |
@@ -747,8 +747,11 @@ anonymous sections gives zero changes where a natural key exists.
 newest 100 snapshots, which is 25 hours at one each 15 minutes. Limits:
 
 - Rule 30 counts link changes only on ports with a fixed name (`eth0`, `eth1`, `wan`, `lan1` to
-  `lan4`). Ports behind a `swconfig` switch have no counters, so they are `INDET`. Bridge port
-  state (STP) is not collected.
+  `lan4`). Ports behind a `swconfig` switch have no counters, so they are `INDET`. The
+  spanning tree state comes from the bridge port of the same names: Info when a port is blocked in
+  the newest two reads. Changes of the state are not counted, because the kernel has no counter.
+  A real loop in a container gave the blocked state through the read-only ACL (Measured). The
+  sampled devices have STP off and no blocked port (Measured).
 - Rule 35 is `INDET` for the signal-to-noise ratio where noise is not reported. Link losses are
   counted there too. They come from `connected_time` and the list of peers in each read, so more
   losses between two reads count as one. The limit of three in 24 hours is uniscope's. Tested on

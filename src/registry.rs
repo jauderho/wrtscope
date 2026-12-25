@@ -177,6 +177,8 @@ pub enum ProcFile {
     HwmonName(SensorIndex),
     /// `/sys/class/net/<port>/carrier_changes`
     CarrierChanges(NetPort),
+    /// `/sys/class/net/<port>/brport/state`: the spanning tree state of a bridge port
+    BridgeState(NetPort),
 }
 
 macro_rules! sensor_paths {
@@ -207,6 +209,15 @@ impl ProcFile {
                 NetPort::Lan2 => "/sys/class/net/lan2/carrier_changes",
                 NetPort::Lan3 => "/sys/class/net/lan3/carrier_changes",
                 NetPort::Lan4 => "/sys/class/net/lan4/carrier_changes",
+            },
+            Self::BridgeState(port) => match port {
+                NetPort::Eth0 => "/sys/class/net/eth0/brport/state",
+                NetPort::Eth1 => "/sys/class/net/eth1/brport/state",
+                NetPort::Wan => "/sys/class/net/wan/brport/state",
+                NetPort::Lan1 => "/sys/class/net/lan1/brport/state",
+                NetPort::Lan2 => "/sys/class/net/lan2/brport/state",
+                NetPort::Lan3 => "/sys/class/net/lan3/brport/state",
+                NetPort::Lan4 => "/sys/class/net/lan4/brport/state",
             },
         }
     }
@@ -395,6 +406,7 @@ pub fn device_plan() -> Vec<Source> {
         );
     }
     plan.extend(NetPort::ALL.map(|p| Source::File(ProcFile::CarrierChanges(p))));
+    plan.extend(NetPort::ALL.map(|p| Source::File(ProcFile::BridgeState(p))));
     plan.extend([
         Source::DawnHearingMap,
         Source::DawnNetwork,
@@ -603,6 +615,10 @@ mod tests {
             (
                 ProcFile::CarrierChanges(NetPort::Lan1),
                 Some("/sys/devices/*/net/lan1/carrier_changes"),
+            ),
+            (
+                ProcFile::BridgeState(NetPort::Wan),
+                Some("/sys/devices/*/net/wan/brport/state"),
             ),
             (
                 ProcFile::ThermalTemp(SensorIndex::S0),
