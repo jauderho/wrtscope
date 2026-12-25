@@ -782,8 +782,12 @@ fake device only, and a power cut not at all. The width was also tested on 23.05
 reloads the made-up radio: a change, an undo, a radio that does not come up, and one that ignores
 the new value. Still open:
 
-- **No real radio was changed.** How long each driver needs to be on air again is not known. This
-  needs a test device (step 5 of [Phase 0](#phase-0-capture-real-devices)).
+- **One real radio was changed:** the width of an mt7915 radio at 5 GHz (OpenWrt 23.05.5),
+  from 80 to 40 MHz, and the undo 7 minutes later. It was off air for about 2 seconds each time, and
+  the config file was the same as before at the end (Measured). The calls did not go
+  through uhttpd. No rollback was needed, so none was seen on a real radio. The channel and the
+  power were not changed on a real radio, and other drivers are not known. This needs a test device
+  (step 5 of [Phase 0](#phase-0-capture-real-devices)).
 - For a channel and a width, `propose` needs a scan of the last 24 hours, from `collect --neighbors`. A scan sees other
   networks as the access point hears them, not as clients do.
 - For a channel, it proposes only those without radar checks. At 160 MHz, and at 6 GHz, there are none.
