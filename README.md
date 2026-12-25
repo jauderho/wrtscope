@@ -30,7 +30,7 @@ wrtscope check                  # run the rules on the stored data
 wrtscope check --new            # only what is different from 24 hours before
 wrtscope diff                   # show what changed since the snapshot before
 wrtscope history                # show every recorded configuration change
-wrtscope events                 # logins, roams, radar, lost links and gaps in the logs
+wrtscope events                 # logins, writes, roams, radar, lost links and gaps in the logs
 wrtscope inspect radios         # also: devices, wlans, clients, ports
 wrtscope series airtime         # also: clients, cpu, temperature, ports
 wrtscope explain                # list the rules; with a rule id, explain that rule

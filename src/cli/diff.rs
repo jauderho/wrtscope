@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::Value;
 use wrtscope::diff::{Change, WHOLE_PACKAGE, diff, sent_ms};
-use wrtscope::events::{DeviceLog, NO_LOGIN_LIMITS, Origin, origin};
+use wrtscope::events::{DeviceLog, NO_LOGIN_LIMITS, Origin, origin, writes};
 use wrtscope::ledger::{Entry, attributed};
 use wrtscope::record::Snapshot;
 use wrtscope::store::SnapshotRef;
@@ -145,6 +145,9 @@ pub(super) struct Labeled {
     #[serde(flatten)]
     change: Change,
     origin: Origin,
+    /// When the audit helper saw a write to the file of this change.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    written: Vec<String>,
 }
 
 impl Labeled {
@@ -165,28 +168,52 @@ impl Labeled {
             },
             None => origin(log, from, to),
         };
-        Self { origin, change }
+        let written = log.map_or(Vec::new(), |log| writes(log, &change.package, from, to));
+        Self {
+            origin,
+            written: written.into_iter().map(utc).collect(),
+            change,
+        }
+    }
+
+    /// The label, and then the times of the writes.
+    fn reasons(&self) -> Vec<String> {
+        let mut lines = vec![self.origin.to_string()];
+        let file = format!("/etc/config/{}", self.change.package);
+        lines.extend(match self.written.as_slice() {
+            [] => None,
+            [at] => Some(format!("{file} written at {at}")),
+            [first, .., last] => Some(format!(
+                "{file} written {} times from {first} to {last}",
+                self.written.len()
+            )),
+        });
+        lines
     }
 }
 
-/// The changes under one heading for each device. Changes with the same label are together,
-/// with the label after them.
+/// The changes under one heading for each device. Changes with the same label and the same
+/// writes are together, with these after them.
 pub(super) fn write_changes(out: &mut String, changes: &[Labeled]) -> Result<()> {
     for block in changes.chunk_by(|a, b| a.change.device == b.change.device) {
         if let Some(first) = block.first() {
             writeln!(out, "{}:", sanitize(&first.change.device))?;
         }
-        let mut origins: Vec<&Origin> = Vec::new();
+        let mut groups: Vec<(Vec<String>, Vec<&Change>)> = Vec::new();
         for labeled in block {
-            if !origins.contains(&&labeled.origin) {
-                origins.push(&labeled.origin);
+            let reasons = labeled.reasons();
+            match groups.iter_mut().find(|(known, _)| *known == reasons) {
+                Some((_, changes)) => changes.push(&labeled.change),
+                None => groups.push((reasons, vec![&labeled.change])),
             }
         }
-        for origin in origins {
-            for labeled in block.iter().filter(|l| l.origin == *origin) {
-                writeln!(out, "  {}", sanitize(&scrub(&line(&labeled.change))))?;
+        for (reasons, changes) in groups {
+            for change in changes {
+                writeln!(out, "  {}", sanitize(&scrub(&line(change))))?;
             }
-            writeln!(out, "    {}", sanitize(&scrub(&origin.to_string())))?;
+            for reason in reasons {
+                writeln!(out, "    {}", sanitize(&scrub(&reason)))?;
+            }
         }
     }
     Ok(())

@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
-use wrtscope::events::{DeviceLog, Event, Gap, roams};
+use wrtscope::events::{DeviceLog, Event, Gap, SAME_WRITE_MS, roams};
 use wrtscope::terminal::sanitize;
 use wrtscope::types::utc;
 
@@ -30,6 +30,11 @@ enum What {
     },
     Link {
         interface: String,
+    },
+    /// From the audit helper.
+    Write {
+        package: String,
+        removed: bool,
     },
     Roam {
         mac: String,
@@ -63,6 +68,10 @@ impl What {
                 ("radar", format!("{ifname} {mhz}"))
             }
             Self::Link { interface } => ("link", format!("{interface} lost")),
+            Self::Write { package, removed } => {
+                let what = if *removed { "removed" } else { "written" };
+                ("write", format!("/etc/config/{package} {what}"))
+            }
             Self::Roam { mac, from_device } => ("roam", format!("{mac} from {from_device}")),
             Self::Gap {
                 incomplete_from,
@@ -183,7 +192,7 @@ fn gaps(log: &DeviceLog, since: u64) -> Vec<Row> {
     rows
 }
 
-/// The logins, radar events and lost links of one device, and the number of lines that were not
+/// The logins, writes, radar events and lost links of one device, and the number of lines that were not
 /// understood.
 fn entries(log: &DeviceLog, since: u64) -> (Vec<Row>, usize) {
     let mut rows = Vec::new();
@@ -204,6 +213,7 @@ fn entries(log: &DeviceLog, since: u64) -> (Vec<Row>, usize) {
                 mhz,
             },
             Event::InterfaceLost { interface } => What::Link { interface },
+            Event::Written { package, removed } => What::Write { package, removed },
             Event::Unreadable => {
                 unreadable += 1;
                 continue;
@@ -212,7 +222,17 @@ fn entries(log: &DeviceLog, since: u64) -> (Vec<Row>, usize) {
         };
         rows.push(Row::new(&log.name, placed.at_ms, placed.before_ms, what));
     }
+    merge_writes(&mut rows);
     (rows, unreadable)
+}
+
+/// One line for the lines of one write. `rows` are of one device, oldest first.
+fn merge_writes(rows: &mut Vec<Row>) {
+    rows.dedup_by(|next, first| {
+        matches!(first.what, What::Write { .. })
+            && first.what == next.what
+            && next.time_ms.saturating_sub(first.time_ms) < SAME_WRITE_MS
+    });
 }
 
 /// One line for the same login within one hour of the first. `rows` are oldest first.

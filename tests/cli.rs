@@ -153,6 +153,32 @@ mod t {
     }
 
     #[test]
+    fn audit_helper_prints_a_script_that_the_log_reader_knows() {
+        let home = Home::new();
+        let script = home.run(&["config", "audit-helper", "--script"], &[]);
+        assert_eq!(script.code, 0, "{}", script.err);
+        assert!(script.out.starts_with("#!/bin/sh /etc/rc.common\n"));
+        let all = home.run(&["config", "audit-helper"], &[]);
+        let steps = all.out.strip_prefix(&script.out).expect("script first");
+        assert!(steps.contains("/etc/init.d/wrtscope-audit"), "{steps}");
+
+        let format = script
+            .out
+            .split_once("--format '")
+            .and_then(|(_, rest)| rest.split_once('\''))
+            .expect("format")
+            .0;
+        let line = format.replace("%e", "MOVED_TO").replace("%f", "wireless");
+        assert_eq!(
+            wrtscope::events::parse(&format!("inotifywait[1]: {line}")),
+            Some(wrtscope::events::Event::Written {
+                package: "wireless".to_string(),
+                removed: false,
+            })
+        );
+    }
+
+    #[test]
     fn the_starter_file_is_valid_once_a_device_is_uncommented() {
         let home = Home::new();
         assert_eq!(home.run(&["config", "init"], &[]).code, 0);

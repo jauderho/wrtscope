@@ -33,7 +33,29 @@ pub(super) enum ConfigCommand {
         #[arg(long, conflicts_with = "neighbors")]
         apply: bool,
     },
+    /// Print an optional script for the device, which logs each write to /etc/config
+    AuditHelper {
+        /// Print only the script
+        #[arg(long)]
+        script: bool,
+    },
 }
+
+const AUDIT_SCRIPT: &str = include_str!("wrtscope-audit.init");
+
+const AUDIT_STEPS: &str = r"Manual steps on each device. wrtscope does not install any of them.
+1. Install the package inotifywait: `apk add inotifywait`, or `opkg install inotifywait`
+   before OpenWrt 25.12. Update the package lists first.
+2. Put the script in /etc/init.d/wrtscope-audit and run: chmod 755 /etc/init.d/wrtscope-audit
+3. Run: /etc/init.d/wrtscope-audit enable
+4. Run: /etc/init.d/wrtscope-audit start
+5. Test it with a file that nothing uses. These print a MODIFY and a DELETE line:
+   echo > /etc/config/audit_test; rm /etc/config/audit_test; logread -e wrtscope-audit
+A firmware upgrade removes the package and the script, so do this again after it. To remove
+them now, run the script with stop and then with disable, delete it, and remove the package.
+The log then shows when a file was written, but not by whom. When no write is logged, that
+proves nothing: the helper can be stopped.
+";
 
 const STARTER: &str = r#"# wrtscope config. Passwords do not go here: set WRTSCOPE_PASSWORD or
 # WRTSCOPE_PASSWORD_<NAME> (for "ap-office": WRTSCOPE_PASSWORD_AP_OFFICE).
@@ -120,6 +142,12 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, command: &ConfigCommand) -> Resul
                 .and_then(|mut file| file.write_all(STARTER.as_bytes()))
                 .with_context(|| format!("cannot create {}", path.display()))?;
             writeln!(out, "wrote {}", sanitize(&path.display().to_string()))?;
+        }
+        ConfigCommand::AuditHelper { script } => {
+            out.push_str(AUDIT_SCRIPT);
+            if !script {
+                write!(out, "\n{AUDIT_STEPS}")?;
+            }
         }
         ConfigCommand::Acl {
             json, apply: true, ..

@@ -233,6 +233,10 @@ mod t {
             from: from.to_string(),
             how,
         };
+        let written = |package: &str, removed| Event::Written {
+            package: package.to_string(),
+            removed,
+        };
         let lost = |i: &str| Event::InterfaceLost {
             interface: i.to_string(),
         };
@@ -299,6 +303,24 @@ mod t {
                 "netifd: Interface 'wan' has lost the connection",
                 Some(lost("wan")),
             ),
+            // Lines of the audit helper on OpenWrt 23.05.5 and 25.12.7.
+            (
+                "inotifywait[2342]: wrtscope-audit MOVED_TO system",
+                Some(written("system", false)),
+            ),
+            (
+                "inotifywait[2342]: wrtscope-audit MODIFY wireless-old_1",
+                Some(written("wireless-old_1", false)),
+            ),
+            (
+                "inotifywait[2342]: wrtscope-audit DELETE audit_test",
+                Some(written("audit_test", true)),
+            ),
+            ("inotifywait[2342]: wrtscope-audit MODIFY system.bak", None),
+            ("inotifywait[2342]: wrtscope-audit MODIFY a b", None),
+            ("inotifywait[2342]: wrtscope-audit MODIFY ", None),
+            ("inotifywait[2342]: MODIFY system", None),
+            ("other: wrtscope-audit MODIFY system", None),
             // Known kinds in an unknown form are never "no login" or "no roam".
             (
                 "hostapd: phy1-ap0: AP-STA-CONNECTED nobody",

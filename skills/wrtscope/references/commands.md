@@ -12,6 +12,8 @@ Exit codes: `0` nothing to report, `1` the output has content, `2` could not run
 prints the read-only login and the ACL that a person installs on each device.
 `config acl --ping <IPv4>` also permits one exact `ping` command, for a router that has
 `ping = "<IPv4>"` in the config. Each collect then sends 5 pings from that router.
+`config audit-helper` prints an optional script that a person can install on a device. The log
+then shows the time of each write to `/etc/config`. `--script` prints only the script.
 
 ```console
 $ wrtscope config path --config example/config.toml
@@ -434,6 +436,7 @@ between 2026-01-01T00:45:00Z and 2026-01-01T01:00:00Z
 ap-two:
   ~ system.main.hostname: "ap-two" -> "hall"
     ⚠ NO LOGIN SEEN
+    /etc/config/system written at 2026-01-01T00:52:00Z
 between 2026-01-01T02:45:00Z and 2026-01-01T03:00:00Z
 ap-one:
   ~ wireless.radio0.txpower: "20" -> "17"
@@ -444,10 +447,12 @@ note: a session that was open before, a script, an upgrade, and a direct ubus lo
 ## events
 
 Logins, roams, radar, lost links and gaps from the recorded logs, then how complete each log
-is. The default is 24 hours before the newest read.
+is. The default is 24 hours before the newest read. Lines of the kind `write` need the optional
+audit helper on the device. When there are none, conclude nothing.
 
 ```console
 $ wrtscope events --since 4h
+2026-01-01T00:52:00Z  ap-two  write    /etc/config/system written
 2026-01-01T01:00:00Z  ap-two  radar    phy0-ap0 5500 MHz
 2026-01-01T01:40:00Z  ap-one  roam     02:00:00:00:00:09 from ap-two
 2026-01-01T02:50:00Z  ap-one  login    SSH root from 192.0.2.7

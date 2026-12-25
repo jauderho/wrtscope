@@ -484,13 +484,16 @@ No package reproduces UniFi's field-level admin log. Three sources together come
 | **When**, to the second | The write event from the helper |
 | **Who** may have done it | LuCI and dropbear login lines around that time. This is corroboration, not proof |
 
+The helper is optional. Everything else works without it, and wrtscope never installs it.
+
 Options for the write event:
 
-1. **`inotifywait` and `logger` (recommended).** Together with its library it is a 22 KB
-   download. A small init script watches `/etc/config` and writes one syslog line per
-   change, which `collect --events` then picks up. It also sees edits made by scripts and
-   `vi`. The stock kernel supports inotify (Measured). `wrtscope config audit-helper` prints
-   the script, and the user installs it.
+1. **`inotifywait` (built).** Together with its library it is a 25 KB download.
+   `wrtscope config audit-helper` prints an init script, and the user installs it. It runs
+   `inotifywait` on `/etc/config`, and procd sends each line to the syslog, where `collect --events`
+   finds it. A line has the name of the file and never its content. `events` lists the writes, and
+   `diff` and `history` show the write times of the file under a change. The stock kernel
+   supports inotify (Measured).
 2. **A procd trigger, no package.** `reload_config` announces each changed config as a
    `config.change` event (Sourced), and an init script can log it. It misses changes
    that are applied without `reload_config`.
@@ -502,6 +505,20 @@ Options for the write event:
 With the helper, a write at a time when nobody was logged in is much stronger evidence than
 `⚠ NO LOGIN SEEN` alone. If the helper is absent or was not running, nothing may be
 concluded from the lack of write events.
+
+Tested in containers of OpenWrt 23.05.5 and 25.12.7 with the real `inotifywait` (Measured), and not
+on a real device:
+
+- Each of these is seen with the right file and time: `uci commit`, `uci.apply` with a confirm and
+  with a rollback, `vi`, `sed -i`, an append, and a removal. A read is not seen.
+- It watches `modify`, `moved_to` and `delete`. `close_write` is wrong here: uci opens a file for
+  writing to lock it, so a `uci commit` without a change looked like a write.
+- One write can give two lines. Lines of one file less than one second apart are shown as one.
+- `sed -i` also shows its temporary file, such as `systemhcFIHl`. A file that is moved away, and a
+  write before the helper starts at boot, are not seen.
+- It starts at boot, starts again when it is killed, and leaves no process after a stop. Without the
+  package it does not start, and the log says why.
+- A firmware upgrade removes it.
 
 ## Improving the network
 
@@ -622,13 +639,13 @@ Other differences:
 | `collect` | Reads the inventory. `--device` limits it. `--neighbors` and `--probe-wan` are opt-in. `--backfill` and `--client-events` go away |
 | `collect --dryrun` | New. Prints each call that would be made and makes none |
 | `series` | Tables of airtime, client counters, CPU, temperature and port counters for each interval |
-| `events` | New. Lists logins, roams, radar, lost links and gaps from the recorded logs, and how complete each log is |
+| `events` | New. Lists logins, config writes, roams, radar, lost links and gaps from the recorded logs, and how complete each log is |
 | `config acl` | New. Prints the rpcd login and ACL, generated from the registry so the two cannot disagree. `--apply` prints the separate write login |
 | `metrics` | New. Lists what `predict` can use: each metric, and its subjects in the recorded data |
 | `predict` | Adds a line to the ledger. It needs a bound, a deadline and a snapshot that is not older than 30 minutes |
 | `grade` | Settles each prediction with the recorded data only. It never writes the result to the ledger |
 | `explain <rule>` | New. Prints the page about one rule: what it means, what else can cause it, and what disproves it |
-| `config audit-helper` | New, not built. Prints the optional audit script for review |
+| `config audit-helper` | New. Prints the optional audit script for review. `--script` prints only the script |
 | `propose` | New, offline. Turns findings into proposals, or says why there is none |
 | `apply <id>` | New. Makes one approved change. `--at` waits for a quiet time. `--dryrun` prints the calls and makes none |
 | `undo <id>` | New. Restores the values from before a change |
@@ -657,7 +674,8 @@ devices were sampled.
 2. Take two captures one hour apart under load → verify: airtime and retry deltas are
    plausible, and unsupported counters are listed per driver.
 3. Install the audit helper on a test device. Change a setting in LuCI, with `uci` over SSH,
-   and with `vi` → verify: each write is logged once, with the right file and time.
+   and with `vi` → verify: each write is logged once, with the right file and time. **Done in
+   containers**, with the uci calls that LuCI makes and not with LuCI itself.
 4. Try the ACL → verify: every planned read succeeds, and `uci.set`, `file.write`,
    `system.reboot`, `hostapd.*.del_client`, `hostapd.*.switch_chan`, `dawn.add_mac` and
    `poe.manage` are refused.

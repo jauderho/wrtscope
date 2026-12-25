@@ -523,10 +523,15 @@ mod t {
         let radar = format!("hostapd: {IFNAME}: DFS-RADAR-DETECTED freq=5500");
         let login = "dropbear[12]: Pubkey auth succeeded for 'root' with ssh-ed25519 key \
                      SHA256:example from 192.0.2.7:50000";
+        let write = "inotifywait[1234]: wrtscope-audit MOVED_TO system";
         for (id, entries) in [
             (
                 TWO,
-                vec![(T0 + 10 * MIN, connect.clone()), (T0 + HOUR, radar.clone())],
+                vec![
+                    (T0 + 10 * MIN, connect.clone()),
+                    (T0 + 52 * MIN, write.to_string()),
+                    (T0 + HOUR, radar.clone()),
+                ],
             ),
             (
                 ONE,

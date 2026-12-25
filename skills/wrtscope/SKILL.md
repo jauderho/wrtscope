@@ -89,7 +89,10 @@ its inputs. See `wrtscope explain <RULE>` for what each rule looks at.
 | `⚠ NO LOGIN SEEN` | The log covers the time and shows no login. A script, an upgrade or an open session leaves no line |
 | `? coverage unproven` | The log has a gap, or does not cover the time |
 
-- A snapshot only sees two moments. A change that was undone between them is not seen.
+- `/etc/config/<name> written at <time>` comes from the optional audit helper on the device. It
+  is the time of a write, not proof of who did it. When the line is missing, conclude nothing.
+- A snapshot only sees two moments. A change that was undone between them is not seen. With the
+  audit helper, `wrtscope events` still shows its writes.
 
 ## Recommend nothing when
 

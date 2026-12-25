@@ -19,6 +19,8 @@ const CLOCK_SLACK_MS: u64 = 120_000;
 const BOOT_SLACK_MS: u64 = 1000;
 /// The skew comes from a clock in whole seconds, so two devices can be compared only so well.
 pub const ORDER_MS: u64 = 2000;
+/// One write can give more than one line. Lines of the same file this close are one write.
+pub const SAME_WRITE_MS: u64 = 1000;
 /// A client that was gone for longer came back. It did not roam.
 const AWAY_MS: u64 = 60_000;
 
@@ -298,6 +300,11 @@ pub enum Event {
     InterfaceLost {
         interface: String,
     },
+    /// The audit helper saw a write to, or the removal of, `/etc/config/<package>`.
+    Written {
+        package: String,
+        removed: bool,
+    },
     /// The signal level of a client. `ifname` is the interface that the line names.
     Heard {
         ifname: IfName,
@@ -324,6 +331,7 @@ pub fn parse(msg: &str) -> Option<Event> {
         "dropbear" => dropbear(text),
         "netifd" => netifd(text),
         "usteer" => usteer(text),
+        "inotifywait" => written(text),
         "login" => text.contains("root login on").then(|| Event::Login {
             user: "root".to_string(),
             from: "console".to_string(),
@@ -333,6 +341,20 @@ pub fn parse(msg: &str) -> Option<Event> {
             .strip_prefix("luci: accepted login on ")
             .map(|rest| login(rest, "LuCI").unwrap_or(Event::Unreadable)),
     }
+}
+
+/// `wrtscope-audit EVENTS FILE`, from the script of `config audit-helper`. A file that cannot
+/// be a uci package, such as a backup, gives `None`.
+fn written(text: &str) -> Option<Event> {
+    let (events, file) = text.strip_prefix("wrtscope-audit ")?.split_once(' ')?;
+    let valid = |b: u8| b.is_ascii_alphanumeric() || b"_-".contains(&b);
+    if file.is_empty() || !file.bytes().all(valid) {
+        return None;
+    }
+    Some(Event::Written {
+        package: file.to_string(),
+        removed: events.split(',').any(|e| e == "DELETE"),
+    })
 }
 
 fn hostapd(text: &str) -> Option<Event> {
@@ -508,6 +530,25 @@ impl DeviceLog {
         }
         out
     }
+}
+
+/// When the audit helper saw a write to `package` between two reads at `from` and `to`,
+/// oldest first. An empty list proves nothing: the helper can be absent or stopped.
+#[must_use]
+pub fn writes(log: &DeviceLog, package: &str, from: u64, to: u64) -> Vec<u64> {
+    let (from, to) = (from.saturating_sub(ORDER_MS), to.saturating_add(ORDER_MS));
+    let mut times: Vec<u64> = log
+        .batches
+        .iter()
+        .flat_map(|b| &b.entries)
+        .filter_map(|e| Some((e.at_ms.filter(|at| (from..=to).contains(at))?, &e.msg)))
+        .filter(|(_, msg)| {
+            matches!(parse(msg), Some(Event::Written { package: p, .. }) if p == package)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    times.dedup_by(|next, first| next.saturating_sub(*first) < SAME_WRITE_MS);
+    times
 }
 
 /// The logs as they were at `to`: without the batches that were read later and without later

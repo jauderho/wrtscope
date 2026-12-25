@@ -251,6 +251,91 @@ mod t {
     }
 
     #[test]
+    fn writes_of_the_audit_helper() {
+        let line = |file: &str| format!("inotifywait[9]: wrtscope-audit MODIFY {file}");
+        let write = |at, file: &str| entry(at, &line(file));
+        let shown = |entries: Vec<Entry>| {
+            let home = changed();
+            home.log(ONE, &[batch(T0 - HOUR, T0 + 2 * HOUR, entries)]);
+            let texts = ["diff", "history"].map(|command| {
+                let run = home.expect(1, &[command]);
+                lines(&run.out)
+                    .iter()
+                    .filter(|l| l.contains("/etc/config/"))
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(texts[0], texts[1]);
+            let value = home.json(1, &["diff"]);
+            (texts[0].clone(), value["changes"][0]["written"].clone())
+        };
+        let at = T0 + 30 * MIN;
+        // Another file, and a write outside of the window of the change.
+        assert_eq!(
+            shown(vec![
+                write(T0 - 2001, "wireless"),
+                write(at, "network"),
+                write(T0 + HOUR + 2001, "wireless"),
+            ]),
+            (Vec::new(), Value::Null)
+        );
+        // The clocks agree only to two seconds.
+        for edge in [T0 - 2000, T0 + HOUR + 2000] {
+            assert_eq!(shown(vec![write(edge, "wireless")]).0.len(), 1);
+        }
+        // Lines less than one second apart are one write.
+        assert_eq!(
+            shown(vec![write(at, "wireless"), write(at + 999, "wireless")]),
+            (
+                vec!["    /etc/config/wireless written at 2026-01-01T00:30:00Z".to_string()],
+                json!(["2026-01-01T00:30:00Z"])
+            )
+        );
+        assert_eq!(
+            shown(vec![
+                write(at, "wireless"),
+                write(at + 1000, "wireless"),
+                write(at + MIN, "wireless"),
+            ])
+            .0,
+            [
+                "    /etc/config/wireless written 3 times from 2026-01-01T00:30:00Z to \
+              2026-01-01T00:31:00Z"
+            ]
+        );
+        // A line without a known time gives no time.
+        let mut unplaced = write(at, "wireless");
+        unplaced.at_ms = None;
+        assert!(shown(vec![unplaced]).0.is_empty());
+
+        let home = changed();
+        let removed = entry(at + 10, "inotifywait[9]: wrtscope-audit DELETE guest");
+        let entries = vec![
+            write(at, "guest"),
+            write(at + 5, "guest"),
+            removed,
+            write(at + 2000, "guest"),
+        ];
+        home.log(ONE, &[batch(T0 - HOUR, T0 + 2 * HOUR, entries)]);
+        let run = home.expect(0, &["events"]);
+        assert_eq!(
+            lines(&run.out)[..3],
+            [
+                "2026-01-01T00:30:00Z  ap-one  write    /etc/config/guest written",
+                "2026-01-01T00:30:00Z  ap-one  write    /etc/config/guest removed",
+                "2026-01-01T00:30:02Z  ap-one  write    /etc/config/guest written",
+            ],
+            "{}",
+            run.out
+        );
+        assert_eq!(
+            home.json(0, &["events"])["events"][1],
+            json!({"at": "2026-01-01T00:30:00Z", "before": null, "device": "ap-one",
+                "kind": "write", "package": "guest", "removed": true})
+        );
+    }
+
+    #[test]
     fn labels_use_the_send_time_of_each_package_and_group_changes() {
         let home = Home::new();
         let at = |values: [&str; 3], sent: Option<u64>| {
