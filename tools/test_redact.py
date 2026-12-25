@@ -274,6 +274,15 @@ def test_keys_must_match_the_lowercase_vocabulary() -> None:
     assert out == {"x1": 1, "good_key-2": 2, "x2": 3}
 
 
+def test_uci_values_that_rules_need_are_kept() -> None:
+    section = {".type": "metric", "kicking": "0", "rssi_center": "-70", "rrm_mode": "abc"}
+    doc = {"values": {"global": section}}
+    out = redact_doc("uci.dawn", doc)
+    assert out == {"values": {"global": section | {"rrm_mode": "x1"}}}
+    # A chosen name that looks like a number is still replaced.
+    assert redact_doc("iwinfo.info", {"ssid": "-70"}) == {"ssid": "x1"}
+
+
 def test_dawn_and_usteer_root_keys_are_data() -> None:
     doc: redact.Json = {"ap-hall": {"load": 3}}
     assert redact_doc("dawn.stats", doc) == {"x1": {"load": 3}}

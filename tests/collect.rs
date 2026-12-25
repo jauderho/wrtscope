@@ -651,15 +651,15 @@ mod t {
                     );
                 }
             }
-            // Seven device sources and six for each interface. Only `ath` has a swconfig switch.
-            assert_eq!(out.responses.len(), 7 + extra + 2 * 6, "{tag}");
+            // Eight device sources and six for each interface. Only `ath` has a swconfig switch.
+            assert_eq!(out.responses.len(), 8 + extra + 2 * 6, "{tag}");
             assert!(out.id.is_some());
 
             // The redactor writes SECRET for each password. The collector must find them all.
             let responses = Value::Object(out.responses.clone());
             assert_eq!(count(&responses), 0);
             let print = secrets().fingerprint("SECRET");
-            for source in ["uci.wireless", "network.wireless.status"] {
+            for source in ["uci.wireless", "network.wireless.status", "uci.dawn"] {
                 let text = out.responses[source].to_string();
                 assert_eq!(text.matches(&print).count(), 2, "{tag} {source}");
             }

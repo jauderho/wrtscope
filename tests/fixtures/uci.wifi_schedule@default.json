@@ -1,0 +1,36 @@
+{
+  "values": {
+    "cfg013fd6": {
+      ".anonymous": true,
+      ".type": "global",
+      ".name": "x1",
+      ".index": 0,
+      "logging": "0",
+      "enabled": "0",
+      "recheck_interval": "10",
+      "modules_retries": "10"
+    },
+    "x2": {
+      ".anonymous": false,
+      ".type": "entry",
+      ".name": "x2",
+      ".index": 1,
+      "enabled": "0",
+      "daysofweek": "x3",
+      "starttime": "x4",
+      "stoptime": "x5",
+      "forcewifidown": "0"
+    },
+    "x6": {
+      ".anonymous": false,
+      ".type": "entry",
+      ".name": "x6",
+      ".index": 2,
+      "enabled": "0",
+      "daysofweek": "x7",
+      "starttime": "x8",
+      "stoptime": "x8",
+      "forcewifidown": "1"
+    }
+  }
+}

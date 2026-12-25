@@ -1240,6 +1240,8 @@ mod t {
                 (POWER, Severity::Info, "mt76 radio1"),
                 (IMBALANCE, Severity::Warn, "ath radio1/radio0"),
                 (IMBALANCE, Severity::Warn, "mt76 radio0/radio1"),
+                (OPTIMIZER, Severity::Info, "ath"),
+                (OPTIMIZER, Severity::Info, "mt76"),
                 (SKEW, Severity::Info, "ath, mt76"),
                 (UPLINK, Severity::Info, "ath switch port 5"),
             ],
@@ -1250,6 +1252,58 @@ mod t {
             let text = reasons(&report, rule);
             assert_eq!(rule == COVERAGE, !text.is_empty(), "{rule}: {text}");
         }
+    }
+
+    fn fixture(file: &str) -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        serde_json::from_str(&std::fs::read_to_string(path.join(file)).unwrap()).unwrap()
+    }
+
+    /// The section of this type, with one option changed.
+    fn changed(mut body: Value, kind: &str, option: &str, value: &str) -> Value {
+        let sections = body["values"].as_object_mut().unwrap();
+        let section = sections.values_mut().find(|s| s[".type"] == kind).unwrap();
+        section[option] = json!(value);
+        body
+    }
+
+    #[test]
+    fn steering_configs_of_real_devices() {
+        for file in ["uci.dawn@ath.json", "uci.dawn@mt76.json"] {
+            let with = |body| pair(dawn(json!({})).reply("uci.dawn", body));
+            quiet(&with(fixture(file)), ROAMING);
+            let kicks = changed(fixture(file), "metric", "kicking", "3");
+            has(
+                &one(&with(kicks), ROAMING, Severity::Info),
+                &[
+                    "DAWN kicking = 3",
+                    "kicking_threshold = 20",
+                    "rssi_center = -70 in x",
+                ],
+            );
+        }
+        let with = |body| pair(usteer(json!({})).reply("uci.usteer", body));
+        let usteer = || fixture("uci.usteer@default.json");
+        quiet(&with(usteer()), ROAMING);
+        let kicks = changed(usteer(), "usteer", "min_snr", "15");
+        has(
+            &one(&with(kicks), ROAMING, Severity::Info),
+            &["usteer min_snr = 15"],
+        );
+    }
+
+    #[test]
+    fn the_default_wifi_schedule_is_off() {
+        let with = |body| pair(Ap::new("ap-one").reply("uci.wifi_schedule", body));
+        let default = || fixture("uci.wifi_schedule@default.json");
+        quiet(&with(default()), OPTIMIZER);
+        let global = changed(default(), "global", "enabled", "1");
+        quiet(&with(global.clone()), OPTIMIZER);
+        let on = changed(global, "entry", "enabled", "1");
+        has(
+            &one(&with(on), OPTIMIZER, Severity::Info),
+            &["wifi_schedule x", "starttime x", "daysofweek x"],
+        );
     }
 
     /// Findings of `rule` with one limit from the config.

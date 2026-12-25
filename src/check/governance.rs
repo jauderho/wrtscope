@@ -544,6 +544,14 @@ fn dawn_evidence(sections: &[Section]) -> Result<Vec<String>, String> {
             evidence.push(format!("{name} = {text}"));
         }
     }
+    // The sections of the bands, `802_11g` and `802_11a`, win over the global one.
+    for band in sections.iter().filter(|s| s.kind == "metric") {
+        if metric.is_none_or(|m| m.key != band.key)
+            && let Some(text) = band.options.get("rssi_center").and_then(uci::text)
+        {
+            evidence.push(format!("rssi_center = {text} in {}", band.key));
+        }
+    }
     if mode == 2 {
         evidence.push("in this mode the DAWN request is soft".to_string());
     }

@@ -170,7 +170,13 @@ VOCABULARY: frozenset[str] = frozenset(
         "US",
         "00",
         "local",
+        "network",
+        "times",
+        "metric",
         "metrics",
+        "global",
+        "entry",
+        "usteer",
         "up",
         "down",
         "unknown",
@@ -180,7 +186,7 @@ VOCABULARY: frozenset[str] = frozenset(
 SAFE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern)
     for pattern in (
-        r"\d+(?:\.\d+)?",  # plain number
+        r"-?\d+(?:\.\d+)?",  # plain number
         r"\d{2,5}(?:baseT(?:-[FH])?|[FH])",  # link speed: 1000F, 2500baseT-F
         r"(?:phy\d-(?:ap|sta|mesh)\d|wl\d-ap\d|wlan\d(?:-\d)?|eth\d|lan\d|wan\d?|br-lan|lo)",
         r"\d\d\.\d\d\.\d+",  # OpenWrt version: 23.05.2
@@ -216,7 +222,7 @@ DATA_KEYED_FAMILIES: frozenset[str] = frozenset({"dawn", "usteer"})
 
 KEY_RE = re.compile(r"\.?[a-z][a-z0-9_-]{0,40}")
 UCI_SECTION_RE = re.compile(
-    r"(?:cfg[0-9a-f]{6}|radio\d+|default_radio\d+|lan|wan|wan6|loopback|globals)"
+    r"(?:cfg[0-9a-f]{6}|radio\d+|default_radio\d+|lan|wan|wan6|loopback|globals?)"
 )
 PSEUDONYM_TEXT_RE = re.compile(r"x\d+")
 PSEUDONYM_MAC_RE = re.compile(r"02:00:00:00:00:[0-9a-f]{2}")

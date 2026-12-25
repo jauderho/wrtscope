@@ -1,0 +1,15 @@
+{
+  "values": {
+    "cfg01ef5d": {
+      ".anonymous": true,
+      ".type": "usteer",
+      ".name": "x1",
+      ".index": 0,
+      "network": "lan",
+      "syslog": "1",
+      "local_mode": "0",
+      "ipv6": "0",
+      "debug_level": "2"
+    }
+  }
+}

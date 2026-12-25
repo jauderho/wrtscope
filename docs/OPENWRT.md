@@ -729,8 +729,10 @@ any command except `apply` and `undo`.
 **Built.** Tested with real UCI replies from OpenWrt 25.12.7 in a container and with redacted
 radio replies of real access points, and on one access point (ath9k and ath10k). Still open:
 
-- `uci.dawn`, `uci.usteer` and `uci.wifi_schedule` have no fixtures. Rules 8 and 10 are tested
-  only on replies written by hand.
+- The `uci.dawn` fixtures are of real devices. Those of `uci.usteer` and `uci.wifi_schedule` are
+  the default files of the packages, read by `rpcd` in a container.
+- Rule 8 is silent for the default config of `usteer`. But by default `usteer` asks clients at
+  2.4 GHz to move to 5 GHz on the same access point (Sourced, current source).
 - A change of only the order of firewall sections is a note, with exit code 0.
 
 UCI identity, `inspect`, `diff`, `history`, `check`, and the rules that need one snapshot:
