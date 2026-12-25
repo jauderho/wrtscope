@@ -7,7 +7,7 @@ mod t {
     use std::time::Duration;
 
     use serde_json::{Value, json};
-    use wrtscope::action::{self, Channel, HtMode, RadioName, Setting, WriteCall};
+    use wrtscope::action::{self, Channel, HtMode, Power, RadioName, Setting, WriteCall};
     use wrtscope::apply::{
         CHANGE_SCHEMA, Change, Clock, End, Order, State, WriteError, Writer, all_on_air, blocked,
         current, resolved, run, timeout_s, timer_s,
@@ -58,7 +58,14 @@ mod t {
         OddClass,
         /// After a change, hostapd reports no class.
         NoClass,
+        /// After a change, the radio sends with this many dBm, and not as the file says.
+        Power(i64),
+        /// After a change, iwinfo tells no power.
+        NoPower,
     }
+
+    /// The power of a radio with no `txpower` in the file.
+    const DEFAULT_DBM: i64 = 23;
 
     struct Device {
         now: Cell<u32>,
@@ -72,15 +79,23 @@ mod t {
         /// The htmode on air, when it is not the one in the file.
         on_air: Option<&'static str>,
         country: RefCell<String>,
-        /// Channel and htmode.
-        staged: RefCell<Option<(String, String)>>,
-        saved: RefCell<Option<(String, String)>>,
+        /// The txpower in the file. Empty when the option is not set.
+        txpower: RefCell<String>,
+        /// The txpower at the start. Another one in the file is a change.
+        start_power: &'static str,
+        /// What iwinfo tells before a change, when it is not what the file says.
+        power_before: Option<Option<i64>>,
+        staged: RefCell<Option<Staged>>,
+        saved: RefCell<Option<Staged>>,
         /// The values of each `set`.
         sets: RefCell<Vec<Value>>,
         timer: Cell<Option<u32>>,
         applied_at: Cell<Option<u32>>,
         sent: RefCell<Vec<&'static str>>,
     }
+
+    /// Channel, htmode and txpower.
+    type Staged = (String, String, String);
 
     impl Device {
         fn new(faults: &[Fault]) -> Self {
@@ -92,6 +107,9 @@ mod t {
                 classes: false,
                 on_air: None,
                 country: RefCell::new("DE".to_string()),
+                txpower: RefCell::new(String::new()),
+                start_power: "",
+                power_before: None,
                 staged: RefCell::new(None),
                 saved: RefCell::new(None),
                 timer: Cell::new(None),
@@ -105,6 +123,15 @@ mod t {
         fn wide(faults: &[Fault]) -> Self {
             Self {
                 classes: true,
+                ..Self::new(faults)
+            }
+        }
+
+        /// A device that starts with `txpower` in the file.
+        fn powered(txpower: &'static str, faults: &[Fault]) -> Self {
+            Self {
+                txpower: RefCell::new(txpower.to_string()),
+                start_power: txpower,
                 ..Self::new(faults)
             }
         }
@@ -143,14 +170,24 @@ mod t {
             }
         }
 
-        /// Puts channel and htmode in the file, and gives the ones before.
-        fn swap(&self, (channel, htmode): (String, String)) -> (String, String) {
-            (self.file.replace(channel), self.htmode.replace(htmode))
+        /// Puts the values in the file, and gives the ones before.
+        fn swap(&self, (channel, htmode, txpower): Staged) -> Staged {
+            (
+                self.file.replace(channel),
+                self.htmode.replace(htmode),
+                self.txpower.replace(txpower),
+            )
         }
 
         /// What the session of the write login reads: the staged values, else the file.
-        fn shown(&self) -> (String, String) {
-            let file = || (self.file.borrow().clone(), self.htmode.borrow().clone());
+        fn shown(&self) -> Staged {
+            let file = || {
+                (
+                    self.file.borrow().clone(),
+                    self.htmode.borrow().clone(),
+                    self.txpower.borrow().clone(),
+                )
+            };
             self.staged.borrow().clone().unwrap_or_else(file)
         }
 
@@ -163,19 +200,43 @@ mod t {
 
         fn body(&self, name: &str) -> Value {
             let file = self.file.borrow().clone();
-            let (shown, shown_mode) = self.shown();
+            let (shown, shown_mode, shown_power) = self.shown();
             let htmode = self.htmode.borrow().clone();
             let country = self.country.borrow().clone();
-            let moved = file != "36" || htmode != "HE80";
+            let txpower = self.txpower.borrow().clone();
+            let moved = file != "36" || htmode != "HE80" || txpower != self.start_power;
             match name {
-                "uci.wireless" => json!({"values": {
-                    "radio0": {".type": "wifi-device", ".anonymous": false, ".index": 0,
-                        "channel": shown, "htmode": shown_mode, "country": country},
-                    "a": {".type": "wifi-iface", ".anonymous": false, ".index": 1,
-                        "device": "radio0", "key": "a secret"},
-                    "b": {".type": "wifi-iface", ".anonymous": false, ".index": 2,
-                        "device": "radio0"},
-                }}),
+                "uci.wireless" => {
+                    let mut out = json!({"values": {
+                        "radio0": {".type": "wifi-device", ".anonymous": false, ".index": 0,
+                            "channel": shown, "htmode": shown_mode, "country": country},
+                        "a": {".type": "wifi-iface", ".anonymous": false, ".index": 1,
+                            "device": "radio0", "key": "a secret"},
+                        "b": {".type": "wifi-iface", ".anonymous": false, ".index": 2,
+                            "device": "radio0"},
+                    }});
+                    if !shown_power.is_empty() {
+                        out["values"]["radio0"]["txpower"] = json!(shown_power);
+                    }
+                    out
+                }
+                "iwinfo.info:w0" | "iwinfo.info:w1" => {
+                    let set = txpower.parse().unwrap_or(DEFAULT_DBM);
+                    let mut now = Some(set);
+                    if let Some(before) = self.power_before
+                        && !moved
+                    {
+                        now = before;
+                    }
+                    for fault in &self.faults {
+                        match fault {
+                            Fault::Power(dbm) if moved => now = Some(*dbm),
+                            Fault::NoPower if moved => now = None,
+                            _ => {}
+                        }
+                    }
+                    now.map_or_else(|| json!({}), |dbm| json!({"txpower": dbm}))
+                }
                 "network.wireless.status" => {
                     let mut list = vec![json!({"ifname": "w0"})];
                     if !(moved && self.has(Fault::OneMissing)) {
@@ -265,12 +326,14 @@ mod t {
                     self.sets
                         .borrow_mut()
                         .push(call.call().args["values"].clone());
-                    let (mut channel, mut htmode) = self.shown();
+                    let (mut channel, mut htmode, mut txpower) = self.shown();
                     match value {
                         Setting::Channel(to) => channel = to.to_string(),
                         Setting::Width(to) => htmode = to.to_string(),
+                        // As `uci.set`: an empty value deletes the option.
+                        Setting::Power(_) => txpower = value.uci_text(),
                     }
-                    self.staged.replace(Some((channel, htmode)));
+                    self.staged.replace(Some((channel, htmode, txpower)));
                     Ok(())
                 }
                 WriteCall::Apply { timeout_s } => {
@@ -814,6 +877,8 @@ mod t {
         let write = &acl["wrtscope-apply"]["write"];
         assert_eq!(write["ubus"], json!({"uci": methods}));
         assert_eq!(write["uci"], json!(["wireless"]));
+        let read = &acl["wrtscope-apply"]["read"];
+        assert_eq!(read["ubus"]["iwinfo"], json!(["info"]));
         assert_eq!(
             calls[0].call().args,
             json!({"config": "wireless", "section": "radio0", "values": {"channel": "149"}})
@@ -1071,5 +1136,201 @@ mod t {
         let (lines, _) = store.changes().unwrap();
         let now = current(lines);
         assert_eq!(now, [change("a", State::Open), change("b", State::Kept)]);
+    }
+
+    // --- The power ---
+
+    fn dbm(n: u8) -> Setting {
+        Power::Dbm(n).into()
+    }
+
+    fn less(device: &Device) -> Order {
+        Order {
+            from: Power::Unset.into(),
+            to: dbm(20),
+            ..order(device)
+        }
+    }
+
+    /// Runs the order, waits until nothing can happen any more, and gives the power in the file.
+    fn settled(device: &Device, order: &Order) -> (End, String) {
+        let end = go(device, order);
+        device.now.set(device.now.get() + 5000);
+        device.tick();
+        let txpower = device.txpower.borrow().clone();
+        (end, txpower)
+    }
+
+    #[test]
+    fn a_healthy_power_change_is_kept() {
+        let device = Device::new(&[]);
+        assert_eq!(
+            settled(&device, &less(&device)),
+            (End::Kept, "20".to_string())
+        );
+        assert_eq!(*device.sent.borrow(), ["set", "apply", "confirm"]);
+        assert_eq!(*device.sets.borrow(), [json!({"txpower": "20"})]);
+        // A driver can round down, to 3 dB below.
+        for on_air in [17, 20] {
+            let device = Device::new(&[Fault::Power(on_air)]);
+            assert_eq!(settled(&device, &less(&device)).0, End::Kept, "{on_air}");
+        }
+    }
+
+    #[test]
+    fn each_fault_of_a_power_change_ends_in_the_old_config() {
+        for (fault, part) in [
+            (Fault::Power(23), "the radio sends with 23 dBm and not 20"),
+            (Fault::Power(21), "the radio sends with 21 dBm and not 20"),
+            (Fault::Power(16), "the radio sends with 16 dBm and not 20"),
+            (Fault::NoPower, "the power on air is not known"),
+            (Fault::Power(0), "the power on air is not known"),
+            (Fault::WrongChannel, "on channel 40 and not on 36"),
+            (Fault::Silent, "not on air"),
+            (Fault::Edited, "someone else changed"),
+        ] {
+            let device = Device::new(&[fault]);
+            let (end, txpower) = settled(&device, &less(&device));
+            let End::RolledBack(why) = end else {
+                panic!("{fault:?}: {end:?}");
+            };
+            assert!(why.contains(part), "{fault:?}: {why}");
+            assert_eq!(txpower, "", "{fault:?}");
+            assert!(!device.sent.borrow().contains(&"confirm"), "{fault:?}");
+        }
+        // Nothing is staged when less power cannot be checked, or is not less.
+        for (before, why) in [
+            (None, "the power on air is not known"),
+            (
+                Some(20),
+                "the radio sends with 20 dBm, which is not above 20",
+            ),
+            (
+                Some(14),
+                "the radio sends with 14 dBm, which is not above 20",
+            ),
+        ] {
+            let mut device = Device::new(&[]);
+            device.power_before = Some(before);
+            let end = go(&device, &less(&device));
+            assert_eq!(end, End::NotStarted(why.to_string()));
+            assert!(device.sent.borrow().is_empty(), "{why}");
+        }
+        // The value of the proposal is not there any more.
+        let device = Device::new(&[]);
+        let order = less(&device);
+        device.txpower.replace("17".to_string());
+        let why = "wireless.radio0.txpower is set now".to_string();
+        assert_eq!(go(&device, &order), End::NotStarted(why));
+        let order = Order {
+            from: dbm(23),
+            ..order
+        };
+        let why = "wireless.radio0.txpower is not 23 dBm any more".to_string();
+        assert_eq!(go(&device, &order), End::NotStarted(why));
+    }
+
+    #[test]
+    fn undo_of_a_power_can_remove_the_option() {
+        let device = Device::powered("20", &[Fault::NoPower]);
+        let undo = Order {
+            radio: radio(),
+            from: dbm(20),
+            to: Power::Unset.into(),
+            config: None,
+        };
+        assert_eq!(settled(&device, &undo), (End::Kept, String::new()));
+        assert_eq!(*device.sets.borrow(), [json!({"txpower": ""})]);
+        let body = device.body("uci.wireless");
+        assert!(body["values"]["radio0"].get("txpower").is_none(), "{body}");
+    }
+
+    #[test]
+    fn an_interrupted_power_change_is_settled_from_the_device() {
+        let c = Change {
+            from: Power::Unset.into(),
+            to: dbm(20),
+            ..change("a", State::Started)
+        };
+        let later = T0 + 100_000;
+        let look = |c: &Change, device: &Device| resolved(c, later, device, &secrets()).0;
+        let moved = |txpower: &str, faults: &[Fault]| {
+            let device = Device::new(faults);
+            device.txpower.replace(txpower.to_string());
+            device
+        };
+        assert_eq!(look(&c, &moved("", &[])), State::RolledBack);
+        assert_eq!(look(&c, &moved("20", &[])), State::Kept);
+        assert_eq!(look(&c, &moved("17", &[])), State::Open);
+        for fault in [Fault::Power(23), Fault::NoPower, Fault::WrongChannel] {
+            assert_eq!(look(&c, &moved("20", &[fault])), State::Open, "{fault:?}");
+        }
+        let undo = Change {
+            from: dbm(20),
+            to: Power::Unset.into(),
+            undoes: Some("b".to_string()),
+            ..c
+        };
+        let restored = Device::powered("20", &[Fault::NoPower]);
+        restored.txpower.replace(String::new());
+        assert_eq!(look(&undo, &restored), State::Kept);
+        assert_eq!(look(&undo, &Device::powered("20", &[])), State::RolledBack);
+        assert_eq!(look(&undo, &moved("17", &[])), State::Open);
+    }
+
+    #[test]
+    fn hashes_and_texts_of_a_power() {
+        let without = Device::new(&[]);
+        let sections = |device: &Device| uci::sections(&device.body("uci.wireless")).unwrap();
+        let with = Device::powered("20", &[]);
+        assert_eq!(
+            config_hash_with(&sections(&without), &radio(), &dbm(20)),
+            config_hash(&sections(&with))
+        );
+        assert_eq!(
+            config_hash_with(&sections(&with), &radio(), &Power::Unset.into()),
+            config_hash(&sections(&without))
+        );
+        for (text, want) in [("0", 0), ("9", 9), ("20", 20), ("40", 40)] {
+            assert_eq!(Power::parse(text), Some(Power::Dbm(want)), "{text}");
+        }
+        for bad in [
+            "", "41", "+20", "-1", "020", "00", "20 ", "20dBm", "auto", "256",
+        ] {
+            assert_eq!(Power::parse(bad), None, "{bad}");
+        }
+        assert_eq!(dbm(20).to_string(), "20 dBm");
+        assert_eq!(Setting::from(Power::Unset).to_string(), "not set");
+        // Each kind keeps its JSON, and comes back as the same kind.
+        for (setting, form) in [
+            (Setting::from(Channel::Auto), json!("auto")),
+            (Channel::Fixed(36).into(), json!({"fixed": 36})),
+            (mode("HE80"), json!("HE80")),
+            (Power::Unset.into(), json!("unset")),
+            (dbm(20), json!({"dbm": 20})),
+        ] {
+            assert_eq!(serde_json::to_value(setting).unwrap(), form);
+            assert_eq!(serde_json::from_value::<Setting>(form).unwrap(), setting);
+        }
+    }
+
+    #[test]
+    fn the_timer_of_a_power_change() {
+        let sections = |channel: &str, htmode: &str| {
+            let device = Device::new(&[]);
+            device.file.replace(channel.to_string());
+            device.htmode.replace(htmode.to_string());
+            uci::sections(&device.body("uci.wireless")).unwrap()
+        };
+        for (channel, htmode, want) in [
+            ("36", "HE80", 90),
+            ("36", "HE160", 180),
+            ("116", "HE80", 780),
+            ("auto", "HE80", 780),
+            ("36", "WIDE", 180),
+        ] {
+            let found = timer_s(&sections(channel, htmode), &radio(), &dbm(20));
+            assert_eq!(found, want, "{channel} {htmode}");
+        }
     }
 }

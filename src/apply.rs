@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::action::{Channel, RadioName, Setting, WriteCall, channel_of, setting_like};
+use crate::action::{Channel, Power, RadioName, Setting, WriteCall, channel_of, setting_like};
 use crate::fingerprint::Fingerprinter;
 use crate::propose::{address, config_hash, config_hash_with};
 use crate::radio::{op_class_width, width};
@@ -30,6 +30,8 @@ const MARGIN_S: u32 = 20;
 const GRACE_S: u32 = 10;
 /// How long the old radio setup gets to come back after a rollback.
 const RETURN_S: u32 = 60;
+/// A driver can round the power down by this much.
+const POWER_SLACK_DB: i64 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WriteError {
@@ -95,22 +97,22 @@ pub fn timeout_s(channel: Channel, width: u64) -> u32 {
     }
 }
 
-/// The timer for a change of `radio` to `to`. The config gives the other one of channel and width.
+/// The timer for a change of `radio` to `to`. The config gives what `to` does not say.
 /// When it is not known, the slowest answer counts.
 #[must_use]
 pub fn timer_s(sections: &[Section], radio: &RadioName, to: &Setting) -> u32 {
+    let channel = || channel_of(sections, radio).unwrap_or(Channel::Auto);
+    let wide = || {
+        let mode = sections
+            .iter()
+            .find(|s| s.kind == "wifi-device" && s.key == radio.as_str())
+            .and_then(|s| uci::text(s.options.get("htmode")?));
+        mode.and_then(|m| width(&m)).unwrap_or(160)
+    };
     match to {
-        Setting::Channel(channel) => {
-            let mode = sections
-                .iter()
-                .find(|s| s.kind == "wifi-device" && s.key == radio.as_str())
-                .and_then(|s| uci::text(s.options.get("htmode")?));
-            timeout_s(*channel, mode.and_then(|m| width(&m)).unwrap_or(160))
-        }
-        Setting::Width(mode) => {
-            let channel = channel_of(sections, radio).unwrap_or(Channel::Auto);
-            timeout_s(channel, mode.width())
-        }
+        Setting::Channel(to) => timeout_s(*to, wide()),
+        Setting::Width(mode) => timeout_s(channel(), mode.width()),
+        Setting::Power(_) => timeout_s(channel(), wide()),
     }
 }
 
@@ -136,10 +138,13 @@ struct OnAir {
     channel: u64,
     /// In MHz. `None` when hostapd does not tell it.
     width: Option<u64>,
+    /// In dBm. `None` when it was not asked for, or iwinfo does not tell it.
+    txpower: Option<i64>,
 }
 
-/// Each interface of `radio`. `Err` when one of them does not transmit.
-fn on_air(device: &impl Fetcher, radio: &RadioName) -> Result<Vec<OnAir>, String> {
+/// Each interface of `radio`. `Err` when one of them does not transmit. `power` also asks
+/// iwinfo for the power, which only a change of the power needs.
+fn on_air(device: &impl Fetcher, radio: &RadioName, power: bool) -> Result<Vec<OnAir>, String> {
     let status = read(device, &Source::WirelessStatus)?;
     let ifaces = status
         .get(radio.as_str())
@@ -163,12 +168,19 @@ fn on_air(device: &impl Fetcher, radio: &RadioName) -> Result<Vec<OnAir>, String
         out.push(OnAir {
             channel: channel.ok_or_else(|| format!("{name}: the channel is not known"))?,
             width: class.and_then(op_class_width),
+            txpower: power.then(|| txpower(device, name)).flatten(),
         });
     }
     if out.is_empty() {
         return Err("the radio has no interface".to_string());
     }
     Ok(out)
+}
+
+/// iwinfo writes 0 for a value that the driver does not report.
+fn txpower(device: &impl Fetcher, name: IfName) -> Option<i64> {
+    let info = read(device, &Source::IwinfoInfo(name)).ok()?;
+    info.get("txpower")?.as_i64().filter(|dbm| *dbm > 0)
 }
 
 /// Every radio that is not disabled is on air. A device without Wi-Fi passes.
@@ -186,7 +198,7 @@ pub fn all_on_air(device: &impl Fetcher) -> Result<(), String> {
             continue;
         }
         let radio = RadioName::parse(name).ok_or("the name of a radio is not usual")?;
-        on_air(device, &radio).map_err(|why| format!("{name}: {why}"))?;
+        on_air(device, &radio, false).map_err(|why| format!("{name}: {why}"))?;
     }
     Ok(())
 }
@@ -224,7 +236,37 @@ fn as_wanted(
                 _ => Ok(()),
             }
         }
+        // An undo can restore an option that is not set, and then there is no number to compare.
+        Setting::Power(_) if undo => Ok(()),
+        Setting::Power(power) => {
+            if let Power::Dbm(want) = power {
+                let want = i64::from(*want);
+                for a in air {
+                    let got = a.txpower.ok_or("the power on air is not known")?;
+                    if got > want || got < want - POWER_SLACK_DB {
+                        return Err(format!("the radio sends with {got} dBm and not {want}"));
+                    }
+                }
+            }
+            match channel {
+                Some(Channel::Fixed(n)) => on(n),
+                _ => Ok(()),
+            }
+        }
     }
+}
+
+/// Less power can only be set on a radio that is known to send with more.
+fn above(air: &[OnAir], want: u8) -> Result<(), String> {
+    for a in air {
+        let got = a.txpower.ok_or("the power on air is not known")?;
+        if got <= i64::from(want) {
+            return Err(format!(
+                "the radio sends with {got} dBm, which is not above {want}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 struct Run<'a, W, C> {
@@ -248,7 +290,8 @@ impl<W: Writer, C: Clock> Run<'_, W, C> {
         if found != self.new {
             return Err(EDITED.to_string());
         }
-        let now = on_air(self.device, &self.order.radio)?;
+        let power = matches!(self.order.to, Setting::Power(_));
+        let now = on_air(self.device, &self.order.radio, power)?;
         if now.len() != self.before {
             return Err("not every interface is back".to_string());
         }
@@ -300,10 +343,12 @@ impl<W: Writer, C: Clock> Run<'_, W, C> {
             let _ = self.device.write(&WriteCall::Revert);
             let now = wireless(self.device, self.secrets).map(|s| config_hash(&s));
             let last = match now {
-                Ok(found) if found == self.old => match on_air(self.device, &self.order.radio) {
-                    Ok(_) => return End::RolledBack(why),
-                    Err(e) => format!("the old config is back, but {e}"),
-                },
+                Ok(found) if found == self.old => {
+                    match on_air(self.device, &self.order.radio, false) {
+                        Ok(_) => return End::RolledBack(why),
+                        Err(e) => format!("the old config is back, but {e}"),
+                    }
+                }
                 Ok(found) if found == self.new => "the device kept the new config".to_string(),
                 Ok(_) => "the config is neither the old nor the new one".to_string(),
                 Err(e) => format!("the config cannot be read: {e}"),
@@ -334,18 +379,26 @@ pub fn run(
         let old = config_hash(&sections);
         if setting_like(&sections, &order.radio, &order.to) != Some(order.from) {
             let address = address(&order.radio, &order.to);
-            return Err(format!("{address} is not {} any more", order.from));
+            return Err(match order.from {
+                Setting::Power(Power::Unset) => format!("{address} is set now"),
+                from => format!("{address} is not {from} any more"),
+            });
         }
         if order.config.as_ref().is_some_and(|c| *c != old) {
             return Err("the Wi-Fi config was edited after the proposal".to_string());
         }
         let channel = channel_of(&sections, &order.radio);
         // An undo must also work on a radio that is not on air.
-        let before = match on_air(device, &order.radio) {
+        let power = matches!(order.to, Setting::Power(_));
+        let before = match on_air(device, &order.radio, power) {
             Ok(before) => {
-                // Without the width before, the width after cannot be checked.
-                if order.config.is_some() && matches!(order.to, Setting::Width(_)) {
-                    as_wanted(&before, &order.from, channel, false)?;
+                if order.config.is_some() {
+                    match order.to {
+                        // Without the width before, the width after cannot be checked.
+                        Setting::Width(_) => as_wanted(&before, &order.from, channel, false)?,
+                        Setting::Power(Power::Dbm(want)) => above(&before, want)?,
+                        _ => {}
+                    }
                 }
                 before.len()
             }
@@ -598,7 +651,9 @@ pub fn resolved(
     }
     let channel = channel_of(&sections, &change.radio);
     let undo = change.undoes.is_some();
-    match on_air(device, &change.radio).and_then(|air| as_wanted(&air, &change.to, channel, undo)) {
+    let power = matches!(change.to, Setting::Power(_));
+    let air = on_air(device, &change.radio, power);
+    match air.and_then(|air| as_wanted(&air, &change.to, channel, undo)) {
         Ok(()) => (
             State::Kept,
             "the new value is in effect and the radio is on air".to_string(),

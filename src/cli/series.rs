@@ -151,8 +151,24 @@ fn track_rows(table: Table, track: &Track) -> Vec<(u64, Cells)> {
     rows
 }
 
-/// `None` for a damaged snapshot, with a warning and a note.
+/// As `load_trimmed`, without the hearing map.
 pub(super) fn load_one(
+    ctx: &Ctx,
+    store: &Store,
+    reference: &SnapshotRef,
+    notes: &mut Vec<String>,
+) -> Result<Option<Snapshot>> {
+    let mut snapshot = load_trimmed(ctx, store, reference, notes)?;
+    // Only `check` and `propose` use it.
+    let hearing = Source::DawnHearingMap.name();
+    for device in snapshot.iter_mut().flat_map(|s| &mut s.devices) {
+        device.responses.remove(&hearing);
+    }
+    Ok(snapshot)
+}
+
+/// `None` for a damaged snapshot, with a warning and a note.
+pub(super) fn load_trimmed(
     ctx: &Ctx,
     store: &Store,
     reference: &SnapshotRef,
@@ -162,11 +178,6 @@ pub(super) fn load_one(
     match store.load(reference) {
         Ok(mut snapshot) => {
             trim(&mut snapshot);
-            // Only `check` uses it.
-            let hearing = Source::DawnHearingMap.name();
-            for device in &mut snapshot.devices {
-                device.responses.remove(&hearing);
-            }
             Ok(Some(snapshot))
         }
         Err(error @ StoreError::Damaged { .. }) => {

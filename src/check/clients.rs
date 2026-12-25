@@ -73,7 +73,7 @@ const CLIENT_INTERVALS: usize = 8;
 /// Twice the radio level: one client is noisier than a radio.
 const CLIENT_RETRY_PERCENT: f64 = 20.0;
 /// A smaller difference is within the noise of signal values.
-const BETTER_DB: i64 = 6;
+pub(crate) const BETTER_DB: i64 = 6;
 const ALTERNATE_READS: usize = 3;
 /// One interval can hold a restart of the radio.
 const SILENT_INTERVALS: usize = 2;
@@ -108,14 +108,7 @@ impl History<'_> {
 fn history<'a>(track: &Track<'a>, newest: &Shot) -> History<'a> {
     let mut points = Vec::new();
     for (read, shot) in track.shots.iter().enumerate() {
-        let mut one: BTreeMap<Mac, ClientPoint> = BTreeMap::new();
-        for point in client_points(shot) {
-            let idle = |p: &ClientPoint| p.inactive_ms.unwrap_or(u64::MAX);
-            if one.get(&point.mac).is_none_or(|p| idle(&point) < idle(p)) {
-                one.insert(point.mac.clone(), point);
-            }
-        }
-        points.extend(one.into_values().map(|p| (read, p)));
+        points.extend(one_each(shot).into_values().map(|p| (read, p)));
     }
     History {
         name: track.name,
@@ -129,6 +122,18 @@ fn history<'a>(track: &Track<'a>, newest: &Shot) -> History<'a> {
         }),
         newest_hour: newest.at_ms / 3_600_000,
     }
+}
+
+/// Each client of one read once: the association that was active last.
+pub(crate) fn one_each(shot: &Shot) -> BTreeMap<Mac, ClientPoint> {
+    let mut one: BTreeMap<Mac, ClientPoint> = BTreeMap::new();
+    for point in client_points(shot) {
+        let idle = |p: &ClientPoint| p.inactive_ms.unwrap_or(u64::MAX);
+        if one.get(&point.mac).is_none_or(|p| idle(&point) < idle(p)) {
+            one.insert(point.mac.clone(), point);
+        }
+    }
+    one
 }
 
 fn float(n: u64) -> f64 {
@@ -910,14 +915,19 @@ fn client_retry(report: &mut Report, device: &History) {
     per_client(report, group, affected);
 }
 
-/// The device of each BSSID. `None` when two devices report the same one.
-fn bssids(tracks: &[Track]) -> BTreeMap<Mac, Option<usize>> {
+/// The device of each BSSID of a radio that `keep` accepts. `None` when two devices report the
+/// same one.
+pub(crate) fn bssids(
+    tracks: &[Track],
+    keep: impl Fn(&Radio) -> bool,
+) -> BTreeMap<Mac, Option<usize>> {
     let mut owners: BTreeMap<Mac, Option<usize>> = BTreeMap::new();
     for (index, track) in tracks.iter().enumerate() {
         for shot in &track.shots {
             let ifaces = radios(shot.device).unwrap_or_default();
             for ifname in ifaces
                 .into_iter()
+                .filter(|r| keep(r))
                 .flat_map(|r| r.ifaces)
                 .filter_map(|i| i.ifname)
             {
@@ -938,7 +948,7 @@ fn bssids(tracks: &[Track]) -> BTreeMap<Mac, Option<usize>> {
 }
 
 /// SSID of each interface in one read.
-fn ssids(shot: &Shot) -> BTreeMap<IfName, String> {
+pub(crate) fn ssids(shot: &Shot) -> BTreeMap<IfName, String> {
     radios(shot.device)
         .unwrap_or_default()
         .into_iter()
@@ -948,9 +958,9 @@ fn ssids(shot: &Shot) -> BTreeMap<IfName, String> {
 }
 
 /// The hearing map of one SSID by client. A map can spell one MAC in upper and lower case.
-type ByClient<'a> = BTreeMap<Mac, Vec<&'a serde_json::Map<String, Value>>>;
+pub(crate) type ByClient<'a> = BTreeMap<Mac, Vec<&'a serde_json::Map<String, Value>>>;
 
-fn by_mac<'a>(map: &'a serde_json::Map<String, Value>, ssid: &str) -> ByClient<'a> {
+pub(crate) fn by_mac<'a>(map: &'a serde_json::Map<String, Value>, ssid: &str) -> ByClient<'a> {
     let mut clients = ByClient::new();
     for (mac, aps) in map
         .get(ssid)
@@ -967,7 +977,7 @@ fn by_mac<'a>(map: &'a serde_json::Map<String, Value>, ssid: &str) -> ByClient<'
 
 /// The strongest signal at which each other device heard this client on the SSID that it uses.
 /// The client cannot roam to another SSID, and another SSID is often another band.
-fn heard(
+pub(crate) fn heard(
     map: &ByClient,
     client: &Mac,
     own: usize,
@@ -1022,7 +1032,7 @@ fn no_map(track: &Track, newest: &Shot) -> String {
 type Pairs = Vec<(u64, i64, i64)>;
 
 fn alternate(report: &mut Report, devices: &[(usize, History)], tracks: &[Track]) {
-    let owners = bssids(tracks);
+    let owners = bssids(tracks, |_| true);
     for (index, device) in devices {
         let name = device.name;
         let Some((track, newest)) = tracks.get(*index).and_then(|t| Some((t, t.shots.last()?)))

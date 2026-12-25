@@ -6,7 +6,7 @@ and when. It reads each device through the ubus API and stores what it reads.
 **Status: early.** wrtscope records devices, shows configuration changes, and checks the
 configuration, the measurements and the device logs over time. You can record what you expect
 from a change, and wrtscope tests it afterwards. The thresholds are not calibrated yet. There
-is no release yet. wrtscope can also set the channel or the width of a radio, after your approval. That was
+is no release yet. wrtscope can also set the channel, the width or the power of a radio, after your approval. That was
 never used on a real device yet; see [docs/OPENWRT.md](docs/OPENWRT.md#phase-6-improve).
 
 ## Build
@@ -61,7 +61,8 @@ wrtscope grade                  # after the deadline
 
 This is off for every device. To permit it, install the separate login from
 `wrtscope config acl --apply`, set `changes = "ask"` for the device, and set your own limits under
-`[improve]`: `airtime_not_self_pct` for a better channel, `radio_retry_pct` for a narrower one.
+`[improve]`: `airtime_not_self_pct` for a better channel, `radio_retry_pct` for a narrower one,
+`client_signal_dbm` for less power when a client stays on a weak AP.
 
 ```sh
 wrtscope collect --neighbors --device ap-office   # a scan disturbs clients for some seconds

@@ -103,14 +103,19 @@ Then say what to collect next, and for how long.
 
 ## Let wrtscope make a change
 
-`wrtscope propose` gives at most one change for a radio: a fixed channel or, when no channel is
-proposed, half the channel width. It needs a measured problem, a limit that the owner set, and a scan
-of the last 24 hours. "no proposal" is a normal
-answer. Say the reason that it prints. Do not work around it.
+`wrtscope propose` gives at most one change for a radio: the first of these that has
+evidence: a fixed channel, 3 dB less power, half the channel width. It needs a measured problem and a
+limit that the owner set. For the channel and the width it also needs a scan of the last 24 hours. "no
+proposal" is a normal answer. Say the reason that it prints. Do not work around it.
 
 It counts transmitters of others, not networks. The grouping is an estimate from the addresses.
 It can propose a channel that another AP of yours uses, only when the scans of both show that
 they do not hear each other. The evidence names that AP.
+
+For the power, the measured problem is a client that stays on a weak AP while another AP hears it
+better. It needs DAWN. Tell the person that less power does not force the client to move, and that
+other clients at the edge of this AP get a weaker signal. A line that starts with `power:` says why
+there is no change of the power.
 
 For the width, the measured problem is the retry index of the radio. Tell the person that the highest
 speed falls to about half, and that far clients can also cause the retries. A line that starts with

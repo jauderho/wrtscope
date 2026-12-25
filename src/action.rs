@@ -126,12 +126,41 @@ impl From<HtMode> for String {
     }
 }
 
+/// The `txpower` of a `wifi-device` section, in dBm. Without the option, the driver selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Power {
+    Unset,
+    Dbm(u8),
+}
+
+impl Power {
+    /// `None` for a text that is not a power from 0 to 40.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.starts_with('+') || (text.len() > 1 && text.starts_with('0')) {
+            return None;
+        }
+        text.parse().ok().filter(|n| *n <= 40).map(Self::Dbm)
+    }
+}
+
+impl fmt::Display for Power {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unset => f.write_str("not set"),
+            Self::Dbm(n) => write!(f, "{n} dBm"),
+        }
+    }
+}
+
 /// The value of one option that can be changed. In JSON it is the value alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Setting {
     Channel(Channel),
     Width(HtMode),
+    Power(Power),
 }
 
 impl Setting {
@@ -141,6 +170,20 @@ impl Setting {
         match self {
             Self::Channel(_) => "channel",
             Self::Width(_) => "htmode",
+            Self::Power(_) => "txpower",
+        }
+    }
+
+    /// The text of the option in UCI. Empty when the option is not set: `uci.set` of rpcd deletes
+    /// an option with an empty value (libuci `uci_set` calls `uci_delete`). So no other write
+    /// method is necessary.
+    #[must_use]
+    pub fn uci_text(&self) -> String {
+        match self {
+            Self::Power(Power::Unset) => String::new(),
+            Self::Power(Power::Dbm(n)) => n.to_string(),
+            Self::Channel(channel) => channel.to_string(),
+            Self::Width(mode) => mode.to_string(),
         }
     }
 }
@@ -150,6 +193,7 @@ impl fmt::Display for Setting {
         match self {
             Self::Channel(channel) => channel.fmt(f),
             Self::Width(mode) => mode.fmt(f),
+            Self::Power(power) => power.fmt(f),
         }
     }
 }
@@ -163,6 +207,12 @@ impl From<Channel> for Setting {
 impl From<HtMode> for Setting {
     fn from(mode: HtMode) -> Self {
         Self::Width(mode)
+    }
+}
+
+impl From<Power> for Setting {
+    fn from(power: Power) -> Self {
+        Self::Power(power)
     }
 }
 
@@ -227,7 +277,7 @@ impl WriteCall {
                 json!({
                     "config": "wireless",
                     "section": radio.as_str(),
-                    "values": { (value.option()): value.to_string() },
+                    "values": { (value.option()): value.uci_text() },
                 }),
             ),
             Self::Apply { timeout_s } => {
@@ -255,6 +305,7 @@ pub fn acl() -> Value {
             "read": {
                 "ubus": {
                     "hostapd.*": ["get_status"],
+                    "iwinfo": ["info"],
                     "network.wireless": ["status"],
                     "session": ["access", "destroy"],
                     "uci": ["get"],
@@ -269,12 +320,25 @@ pub fn acl() -> Value {
     })
 }
 
+fn radio_section<'a>(sections: &'a [Section], radio: &RadioName) -> Option<&'a Section> {
+    sections
+        .iter()
+        .find(|s| s.kind == "wifi-device" && s.key == radio.as_str())
+}
+
 /// The text of an option of a radio in the sections of `wireless`.
 fn radio_option(sections: &[Section], radio: &RadioName, name: &str) -> Option<String> {
-    let section = sections
-        .iter()
-        .find(|s| s.kind == "wifi-device" && s.key == radio.as_str())?;
-    crate::uci::text(section.options.get(name)?)
+    crate::uci::text(radio_section(sections, radio)?.options.get(name)?)
+}
+
+/// The `txpower` option of a radio. `None` when the radio has no section, or the text is not a
+/// power.
+#[must_use]
+pub fn power_of(sections: &[Section], radio: &RadioName) -> Option<Power> {
+    match radio_section(sections, radio)?.options.get("txpower") {
+        None => Some(Power::Unset),
+        Some(value) => Power::parse(&crate::uci::text(value)?),
+    }
 }
 
 /// The `channel` option of a radio in the sections of `wireless`. `None` when it is not set or
@@ -284,13 +348,14 @@ pub fn channel_of(sections: &[Section], radio: &RadioName) -> Option<Channel> {
     Channel::parse(&radio_option(sections, radio, "channel")?)
 }
 
-/// The present value of the option that `like` is about. `None` when it is not set or is not a
-/// value of that kind.
+/// The present value of the option that `like` is about. `None` when it is not a value of that
+/// kind. A channel or htmode that is not set is also `None`. A power that is not set is a value.
 #[must_use]
 pub fn setting_like(sections: &[Section], radio: &RadioName, like: &Setting) -> Option<Setting> {
-    let text = radio_option(sections, radio, like.option())?;
+    let text = || radio_option(sections, radio, like.option());
     match like {
-        Setting::Channel(_) => Channel::parse(&text).map(Setting::Channel),
-        Setting::Width(_) => HtMode::parse(&text).map(Setting::Width),
+        Setting::Channel(_) => Channel::parse(&text()?).map(Setting::Channel),
+        Setting::Width(_) => HtMode::parse(&text()?).map(Setting::Width),
+        Setting::Power(_) => power_of(sections, radio).map(Setting::Power),
     }
 }

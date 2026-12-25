@@ -1,11 +1,12 @@
 //! Proposals: what one change would be, and why. No I/O and no clock.
 //!
-//! A proposal needs a measured problem, a limit that the owner set, and a scan that shows a
+//! A proposal needs a measured problem, a limit that the owner set, and data that shows a
 //! better place. Everything else is a reason for no proposal.
 //!
-//! The channel comes first, because it costs no speed. A narrower width is judged by the retries
-//! of the radio: some drivers count the airtime of others only on the primary 20 MHz, so that
-//! number cannot show what a narrower channel gains.
+//! The channel comes first, because it costs no speed. Then comes less power, for a client that
+//! stays on a weak AP: it is before the width, because a far client can be the cause of retries.
+//! A narrower width is judged by the retries of the radio: some drivers count the airtime of
+//! others only on the primary 20 MHz, so that number cannot show what a narrower channel gains.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -13,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::action::{Channel, HtMode, RadioName, Setting, channel_of};
-use crate::check::BUSY_PERCENT;
+use crate::action::{Channel, HtMode, Power, RadioName, Setting, channel_of, power_of};
+use crate::check::{BETTER_DB, BUSY_PERCENT, bssids, by_mac, heard, one_each, ssids};
 use crate::ledger::Baseline;
 use crate::metrics::{Metric, Point, Stat, of_interval};
 use crate::neighbors::{
@@ -86,8 +87,13 @@ pub fn config_hash_with(sections: &[Section], radio: &RadioName, value: &Setting
     let mut all = sections.to_vec();
     for section in &mut all {
         if section.kind == "wifi-device" && section.key == radio.as_str() {
-            let text = json!(value.to_string());
-            section.options.insert(value.option().to_string(), text);
+            let text = value.uci_text();
+            if text.is_empty() {
+                section.options.remove(value.option());
+            } else {
+                let name = value.option().to_string();
+                section.options.insert(name, json!(text));
+            }
         }
     }
     config_hash(&all)
@@ -116,19 +122,31 @@ pub struct Proposal {
     pub clients: Vec<Mac>,
     /// What shows the effect.
     pub metric: Metric,
-    /// The median of `metric` must fall below this in `GRADE_HOURS`.
-    pub below: f64,
+    /// What `metric` is about: `DEVICE/RADIO`, or the MAC of a client.
+    pub graded: String,
+    /// The median of `metric` must be within this in `GRADE_HOURS`.
+    #[serde(flatten)]
+    pub bound: Bound,
     pub baseline: Baseline,
     /// What must not get worse.
     pub guards: Vec<Guard>,
 }
 
-/// The median of `metric` of `subject` must stay below `below`.
+/// Where a median must be. In JSON it is `"below": 40.0` or `"above": -72.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bound {
+    Below(f64),
+    Above(f64),
+}
+
+/// The median of `metric` of `subject` must stay within `bound`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Guard {
     pub metric: Metric,
     pub subject: String,
-    pub below: f64,
+    #[serde(flatten)]
+    pub bound: Bound,
 }
 
 impl Proposal {
@@ -540,7 +558,7 @@ fn channel_proposal(
                     metric: Metric::AirtimeNotSelf,
                     subject: format!("{}/{}", other.name, r.name),
                     // Worse than all but its worst hours now.
-                    below: (b.p90 + GUARD_POINTS).max(limit),
+                    bound: Bound::Below((b.p90 + GUARD_POINTS).max(limit)),
                 });
             }
         }
@@ -549,6 +567,7 @@ fn channel_proposal(
     Ok(Proposal {
         id: id(&mac, &name, from, to, &config),
         device: device.name.clone(),
+        graded: format!("{}/{}", device.name, name.as_str()),
         mac,
         radio: name,
         from,
@@ -558,7 +577,7 @@ fn channel_proposal(
         clients: clients_of(track, radio),
         metric: Metric::AirtimeNotSelf,
         // Better than nine of ten intervals before, and no longer a problem.
-        below: baseline.p10.min(limit).max(MIN_BOUND),
+        bound: Bound::Below(baseline.p10.min(limit).max(MIN_BOUND)),
         baseline,
         guards,
     })
@@ -595,6 +614,308 @@ fn retries(track: &Track, radio: &Radio) -> (Vec<Point>, Vec<Option<f64>>) {
     (points, need)
 }
 
+fn retry_baseline(points: &[Point]) -> Result<Baseline, String> {
+    Baseline::of(points)
+        .filter(|b| b.samples >= MIN_INTERVALS)
+        .ok_or_else(|| {
+            format!(
+                "{} intervals on this channel with a retry index are recorded, {MIN_INTERVALS} \
+                 are needed",
+                points.len()
+            )
+        })
+}
+
+/// The channel of a radio that cannot select another one when it starts again.
+fn fixed_channel(radio: &Radio, sections: &[Section], name: &RadioName) -> Result<u16, String> {
+    let Some(Channel::Fixed(channel)) = channel_of(sections, name) else {
+        let why = "the channel is automatic, so the radio could move at the same time";
+        return Err(why.to_string());
+    };
+    if radio.operating.channel != Some(u64::from(channel)) {
+        return Err("the channel in the config is not the channel on air".to_string());
+    }
+    Ok(channel)
+}
+
+/// The signal of one client at this radio, and how other APs heard it in the same reads.
+#[derive(Default)]
+struct Seen {
+    here: Vec<Point>,
+    /// It is on this radio in the newest read.
+    newest: bool,
+    /// By the track of another AP: the signal here and there, in each read where that AP hears
+    /// the client `BETTER_DB` or more better.
+    better: BTreeMap<usize, Vec<(f64, f64)>>,
+}
+
+/// The other AP that hears a sticky client best.
+struct Better<'a> {
+    difference: f64,
+    ap: usize,
+    pairs: &'a [(f64, f64)],
+}
+
+impl Seen {
+    fn median(&self) -> Option<f64> {
+        Stat::Median.of(self.here.iter().map(|p| p.value))
+    }
+
+    /// `Some` when the client stays weak here while another AP hears it clearly better.
+    fn sticky(&self, limit: f64) -> Option<Better<'_>> {
+        if !self.newest || self.here.len() < MIN_INTERVALS || self.median()? > limit {
+            return None;
+        }
+        self.better
+            .iter()
+            .filter(|(_, p)| p.len() >= MIN_INTERVALS && 2 * p.len() >= self.here.len())
+            .filter_map(|(ap, pairs)| {
+                let difference = Stat::Median.of(pairs.iter().map(|(here, there)| there - here))?;
+                Some(Better {
+                    difference,
+                    ap: *ap,
+                    pairs,
+                })
+            })
+            // The first one of the largest.
+            .min_by(|a, b| b.difference.total_cmp(&a.difference))
+    }
+}
+
+fn dbm(signal: i64) -> Option<f64> {
+    i32::try_from(signal).ok().map(f64::from)
+}
+
+/// The clients of this radio over all reads of the device. `others` are the APs that can take a
+/// client: only those on the same band, because 2.4 GHz is always heard better than 5 GHz, so
+/// another band proves nothing.
+fn seen(
+    input: &Input,
+    track: &Track,
+    radio: &Radio,
+    others: &BTreeSet<&str>,
+) -> Result<BTreeMap<Mac, Seen>, String> {
+    let band = radio.operating.band;
+    let owners = bssids(&input.tracks, |r| r.operating.band == band);
+    let own = input.tracks.iter().position(|t| t.name == track.name);
+    let own = own.ok_or("no measurement is recorded")?;
+    let mut out: BTreeMap<Mac, Seen> = BTreeMap::new();
+    let mut mapped = false;
+    for (read, shot) in track.shots.iter().enumerate() {
+        let map = reply(shot.device, &Source::DawnHearingMap)
+            .ok()
+            .and_then(Value::as_object);
+        mapped |= map.is_some();
+        let names = ssids(shot);
+        for (mac, point) in one_each(shot) {
+            let Some(signal) = point.signal_dbm.filter(|_| point.radio == radio.name) else {
+                continue;
+            };
+            let Some(here) = dbm(signal) else {
+                continue;
+            };
+            let client = out.entry(mac.clone()).or_default();
+            client.newest |= read + 1 == track.shots.len();
+            client.here.push(Point {
+                from_ms: point.at_ms,
+                at_ms: point.at_ms,
+                value: here,
+            });
+            let (Some(map), Some(ssid)) = (map, names.get(&point.ifname)) else {
+                continue;
+            };
+            for (ap, there) in heard(&by_mac(map, ssid), &mac, own, &owners) {
+                let known = input
+                    .tracks
+                    .get(ap)
+                    .is_some_and(|t| others.contains(t.name));
+                if let Some(level) = dbm(there).filter(|_| known && there >= signal + BETTER_DB) {
+                    client.better.entry(ap).or_default().push((here, level));
+                }
+            }
+        }
+    }
+    if !mapped {
+        return Err("needs DAWN, which shows how other APs hear a client".to_string());
+    }
+    Ok(out)
+}
+
+/// The power now, and the one to set: one step less.
+fn less_power(
+    device: &DeviceSnapshot,
+    radio: &Radio,
+    sections: &[Section],
+    name: &RadioName,
+) -> Result<(Power, i64, Power), String> {
+    let say = |text: &str| Err(text.to_string());
+    let Some(from) = power_of(sections, name) else {
+        return say("the txpower in the config is not a number from 0 to 40");
+    };
+    let Some(air) = radio.operating.txpower_dbm.filter(|dbm| *dbm > 0) else {
+        return say("the power on air is not known");
+    };
+    if let Power::Dbm(set) = from
+        && i64::from(set) != air
+    {
+        return say("the power in the config is not the power on air");
+    }
+    fixed_channel(radio, sections, name)?;
+    let target = air - STEP_DB;
+    if target < MIN_DBM {
+        return say("the power is already low");
+    }
+    let Some(to) = Power::parse(&target.to_string()) else {
+        return say("the power is above what wrtscope can set");
+    };
+    let levels = radio
+        .ifaces
+        .iter()
+        .filter_map(|i| i.ifname.clone())
+        .find_map(|n| {
+            let list = reply(device, &Source::IwinfoTxPower(n)).ok()?;
+            list.get("results")?.as_array()
+        })
+        .ok_or("the list of power levels is not known")?;
+    if !levels
+        .iter()
+        .any(|row| row.get("dbm").and_then(Value::as_i64) == Some(target))
+    {
+        return Err(format!("the radio has no power level of {target} dBm"));
+    }
+    Ok((from, air, to))
+}
+
+fn power_proposal(
+    input: &Input,
+    device: &DeviceSnapshot,
+    radio: &Radio,
+    limit: f64,
+) -> Result<Proposal, String> {
+    let say = |text: &str| Err(text.to_string());
+    let Basis {
+        band,
+        mac,
+        name,
+        sections,
+        ..
+    } = basis(device, radio)?;
+    let others: BTreeSet<&str> = input
+        .all
+        .iter()
+        .filter(|(other, _)| **other != device.name)
+        .filter(|(_, radios)| {
+            radios.as_ref().is_ok_and(|all| {
+                all.iter()
+                    .any(|r| !r.disabled && r.on_air() && r.operating.band == Some(band))
+            })
+        })
+        .map(|(other, _)| other.as_str())
+        .collect();
+    if others.is_empty() {
+        return say("no other AP of ours is on this band");
+    }
+    let (from, air, to) = less_power(device, radio, &sections, &name)?;
+
+    let track = input
+        .tracks
+        .iter()
+        .find(|t| t.name == device.name)
+        .ok_or("no measurement is recorded")?;
+    let clients = seen(input, track, radio, &others)?;
+    let (client, seen_here, better) = clients
+        .iter()
+        .filter_map(|(mac, seen)| Some((mac, seen, seen.sticky(limit)?)))
+        // The first MAC of the largest difference.
+        .min_by(|a, b| b.2.difference.total_cmp(&a.2.difference))
+        .ok_or_else(|| {
+            format!(
+                "no measured problem: no client is at or below {limit:.1} dBm here while another \
+                 AP hears it {BETTER_DB} dB better in {MIN_INTERVALS} reads"
+            )
+        })?;
+    let other = input.tracks.get(better.ap).map(|t| t.name);
+    let other = other.ok_or("the other AP is not known")?;
+    let baseline = Baseline::of(&seen_here.here).ok_or("the signal of the client is not known")?;
+    let bound = limit.max(baseline.p90);
+    let there = Stat::Median
+        .of(better.pairs.iter().map(|p| p.1))
+        .filter(|there| *there > bound)
+        .ok_or("the other AP does not hear the client well enough")?;
+
+    let rest: Vec<(&Mac, &Seen, f64)> = clients
+        .iter()
+        .filter(|(mac, s)| *mac != client && (s.newest || s.here.len() >= SEEN_READS))
+        .filter_map(|(mac, s)| Some((mac, s, s.median()?)))
+        .collect();
+    let step = f64::from(i32::try_from(STEP_DB).unwrap_or(i32::MAX));
+    let cut_off = rest
+        .iter()
+        .filter(|(_, s, level)| s.sticky(limit).is_none() && level - step <= limit)
+        .min_by(|a, b| a.2.total_cmp(&b.2));
+    if let Some((mac, _, level)) = cut_off {
+        return Err(format!(
+            "the client {mac} is at {level:.1} dBm and no other AP is known to hear it better, so \
+             less power can cut it off"
+        ));
+    }
+    let retry = retry_baseline(&retries(track, radio).0)?;
+
+    let option = match from {
+        Power::Unset => "not set".to_string(),
+        Power::Dbm(_) => format!("set to {from}"),
+    };
+    let weakest = rest.iter().map(|r| r.2).min_by(f64::total_cmp);
+    let evidence = vec![
+        format!(
+            "{client} has {:.1} dBm at {} (median of {} reads, p10 {:.1} dBm, p90 {:.1} dBm), your \
+             limit is {limit:.1} dBm",
+            baseline.median, device.name, baseline.samples, baseline.p10, baseline.p90
+        ),
+        format!(
+            "{other} hears it at {there:.1} dBm on the same band, {:.1} dB better, in {} reads. The \
+             map can hold old values",
+            better.difference,
+            better.pairs.len()
+        ),
+        format!("the radio sends with {air} dBm, and txpower is {option}"),
+        weakest.map_or_else(
+            || "no other client of this radio".to_string(),
+            |level| {
+                format!(
+                    "{} other clients of this radio, the weakest at {level:.1} dBm",
+                    rest.len()
+                )
+            },
+        ),
+        "the client selects its AP: less power makes a move more likely, but does not force it"
+            .to_string(),
+    ];
+    let (from, to) = (Setting::from(from), Setting::from(to));
+    let config = config_hash(&sections);
+    let guard = Guard {
+        metric: Metric::RadioRetry,
+        subject: format!("{}/{}", device.name, radio.name),
+        bound: Bound::Below(retry.p90 + GUARD_POINTS),
+    };
+    Ok(Proposal {
+        id: id(&mac, &name, from, to, &config),
+        device: device.name.clone(),
+        graded: client.to_string(),
+        mac,
+        radio: name,
+        from,
+        to,
+        config,
+        evidence,
+        clients: clients_of(track, radio),
+        metric: Metric::ClientSignal,
+        bound: Bound::Above(bound),
+        baseline,
+        guards: vec![guard],
+    })
+}
+
 fn width_proposal(
     input: &Input,
     device: &DeviceSnapshot,
@@ -614,12 +935,7 @@ fn width_proposal(
     if band == Band::G6 {
         return say("6 GHz is not supported");
     }
-    let Some(Channel::Fixed(channel)) = channel_of(&sections, &name) else {
-        return say("the channel is automatic, so the radio could move at the same time");
-    };
-    if radio.operating.channel != Some(u64::from(channel)) {
-        return say("the channel in the config is not the channel on air");
-    }
+    let channel = fixed_channel(radio, &sections, &name)?;
     let from = radio
         .option("htmode")
         .and_then(|m| HtMode::parse(&m))
@@ -627,15 +943,7 @@ fn width_proposal(
     let to = from.narrower().ok_or("the radio already uses 20 MHz")?;
 
     let (points, need) = retries(track, radio);
-    let baseline = Baseline::of(&points)
-        .filter(|b| b.samples >= MIN_INTERVALS)
-        .ok_or_else(|| {
-            format!(
-                "{} intervals on this channel with a retry index are recorded, {MIN_INTERVALS} \
-                 are needed",
-                points.len()
-            )
-        })?;
+    let baseline = retry_baseline(&points)?;
     if baseline.median < limit {
         return Err(format!(
             "no measured problem: the retry index is {:.1}%, the limit is {:.1}%",
@@ -680,11 +988,12 @@ fn width_proposal(
     let guard = Guard {
         metric: Metric::AirtimeBusy,
         subject: format!("{}/{}", device.name, radio.name),
-        below: BUSY_PERCENT,
+        bound: Bound::Below(BUSY_PERCENT),
     };
     Ok(Proposal {
         id: id(&mac, &name, from, to, &config),
         device: device.name.clone(),
+        graded: format!("{}/{}", device.name, radio.name),
         mac,
         radio: name,
         from,
@@ -693,24 +1002,32 @@ fn width_proposal(
         evidence,
         clients: clients_of(track, radio),
         metric: Metric::RadioRetry,
-        below: baseline.p10.min(limit).max(MIN_BOUND),
+        bound: Bound::Below(baseline.p10.min(limit).max(MIN_BOUND)),
         baseline,
         guards: vec![guard],
     })
 }
 
+/// One step of less power.
+const STEP_DB: i64 = 3;
+/// Below this, wrtscope does not lower the power.
+const MIN_DBM: i64 = 10;
+/// A client with fewer reads, and not in the newest one, was only passing.
+const SEEN_READS: usize = 3;
 /// Below this no share can be expected.
 const MIN_BOUND: f64 = 1.0;
 /// Points above the p90 of a neighbor radio that count as harm.
 const GUARD_POINTS: f64 = 10.0;
 
-/// What the owner calls a problem, in percent.
+/// What the owner calls a problem.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Limits {
-    /// Share of airtime used by others.
+    /// Share of airtime used by others, in percent.
     pub airtime: Option<f64>,
-    /// Retry index of a radio.
+    /// Retry index of a radio, in percent.
     pub retry: Option<f64>,
+    /// Signal of a client at its AP, in dBm.
+    pub signal: Option<f64>,
 }
 
 /// At most one proposal for a radio. Each attempt that gives none says why.
@@ -726,6 +1043,12 @@ fn judge(input: &Input, device: &DeviceSnapshot, radio: &Radio, limits: Limits, 
         match channel_proposal(input, device, radio, limit) {
             Ok(proposal) => return out.proposals.push(proposal),
             Err(reason) => skip(reason),
+        }
+    }
+    if let Some(limit) = limits.signal {
+        match power_proposal(input, device, radio, limit) {
+            Ok(proposal) => return out.proposals.push(proposal),
+            Err(reason) => skip(format!("power: {reason}")),
         }
     }
     if let Some(limit) = limits.retry {
@@ -750,7 +1073,8 @@ pub fn propose(snapshots: &[Snapshot], limits: Limits) -> Outcome {
         out.skipped.push(skip(
             "site".into(),
             "no limit is set. The limits of `check` are not calibrated, so they do not lead to a \
-             change. Set airtime_not_self_pct or radio_retry_pct under [improve] in the config"
+             change. Set airtime_not_self_pct, client_signal_dbm or radio_retry_pct under [improve] \
+             in the config"
                 .into(),
         ));
         return out;

@@ -15,7 +15,7 @@ use wrtscope::fingerprint::Fingerprinter;
 use wrtscope::inventory::{Device, Inventory};
 use wrtscope::ledger::{Claim, Entry, LEDGER_SCHEMA, Prediction};
 use wrtscope::metrics::{Metric, Stat};
-use wrtscope::propose::{GRADE_HOURS, Limits, Outcome, Proposal, address, propose};
+use wrtscope::propose::{Bound, GRADE_HOURS, Limits, Outcome, Proposal, address, propose};
 use wrtscope::radio::reply;
 use wrtscope::record::Snapshot;
 use wrtscope::registry::{Source, UciPackage};
@@ -26,7 +26,7 @@ use wrtscope::types::{now_unix_millis, utc};
 use wrtscope::uci;
 
 use super::collect::key_path;
-use super::series::load_one;
+use super::series::load_trimmed;
 use super::{CLEAN, CONTENT, COULD_NOT_RUN, Ctx, env, json, ledger as read_ledger, warn};
 
 const HOUR_MS: u64 = 3_600_000;
@@ -58,7 +58,7 @@ fn load(ctx: &Ctx) -> Result<Data> {
     let mut notes = Vec::new();
     let mut snapshots = Vec::new();
     for reference in list.iter().skip(list.len().saturating_sub(WINDOW)) {
-        snapshots.extend(load_one(ctx, &store, reference, &mut notes)?);
+        snapshots.extend(load_trimmed(ctx, &store, reference, &mut notes)?);
     }
     // The newest one says how the site is now. An older one must not stand for it.
     if list.last().map(|r| r.taken_ms) != snapshots.last().map(|s| s.taken_ms) {
@@ -67,6 +67,7 @@ fn load(ctx: &Ctx) -> Result<Data> {
     let limits = Limits {
         airtime: inventory.airtime_limit,
         retry: inventory.retry_limit,
+        signal: inventory.signal_limit,
     };
     let outcome = propose(&snapshots, limits);
     Ok(Data {
@@ -75,6 +76,17 @@ fn load(ctx: &Ctx) -> Result<Data> {
         snapshots,
         outcome,
     })
+}
+
+/// `below 40.0%`, or `above -72.0 dBm`.
+fn bound_text(metric: Metric, bound: Bound) -> String {
+    let (side, value) = match bound {
+        Bound::Below(value) => ("below", value),
+        Bound::Above(value) => ("above", value),
+    };
+    let unit = metric.unit();
+    let space = if unit == "%" { "" } else { " " };
+    format!("{side} {value:.1}{space}{unit}")
 }
 
 fn describe(p: &Proposal) -> String {
@@ -88,10 +100,10 @@ fn describe(p: &Proposal) -> String {
         line(format!("  {text}"));
     }
     line(format!(
-        "  expected: median {} of {} below {:.1}% in the next {GRADE_HOURS} hours",
+        "  expected: median {} of {} {} in the next {GRADE_HOURS} hours",
         p.metric.name(),
-        p.subject(),
-        p.below
+        p.graded,
+        bound_text(p.metric, p.bound)
     ));
     for guard in &p.guards {
         let what = match guard.metric {
@@ -99,8 +111,8 @@ fn describe(p: &Proposal) -> String {
             other => format!("{} of {}", other.name(), guard.subject),
         };
         line(format!(
-            "  must not get worse: {what} stays below {:.1}%",
-            guard.below
+            "  must not get worse: {what} stays {}",
+            bound_text(guard.metric, guard.bound)
         ));
     }
     let clients: Vec<&str> = p.clients.iter().map(|m| m.as_str()).collect();
@@ -231,8 +243,17 @@ fn pending(store: &Store, now_ms: u64) -> Result<Vec<String>> {
         .collect())
 }
 
+/// `above` and `below` of a prediction.
+fn sides(bound: Bound) -> (Option<f64>, Option<f64>) {
+    match bound {
+        Bound::Below(value) => (None, Some(value)),
+        Bound::Above(value) => (Some(value), None),
+    }
+}
+
 /// The main prediction of a proposal, then one for each radio that must not get worse.
 fn predictions(p: &Proposal, now_ms: u64, anchor_ms: u64) -> Result<Vec<Entry>> {
+    let (above, below) = sides(p.bound);
     let base = Prediction {
         schema: LEDGER_SCHEMA,
         collector: wrtscope::collector_id(),
@@ -242,12 +263,15 @@ fn predictions(p: &Proposal, now_ms: u64, anchor_ms: u64) -> Result<Vec<Entry>> 
         hypothesis: match p.to {
             Setting::Channel(_) => format!("channel {} has less airtime of others", p.to),
             Setting::Width(_) => format!("htmode {} has fewer retries", p.to),
+            Setting::Power(_) => {
+                format!("with {} the client {} uses a better AP", p.to, p.graded)
+            }
         },
         metric: p.metric,
-        subject: p.subject(),
+        subject: p.graded.clone(),
         stat: Stat::Median,
-        above: None,
-        below: Some(p.below),
+        above,
+        below,
         min_samples: MIN_SAMPLES,
         claims: vec![Claim {
             device: p.device.clone(),
@@ -266,7 +290,8 @@ fn predictions(p: &Proposal, now_ms: u64, anchor_ms: u64) -> Result<Vec<Entry>> 
         .context("cannot encode the prediction")?;
     let mut out = vec![main];
     for guard in &p.guards {
-        let harm = if guard.subject == p.subject() {
+        let (above, below) = sides(guard.bound);
+        let harm = if guard.metric == Metric::AirtimeBusy {
             "fill"
         } else {
             "harm"
@@ -275,7 +300,8 @@ fn predictions(p: &Proposal, now_ms: u64, anchor_ms: u64) -> Result<Vec<Entry>> 
             hypothesis: format!("the change does not {harm} {}", guard.subject),
             metric: guard.metric,
             subject: guard.subject.clone(),
-            below: Some(guard.below),
+            above,
+            below,
             claims: Vec::new(),
             control_of: Some(out.first().map(|e| e.id.clone()).unwrap_or_default()),
             baseline: None,
@@ -651,7 +677,7 @@ mod tests {
         let p: Proposal = serde_json::from_value(serde_json::json!({
             "id": "c-1", "device": "ap-one", "mac": "02:00:00:00:00:aa", "radio": "radio0",
             "from": "HE80", "to": "HE40", "config": "0", "evidence": [], "clients": [],
-            "metric": "radio.retry_index", "below": 30.0,
+            "metric": "radio.retry_index", "graded": "ap-one/radio0", "below": 30.0,
             "baseline": {"samples": 12, "p10": 40.0, "median": 40.0, "p90": 40.0},
             "guards": [{"metric": "airtime.busy", "subject": "ap-one/radio0", "below": 70.0}],
         }))?;
@@ -669,6 +695,41 @@ mod tests {
         );
         assert_eq!(guard.prediction.below, Some(70.0));
         assert_eq!(guard.prediction.control_of.as_ref(), Some(&main.id));
+        Ok(())
+    }
+
+    #[test]
+    fn a_power_is_predicted_by_the_signal_of_the_client() -> Result<()> {
+        let client = "02:00:00:00:00:01";
+        let p: Proposal = serde_json::from_value(serde_json::json!({
+            "id": "c-1", "device": "ap-one", "mac": "02:00:00:00:00:aa", "radio": "radio0",
+            "from": "unset", "to": {"dbm": 20}, "config": "0", "evidence": [], "clients": [],
+            "metric": "client.signal", "graded": client, "above": -72.0,
+            "baseline": {"samples": 12, "p10": -75.0, "median": -75.0, "p90": -75.0},
+            "guards": [{"metric": "radio.retry_index", "subject": "ap-one/radio0", "below": 50.0}],
+        }))?;
+        let entries = predictions(&p, 2, 1)?;
+        let [main, guard] = &entries[..] else {
+            bail!("{} predictions", entries.len());
+        };
+        assert_eq!(main.prediction.subject, client);
+        assert_eq!(
+            (main.prediction.above, main.prediction.below),
+            (Some(-72.0), None)
+        );
+        assert_eq!(
+            main.prediction.hypothesis,
+            format!("with 20 dBm the client {client} uses a better AP")
+        );
+        assert_eq!(main.prediction.claims[0].address, "wireless.radio0.txpower");
+        assert_eq!(
+            guard.prediction.hypothesis,
+            "the change does not harm ap-one/radio0"
+        );
+        assert_eq!(
+            (guard.prediction.above, guard.prediction.below),
+            (None, Some(50.0))
+        );
         Ok(())
     }
 

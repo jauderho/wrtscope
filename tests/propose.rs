@@ -9,11 +9,11 @@ mod t {
     use std::process::Command;
 
     use serde_json::{Value, json};
-    use wrtscope::action::{Channel, HtMode, RadioName, Setting};
+    use wrtscope::action::{Channel, HtMode, Power, RadioName, Setting};
     use wrtscope::apply::{CHANGE_SCHEMA, Change, State};
     use wrtscope::inventory::Inventory;
     use wrtscope::metrics::Metric;
-    use wrtscope::propose::{Guard, Limits, MAX_SCAN_AGE_MS, Outcome, propose};
+    use wrtscope::propose::{Bound, Guard, Limits, MAX_SCAN_AGE_MS, Outcome, propose};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
     use wrtscope::store::Store;
     use wrtscope::types::{Mac, Site, now_unix_millis};
@@ -23,6 +23,7 @@ mod t {
     const LIMIT: Limits = Limits {
         airtime: Some(40.0),
         retry: None,
+        signal: None,
     };
 
     /// How an AP is, for all of its reads.
@@ -167,7 +168,11 @@ mod t {
 
     /// 13 reads, the scan of ap-one in the first one.
     fn site(aps: &[Ap], start: u64) -> Vec<Snapshot> {
-        let mut out: Vec<Snapshot> = (0..13)
+        site_of(aps, start, 13)
+    }
+
+    fn site_of(aps: &[Ap], start: u64, reads: u64) -> Vec<Snapshot> {
+        let mut out: Vec<Snapshot> = (0..reads)
             .map(|n| Snapshot {
                 schema: SCHEMA,
                 collector: "c".to_string(),
@@ -205,13 +210,20 @@ mod t {
             (Channel::Fixed(36).into(), Channel::Fixed(149).into())
         );
         assert_eq!(p.clients, [Mac::parse(&mac(0x21)).unwrap()]);
-        assert!((p.below - 40.0).abs() < 1e-9);
+        assert_eq!(p.graded, "ap-one/radio0");
+        assert_eq!(p.bound, Bound::Below(40.0));
+        let json = serde_json::to_value(p).unwrap();
+        assert_eq!(
+            (&json["below"], &json["bound"]),
+            (&json!(40.0), &Value::Null)
+        );
+        assert_eq!(json["guards"][0]["below"], json!(40.0));
         assert!((p.baseline.median - 60.0).abs() < 1e-9);
         // The other AP on this band must not get worse.
         let guard = Guard {
             metric: Metric::AirtimeNotSelf,
             subject: "ap-two/radio0".to_string(),
-            below: 40.0,
+            bound: Bound::Below(40.0),
         };
         assert_eq!(
             (p.metric, &p.guards[..]),
@@ -245,7 +257,10 @@ mod t {
     #[test]
     fn no_limit_no_proposal() {
         let found = propose(&site(&[ONE, TWO], T0), Limits::default());
-        assert!(reason(&found, "site").contains("airtime_not_self_pct"));
+        assert!(
+            reason(&found, "site")
+                .contains("airtime_not_self_pct, client_signal_dbm or radio_retry_pct")
+        );
         assert!(reason(&propose(&[], LIMIT), "site").contains("no snapshot"));
         assert!(
             reason(&propose(&site(&[ONE], T0), airtime(60.1)), "ap-one/radio0")
@@ -633,12 +648,14 @@ mod t {
     const BOTH: Limits = Limits {
         airtime: Some(40.0),
         retry: Some(30.0),
+        signal: None,
     };
 
     fn retry(limit: f64) -> Limits {
         Limits {
             airtime: None,
             retry: Some(limit),
+            signal: None,
         }
     }
 
@@ -661,13 +678,13 @@ mod t {
         assert_eq!((p.from, p.to), (htmode("HE80"), htmode("HE40")));
         assert_eq!(p.clients, [Mac::parse(&mac(0x21)).unwrap()]);
         assert_eq!(p.metric, Metric::RadioRetry);
-        assert!((p.below - 30.0).abs() < 1e-9);
+        assert_eq!(p.bound, Bound::Below(30.0));
         assert!((p.baseline.median - 40.0).abs() < 1e-9);
         assert_eq!(p.baseline.samples, 12);
         let guard = Guard {
             metric: Metric::AirtimeBusy,
             subject: "ap-one/radio0".to_string(),
-            below: 70.0,
+            bound: Bound::Below(70.0),
         };
         assert_eq!(p.guards, [guard]);
         assert_eq!(
@@ -1044,6 +1061,524 @@ mod t {
             add_retry_limit(&home, good);
             let inventory = Inventory::load(&home.0.path().join("config.toml")).unwrap();
             assert_eq!(inventory.retry_limit, good.parse().ok());
+        }
+    }
+
+    // --- Less power, for a sticky client ---
+
+    const SIGNAL: Limits = Limits {
+        airtime: None,
+        retry: None,
+        signal: Some(-72.0),
+    };
+
+    /// The weak client of ap-one, a strong one, and a third one that some tests add.
+    fn weak() -> String {
+        mac(0x21)
+    }
+    fn strong() -> String {
+        mac(0x51)
+    }
+    fn third() -> String {
+        mac(0x61)
+    }
+
+    /// Sets the signal of a client of ap-one in one read. A client that is new gets counters, so
+    /// that it gives a retry index. `None` removes the client.
+    fn signal(site: &mut [Snapshot], read: usize, client: &str, level: Option<i64>) {
+        let n = u64::try_from(read).unwrap();
+        let body = &mut site[read].devices[0].responses["iwinfo.assoclist:w0"];
+        let rows = body["results"].as_array_mut().unwrap();
+        let found = rows.iter().position(|row| row["mac"] == client);
+        match (found, level) {
+            (Some(row), Some(level)) => rows[row]["signal"] = json!(level),
+            (Some(row), None) => {
+                rows.remove(row);
+            }
+            (None, Some(level)) => rows.push(json!({"mac": client, "signal": level,
+                "connected_time": 1000 + n * 900,
+                "tx": {"packets": n * 600, "retries": n * 400, "failed": 0}})),
+            (None, None) => {}
+        }
+    }
+
+    /// How DAWN says in one read that the AP with this number hears a client.
+    fn hears(site: &mut [Snapshot], read: usize, client: &str, ap: u64, level: i64) {
+        let body = &mut site[read].devices[0].responses["dawn.get_hearing_map"];
+        body["net-a"][client][mac(0x10 + ap)] = json!({ "signal": level });
+    }
+
+    /// ap-one sends with 23 dBm. Its client is at -75 dBm, ap-two hears it at -60 dBm. A second
+    /// client is near.
+    fn sticky(aps: &[Ap], start: u64, reads: u64) -> Vec<Snapshot> {
+        let mut all = site_of(aps, start, reads);
+        for read in 0..all.len() {
+            for device in &mut all[read].devices {
+                let status = &mut device.responses["network.wireless.status"];
+                status["radio0"]["interfaces"][0]["config"]["ssid"] = json!("net-a");
+            }
+            let one = &mut all[read].devices[0];
+            one.responses["iwinfo.info:w0"]["txpower"] = json!(23);
+            let levels: Vec<Value> = (0..=23).map(|dbm| json!({ "dbm": dbm })).collect();
+            put(one, "iwinfo.txpowerlist:w0", json!({ "results": levels }));
+            put(one, "dawn.get_hearing_map", json!({"net-a": {}}));
+            signal(&mut all, read, &weak(), Some(-75));
+            signal(&mut all, read, &strong(), Some(-50));
+            hears(&mut all, read, &weak(), 2, -60);
+        }
+        all
+    }
+
+    fn usual() -> Vec<Snapshot> {
+        sticky(&[WIDE, TWO], T0, 13)
+    }
+
+    fn power_reason(found: &Outcome) -> String {
+        assert!(found.proposals.is_empty(), "{:?}", found.proposals);
+        let mut all = found
+            .skipped
+            .iter()
+            .filter(|s| s.subject == "ap-one/radio0");
+        let reason = all.find_map(|s| s.reason.strip_prefix("power: "));
+        reason.expect("a reason").to_string()
+    }
+
+    fn graded(found: &Outcome) -> String {
+        assert_eq!(found.proposals.len(), 1, "{found:?}");
+        found.proposals[0].graded.clone()
+    }
+
+    #[test]
+    fn less_power_for_a_sticky_client() {
+        let mut all = usual();
+        let found = propose(&all, SIGNAL);
+        assert_eq!(graded(&found), weak());
+        let p = &found.proposals[0];
+        assert_eq!(p.subject(), "ap-one/radio0");
+        assert_eq!(p.address(), "wireless.radio0.txpower");
+        assert_eq!((p.from, p.to), (Power::Unset.into(), Power::Dbm(20).into()));
+        assert_eq!(p.metric, Metric::ClientSignal);
+        assert_eq!(p.bound, Bound::Above(-72.0));
+        assert_eq!(p.baseline.samples, 13);
+        assert!((p.baseline.median + 75.0).abs() < 1e-9);
+        let guard = Guard {
+            metric: Metric::RadioRetry,
+            subject: "ap-one/radio0".to_string(),
+            bound: Bound::Below(50.0),
+        };
+        assert_eq!(p.guards, [guard]);
+        assert_eq!(p.clients.len(), 2);
+        assert_eq!(
+            p.evidence,
+            [
+                format!(
+                    "{} has -75.0 dBm at ap-one (median of 13 reads, p10 -75.0 dBm, p90 -75.0 \
+                     dBm), your limit is -72.0 dBm",
+                    weak()
+                ),
+                "ap-two hears it at -60.0 dBm on the same band, 15.0 dB better, in 13 reads. The \
+                 map can hold old values"
+                    .to_string(),
+                "the radio sends with 23 dBm, and txpower is not set".to_string(),
+                "1 other clients of this radio, the weakest at -50.0 dBm".to_string(),
+                "the client selects its AP: less power makes a move more likely, but does not \
+                 force it"
+                    .to_string(),
+            ]
+        );
+        let json = serde_json::to_value(p).unwrap();
+        assert_eq!(
+            (&json["above"], &json["to"]),
+            (&json!(-72.0), &json!({"dbm": 20}))
+        );
+
+        for snapshot in &mut all {
+            let one = &mut snapshot.devices[0];
+            one.responses["uci.wireless"]["values"]["radio0"]["txpower"] = json!("23");
+        }
+        for read in 0..13 {
+            signal(&mut all, read, &strong(), None);
+        }
+        // The harm is seen in the retries of the weak client alone.
+        let found = propose(&all, SIGNAL);
+        let p = &found.proposals[0];
+        assert_eq!(p.from, Power::Dbm(23).into());
+        assert_eq!(
+            p.evidence[2..4],
+            [
+                "the radio sends with 23 dBm, and txpower is set to 23 dBm",
+                "no other client of this radio",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_edges_of_a_sticky_client() {
+        // At the limit, and 1 dB above it.
+        for (level, proposed) in [(-72, true), (-71, false)] {
+            let mut all = usual();
+            for read in 0..13 {
+                signal(&mut all, read, &weak(), Some(level));
+            }
+            let found = propose(&all, SIGNAL);
+            assert_eq!(found.proposals.len(), usize::from(proposed), "{level}");
+        }
+        // 6 dB better, and 5.
+        for (there, proposed) in [(-69, true), (-70, false)] {
+            let mut all = usual();
+            for read in 0..13 {
+                hears(&mut all, read, &weak(), 2, there);
+            }
+            let found = propose(&all, SIGNAL);
+            assert_eq!(found.proposals.len(), usize::from(proposed), "{there}");
+        }
+        // 12 reads of the client, and 11. The other client gives the retry index.
+        for (gone, proposed) in [(8, true), (9, false)] {
+            let mut all = sticky(&[WIDE, TWO], T0, 20);
+            for read in 0..gone {
+                signal(&mut all, read, &weak(), None);
+            }
+            let found = propose(&all, SIGNAL);
+            assert_eq!(found.proposals.len(), usize::from(proposed), "{gone}");
+        }
+        // Better in 12 reads and in half of them, in 11 reads, and in less than half.
+        for (reads, better, proposed) in [
+            (13, 12, true),
+            (13, 11, false),
+            (24, 12, true),
+            (25, 12, false),
+        ] {
+            let mut all = sticky(&[WIDE, TWO], T0, reads);
+            for read in better..all.len() {
+                hears(&mut all, read, &weak(), 2, -75);
+            }
+            let found = propose(&all, SIGNAL);
+            assert_eq!(
+                found.proposals.len(),
+                usize::from(proposed),
+                "{better} of {reads}: {found:?}"
+            );
+        }
+        // Another client can be cut off at 3 dB above the limit, and not at 4.
+        for (level, refused) in [(-69, true), (-68, false)] {
+            let mut all = usual();
+            for read in 0..13 {
+                signal(&mut all, read, &strong(), Some(level));
+            }
+            let found = propose(&all, SIGNAL);
+            if refused {
+                assert_eq!(
+                    power_reason(&found),
+                    format!(
+                        "the client {} is at -69.0 dBm and no other AP is known to hear it \
+                         better, so less power can cut it off",
+                        strong()
+                    )
+                );
+            } else {
+                assert_eq!(graded(&found), weak());
+            }
+        }
+        // A weak client that was here in 2 old reads was only passing. In 3 it counts, and so
+        // does one that is here now.
+        for (reads, proposed) in [(&[0, 1][..], true), (&[0, 1, 2], false), (&[12], false)] {
+            let mut all = usual();
+            for read in reads {
+                signal(&mut all, *read, &third(), Some(-80));
+            }
+            let found = propose(&all, SIGNAL);
+            assert_eq!(found.proposals.len(), usize::from(proposed), "{reads:?}");
+        }
+    }
+
+    #[test]
+    fn each_gap_is_a_reason_for_no_less_power() {
+        type Edit = fn(&mut Vec<Snapshot>);
+        fn each(s: &mut [Snapshot], source: &str, edit: fn(&mut Value)) {
+            for snapshot in s {
+                edit(&mut snapshot.devices[0].responses[source]);
+            }
+        }
+        fn last(s: &mut [Snapshot]) -> &mut DeviceSnapshot {
+            &mut s[12].devices[0]
+        }
+        fn txpower(s: &mut [Snapshot], value: &str) {
+            last(s).responses["uci.wireless"]["values"]["radio0"]["txpower"] = json!(value);
+        }
+        fn on_air(s: &mut [Snapshot], dbm: i64) {
+            last(s).responses["iwinfo.info:w0"]["txpower"] = json!(dbm);
+        }
+        let cases: [(&str, Edit); 18] = [
+            ("the channel is automatic", |s| {
+                last(s).responses["uci.wireless"]["values"]["radio0"]["channel"] = json!("auto");
+            }),
+            ("not known to be on air", |s| {
+                last(s).responses["hostapd.get_status:w0"]["status"] = json!("DISABLED");
+            }),
+            ("MAC address", |s| last(s).id = None),
+            ("no other AP of ours is on this band", |s| {
+                s[12].devices[1].responses["hostapd.get_status:w0"]["status"] = json!("DISABLED");
+            }),
+            ("no other AP of ours is on this band", |s| {
+                s[12].devices[1].responses["network.wireless.status"]["radio0"]["disabled"] =
+                    json!(true);
+            }),
+            ("not a number from 0 to 40", |s| txpower(s, "auto")),
+            ("the power on air is not known", |s| {
+                last(s).responses["iwinfo.info:w0"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("txpower");
+            }),
+            ("the power on air is not known", |s| on_air(s, 0)),
+            ("the power in the config is not the power on air", |s| {
+                txpower(s, "20");
+            }),
+            ("not the channel on air", |s| {
+                last(s).responses["uci.wireless"]["values"]["radio0"]["channel"] = json!("40");
+            }),
+            ("the power is already low", |s| on_air(s, 12)),
+            ("above what wrtscope can set", |s| on_air(s, 44)),
+            ("the list of power levels is not known", |s| {
+                last(s).responses.remove("iwinfo.txpowerlist:w0");
+            }),
+            ("no power level of 20 dBm", |s| {
+                last(s).responses["iwinfo.txpowerlist:w0"] =
+                    json!({"results": [{"dbm": 19}, {"dbm": 23}]});
+            }),
+            ("needs DAWN", |s| {
+                for snapshot in s {
+                    snapshot.devices[0].responses.remove("dawn.get_hearing_map");
+                }
+            }),
+            // Another SSID is often another band, and the client cannot move to it.
+            ("no measured problem", |s| {
+                each(s, "dawn.get_hearing_map", |map| {
+                    *map = json!({"net-b": map["net-a"].take()});
+                });
+            }),
+            ("does not hear the client well enough", |s| {
+                *s = sticky(&[WIDE, TWO], T0, 20);
+                for read in 0..4 {
+                    signal(s, read, &weak(), Some(-55));
+                }
+            }),
+            (
+                "0 intervals on this channel with a retry index are recorded",
+                |s| {
+                    each(s, "iwinfo.assoclist:w0", |body| {
+                        for row in body["results"].as_array_mut().unwrap() {
+                            row["tx"]["packets"] = json!(0);
+                            row["tx"]["retries"] = json!(0);
+                        }
+                    });
+                },
+            ),
+        ];
+        for (part, edit) in cases {
+            let mut all = usual();
+            edit(&mut all);
+            let why = power_reason(&propose(&all, SIGNAL));
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        // 13 - 3 is the least power that can be set.
+        let mut all = usual();
+        on_air(&mut all, 13);
+        assert_eq!(propose(&all, SIGNAL).proposals[0].to, Power::Dbm(10).into());
+        assert_eq!(
+            power_reason(&propose(&sticky(&[WIDE], T0, 13), SIGNAL)),
+            "no other AP of ours is on this band"
+        );
+    }
+
+    #[test]
+    fn an_ap_on_the_other_band_proves_nothing() {
+        let low = Ap {
+            mhz: 2412,
+            channel: 1,
+            center: 1,
+            htmode: "HT20",
+            ..TWO
+        };
+        assert_eq!(
+            power_reason(&propose(&sticky(&[WIDE, low.clone()], T0, 13), SIGNAL)),
+            "no other AP of ours is on this band"
+        );
+        // A third AP on 5 GHz does not hear the client. ap-two on 2.4 GHz does.
+        let third_ap = Ap {
+            name: "ap-three",
+            number: 3,
+            ..TWO
+        };
+        let all = sticky(&[WIDE, low, third_ap], T0, 13);
+        assert_eq!(
+            power_reason(&propose(&all, SIGNAL)),
+            "no measured problem: no client is at or below -72.0 dBm here while another AP hears \
+             it 6 dB better in 12 reads"
+        );
+    }
+
+    #[test]
+    fn the_other_band_of_an_ap_with_two_radios_proves_nothing() {
+        let mut all = usual();
+        for read in 0..13 {
+            let two = &mut all[read].devices[1];
+            two.responses["network.wireless.status"]["radio1"] = json!({"interfaces":
+                [{"ifname": "w1", "config": {"mode": "ap", "ssid": "net-a"}}]});
+            put(
+                two,
+                "hostapd.get_status:w1",
+                json!({"status": "ENABLED", "freq": 2412, "channel": 1}),
+            );
+            put(
+                two,
+                "iwinfo.info:w1",
+                json!({"htmode": "HT20", "center_chan1": 1, "bssid": mac(0x41)}),
+            );
+            // Its 5 GHz radio hears the client 1 dB better, its 2.4 GHz radio 15 dB.
+            hears(&mut all, read, &weak(), 2, -74);
+            hears(&mut all, read, &weak(), 0x31, -60);
+        }
+        let why = power_reason(&propose(&all, SIGNAL));
+        assert!(why.starts_with("no measured problem"), "{why}");
+    }
+
+    #[test]
+    fn a_client_that_left_is_not_sticky() {
+        let mut all = usual();
+        signal(&mut all, 12, &weak(), None);
+        let why = power_reason(&propose(&all, SIGNAL));
+        // It is still a client that can be cut off.
+        assert!(why.starts_with("no measured problem"), "{why}");
+    }
+
+    #[test]
+    fn of_two_sticky_clients_the_one_with_more_to_gain() {
+        let two = |level| {
+            let mut all = usual();
+            for read in 0..13 {
+                signal(&mut all, read, &third(), Some(-75));
+                hears(&mut all, read, &third(), 2, level);
+            }
+            graded(&propose(&all, SIGNAL))
+        };
+        assert_eq!(two(-55), third());
+        assert_eq!(two(-65), weak());
+        // As much for both: the first MAC.
+        assert_eq!(two(-60), weak());
+    }
+
+    #[test]
+    fn the_channel_then_the_power_then_the_width() {
+        let all_limits = Limits {
+            airtime: Some(40.0),
+            retry: Some(30.0),
+            signal: Some(-72.0),
+        };
+        let busy = sticky(&[ONE, TWO], T0, 13);
+        let found = propose(&busy, all_limits);
+        assert_eq!(found.proposals[0].to, Channel::Fixed(149).into());
+        assert!(!found.skipped.iter().any(|s| s.subject == "ap-one/radio0"));
+        let quiet = usual();
+        assert_eq!(
+            propose(&quiet, all_limits).proposals[0].to,
+            Power::Dbm(20).into()
+        );
+        let mut near = usual();
+        for read in 0..13 {
+            signal(&mut near, read, &weak(), Some(-60));
+        }
+        let found = propose(&near, all_limits);
+        assert_eq!(found.proposals[0].to, htmode("HE40"), "{found:?}");
+        let own: Vec<&str> = found
+            .skipped
+            .iter()
+            .filter(|s| s.subject == "ap-one/radio0")
+            .map(|s| s.reason.as_str())
+            .collect();
+        assert!(own[1].starts_with("power: no measured problem"), "{own:?}");
+        // Without the signal limit nothing is said about the power.
+        let found = propose(&quiet, BOTH);
+        assert!(
+            !found
+                .skipped
+                .iter()
+                .any(|s| s.reason.starts_with("power: "))
+        );
+    }
+
+    fn add_signal_limit(home: &Home, value: &str) {
+        let path = home.0.path().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let with = format!("[improve]\nclient_signal_dbm = {value}\n");
+        std::fs::write(&path, text.replace("[improve]\n", &with)).unwrap();
+    }
+
+    #[test]
+    fn a_power_proposal_and_its_dryrun() {
+        let snapshots = sticky(
+            &[WIDE, TWO],
+            now_unix_millis().unwrap() - 12 * QUARTER - 60_000,
+            13,
+        );
+        let id = graded_id(&snapshots);
+        let home = Home::new(ASK, &snapshots);
+        add_signal_limit(&home, "-72");
+        let (code, out, err) = home.run(&["apply", &id, "--dryrun"]);
+        assert_eq!(code, 0, "{err}");
+        for part in [
+            "wireless.radio0.txpower: not set -> 20 dBm\n",
+            &format!(
+                "expected: median client.signal of {} above -72.0 dBm in the next 24 hours",
+                weak()
+            ),
+            "must not get worse: radio.retry_index of ap-one/radio0 stays below 50.0%",
+            "sets wireless.radio0.txpower to not set again",
+            "\"values\":{\"txpower\":\"20\"}",
+            "uci apply {\"rollback\":true,\"timeout\":90}",
+        ] {
+            assert!(out.contains(part), "{part}: {out}");
+        }
+        assert!(home.store().changes().unwrap().0.is_empty());
+
+        let kept = Change {
+            from: Power::Unset.into(),
+            to: Power::Dbm(20).into(),
+            ..change("c-1@1", State::Kept)
+        };
+        let added = home.store().append_change(&kept, |_, _| None);
+        added.unwrap().unwrap();
+        let (code, out, _) = home.run(&["undo", "c-1@1", "--dryrun"]);
+        assert_eq!(code, 0);
+        assert!(
+            out.contains("wireless.radio0.txpower: 20 dBm -> not set"),
+            "{out}"
+        );
+        assert!(out.contains("\"values\":{\"txpower\":\"\"}"), "{out}");
+    }
+
+    fn graded_id(snapshots: &[Snapshot]) -> String {
+        propose(snapshots, SIGNAL).proposals[0].id.clone()
+    }
+
+    #[test]
+    fn the_signal_limit_is_checked() {
+        for (bad, part) in [
+            ("-96", "client_signal_dbm must be -95 to -40"),
+            ("-39", "client_signal_dbm must be -95 to -40"),
+            ("\"weak\"", "wrong value"),
+        ] {
+            let home = Home::new(ASK, &[]);
+            add_signal_limit(&home, bad);
+            let (code, _, err) = home.run(&["propose"]);
+            assert_eq!(code, 2, "{bad}");
+            assert!(err.contains(part), "{bad}: {err}");
+        }
+        for good in ["-95", "-40"] {
+            let home = Home::new(ASK, &[]);
+            add_signal_limit(&home, good);
+            let inventory = Inventory::load(&home.0.path().join("config.toml")).unwrap();
+            assert_eq!(inventory.signal_limit, good.parse().ok());
         }
     }
 

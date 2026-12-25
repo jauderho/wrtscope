@@ -60,6 +60,8 @@ pub struct Inventory {
     pub airtime_limit: Option<f64>,
     /// Retry index of a radio, in percent, that the owner calls a problem.
     pub retry_limit: Option<f64>,
+    /// A client that its AP hears at this level or weaker, in dBm, is a problem for the owner.
+    pub signal_limit: Option<f64>,
     pub devices: Vec<Device>,
 }
 
@@ -99,6 +101,7 @@ struct RawInventory {
 struct RawImprove {
     airtime_not_self_pct: Option<f64>,
     radio_retry_pct: Option<f64>,
+    client_signal_dbm: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -193,6 +196,10 @@ fn parse(text: &str) -> Result<Inventory, String> {
     if retry_limit.is_some_and(|p| !(1.0..=100.0).contains(&p)) {
         return Err("radio_retry_pct must be 1 to 100".to_string());
     }
+    let signal_limit = raw.improve.client_signal_dbm;
+    if signal_limit.is_some_and(|d| !(-95.0..=-40.0).contains(&d)) {
+        return Err("client_signal_dbm must be -95 to -40".to_string());
+    }
     if raw.device.is_empty() {
         return Err("no [[device]] is listed".to_string());
     }
@@ -224,6 +231,7 @@ fn parse(text: &str) -> Result<Inventory, String> {
         timeout: Duration::from_secs(timeout_s),
         airtime_limit,
         retry_limit,
+        signal_limit,
         devices,
     })
 }

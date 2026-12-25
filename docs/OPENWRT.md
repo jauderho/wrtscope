@@ -7,7 +7,7 @@ changes that the evidence supports**. The first two parts are modelled on [unisc
 Status: **Phases [1](#phase-1-record) (record), [2](#phase-2-configuration) (configuration),
 [3](#phase-3-measurement) (measurement), [4](#phase-4-events) (events),
 [5](#phase-5-experiment-and-release) (experiment) and [7](#phase-7-optional-sources) (optional
-sources) are built, but there is no release yet. Of phase [6](#phase-6-improve) (improve), two
+sources) are built, but there is no release yet. Of phase [6](#phase-6-improve) (improve), three
 actions are built, and they were never used on a real device.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
 [packages that fill the gaps](#packages-that-fill-the-gaps) are listed after it, then
 [how changes are made](#improving-the-network).
@@ -521,7 +521,7 @@ tests.
 |---|---|---|---|
 | Set a fixed channel | `wireless` `channel` | 1, 6, 12, 15 to 19 | Neighbor data for the target channel. Without it, no proposal. Never move a mesh or uplink radio |
 | Set channel width, one step narrower | `wireless` `htmode` | 3, 6, 15, 16, 19 | A fixed channel, a scan, and enough free air for half the width |
-| Set transmit power | `wireless` `txpower` | 4, 5, 15, 21, 24 | Within `txpowerlist`. Clients near the edge keep enough signal |
+| Lower the transmit power by 3 dB | `wireless` `txpower` | 4, 5, 15, 21, 24 | Within `txpowerlist`, a fixed channel, and DAWN. Clients near the edge keep enough signal |
 | Correct WLAN options | `legacy_rates`, `dtim_period`, `ieee80211k`, `ieee80211w` | 9 | No current client depends on the old value |
 | Adjust association limits | `rssi_reject_assoc_rssi`, `rssi_ignore_probe_request` | 7 | Client signal history covers a week |
 | Adjust steering | `dawn` or `usteer` thresholds and kicking | 8, 25, 26 | Same daemon version on all APs |
@@ -755,17 +755,17 @@ snapshots of a real access point (Measured).
 
 ### Phase 6: improve
 
-**Two actions are built: a fixed channel, and a narrower channel.** The other actions of the
-catalog are plans. The first was
-tested with the real rpcd and uhttpd of OpenWrt 25.12.7 in a container, with a made-up radio
-that follows the config. The failures tested there: the radio does not come up, `apply` is
+**Three actions are built: a fixed channel, a narrower channel, and less power.** The other actions
+of the catalog are plans. All were tested with the real rpcd and uhttpd of OpenWrt 25.12.7 in a container, with a made-up radio
+that follows the config, also with an undo and with a radio that does not come up. For the width and
+the power, a radio that ignores the new value was tested too. For the channel: `apply` is
 killed in the window, someone applies without rollback, and the config was edited, also by a
 change that waits for its own confirmation. A network cut and a restart of rpcd were tested on a
 fake device only, and a power cut not at all. Still open:
 
 - **No real radio was changed.** How long each driver needs to be on air again is not known. This
   needs a test device (step 5 of [Phase 0](#phase-0-capture-real-devices)).
-- `propose` needs a scan of the last 24 hours, from `collect --neighbors`. A scan sees other
+- For a channel and a width, `propose` needs a scan of the last 24 hours, from `collect --neighbors`. A scan sees other
   networks as the access point hears them, not as clients do.
 - For a channel, it proposes only those without radar checks. At 160 MHz, and at 6 GHz, there are none.
 - It trusts the `restricted` mark of `iwinfo.freqlist`. Some access points gave marks and flags
@@ -776,8 +776,7 @@ fake device only, and a power cut not at all. Still open:
   band are graded after 24 hours. `grade` shows the result. The undo is a decision of a person.
 - `apply` checks the other devices too, so it needs the read-only password of all of them.
 
-**The narrower channel** was tested on a fake device and on recorded data of real access points
-only, not with the real rpcd. How it works:
+**The narrower channel:**
 
 - It needs `radio_retry_pct` under `[improve]`. A better channel comes first, because it costs no
   speed. So there is at most one proposal for a radio.
@@ -795,6 +794,27 @@ only, not with the real rpcd. How it works:
 - After an undo, a smaller width on air than in the config is right too, because hostapd uses 20 MHz
   at 2.4 GHz when neighbors are near.
 - It never proposes a wider channel, and nothing at 6 GHz.
+
+**Less power** is for a client that stays on a weak access point:
+
+- It needs `client_signal_dbm` under `[improve]`, two access points on the same band, and DAWN, whose
+  hearing map shows how the other access points hear a client. The map can hold old values.
+- The problem: in 12 reads or more, and at least half of its reads, another access point hears the
+  client 6 dB better on the same band. 2.4 GHz is always heard better than 5 GHz, so another band
+  proves nothing.
+- The proof is the signal of that client. This is how the access point hears the client, so the
+  power of the access point cannot change it. It rises only when the client moves.
+- When another client would be near the limit with 3 dB less, and no other access point hears it
+  better, there is no proposal. This estimate uses the signal from the client. The signal at the
+  client is not known.
+- It is before the width, because a far client can be the cause of the retries.
+- Without `txpower` in the config, the undo removes the option again: `uci.set` of rpcd deletes an
+  option with an empty value (Measured on 25.12.7).
+- The write login reads `iwinfo.info` to check the power. A login from before this needs the new
+  ACL. Without it, the change does not start.
+- A client selects its access point, so less power does not force a move. The 3 dB, the 6 dB and
+  the least power of 10 dBm are not calibrated. On recorded data of real access points it found no
+  such client. It never proposes more power.
 
 `propose`, `apply`, `undo`, the write login and the action catalog. Start with one action, the
 fixed channel, and add the others one by one.
