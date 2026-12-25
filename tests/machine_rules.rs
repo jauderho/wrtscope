@@ -58,7 +58,9 @@ mod t {
             );
         }
 
+        /// The link is as old as the device.
         fn uplink(&mut self, signal: i64, noise: i64) {
+            let up = self.replies[INFO]["uptime"].clone();
             self.set(
                 WIRELESS,
                 json!({"radio1": {"interfaces": [{"ifname": "w1", "config": {"mode": "sta"}}]}}),
@@ -66,8 +68,18 @@ mod t {
             self.set(
                 ASSOC,
                 json!({"results": [{"mac": "02:00:00:00:00:01", "signal": signal,
-                    "noise": noise}]}),
+                    "noise": noise, "connected_time": up}]}),
             );
+        }
+
+        /// Peers with the seconds that each link is up.
+        fn links(&mut self, mode: &str, peers: &[(&str, u64)]) {
+            self.uplink(-50, -94);
+            let interfaces = json!([{"ifname": "w1", "config": {"mode": mode}}]);
+            self.set(WIRELESS, json!({"radio1": {"interfaces": interfaces}}));
+            let row = |(mac, up): &(&str, u64)| json!({"mac": mac, "signal": -50, "noise": -94, "connected_time": up});
+            let rows: Vec<Value> = peers.iter().map(row).collect();
+            self.set(ASSOC, json!({ "results": rows }));
         }
     }
 
@@ -554,6 +566,132 @@ mod t {
         quiet(&report, MESH);
         let report = check(8, |_, r| r.fail(WIRELESS));
         indeterminate(&report, MESH, "network.wireless.status");
+    }
+
+    const PEER: &str = "02:00:00:00:00:01";
+    const OTHER: &str = "02:00:00:00:00:02";
+
+    /// Seconds that a link is up in read `n` when it ended just after each read of `ends`.
+    fn up(n: u64, ends: &[u64]) -> u64 {
+        let last = ends.iter().filter(|end| **end < n).max();
+        last.map_or(50_000 + n * 900, |end| (n - end) * 900 - 1)
+    }
+
+    #[test]
+    fn uplink_that_loses_its_link() {
+        let flap =
+            |ends: &'static [u64]| check(10, move |n, r| r.links("sta", &[(PEER, up(n, ends))]));
+        let report = flap(&[2, 4, 7]);
+        let text = one(&report, MESH, Severity::Warn);
+        for part in [
+            "ended in 3 of 9 intervals; threshold: 3 in 24 hours",
+            "link lost between 1970-01-01T01:45:00Z and 1970-01-01T02:00:00Z",
+            "count as one",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert_eq!(
+            of(&report, MESH)[0].summary(),
+            "ap-one w1: the wireless uplink loses its link again and again"
+        );
+        quiet(&flap(&[2, 7]), MESH);
+        // An uplink that is away in a read has lost its link once, not twice.
+        let away = |reads: &'static [u64]| {
+            check(10, move |n, r| {
+                let peers = [(PEER, up(n, reads))];
+                r.links("sta", if reads.contains(&n) { &[] } else { &peers });
+            })
+        };
+        one(&away(&[2, 4, 7]), MESH, Severity::Warn);
+        quiet(&away(&[2, 7]), MESH);
+        // A client that goes from one AP to the other and back loses its link each time.
+        let roam = check(10, |n, r| {
+            let peer = if (3..5).contains(&n) || n > 7 {
+                OTHER
+            } else {
+                PEER
+            };
+            r.links("sta", &[(peer, up(n, &[2, 4, 7]))]);
+        });
+        one(&roam, MESH, Severity::Warn);
+    }
+
+    #[test]
+    fn mesh_links_are_judged_one_by_one() {
+        // Six losses, but three for one peer only.
+        let report = check(10, |n, r| {
+            r.links(
+                "mesh",
+                &[(PEER, up(n, &[1, 3, 5])), (OTHER, up(n, &[2, 6]))],
+            );
+        });
+        one(&report, MESH, Severity::Warn);
+        assert!(of(&report, MESH)[0].summary().contains(PEER));
+        let one_each = check(10, |n, r| {
+            r.links("mesh", &[(PEER, up(n, &[1, 5])), (OTHER, up(n, &[2, 6]))]);
+        });
+        quiet(&one_each, MESH);
+        // A peer that stays in the list without a link. Sourced from rpcd.
+        let plink = |down: &'static [u64]| {
+            check(10, move |n, r| {
+                r.links("mesh", &[(PEER, 50_000 + n * 900)]);
+                let state = if down.contains(&n) {
+                    "HOLDING"
+                } else {
+                    "ESTAB"
+                };
+                let body = r.replies.get_mut(ASSOC).unwrap();
+                body["results"][0]["mesh plink"] = json!(state);
+            })
+        };
+        one(&plink(&[1, 3, 5]), MESH, Severity::Warn);
+        // Three reads in a row are one loss.
+        quiet(&plink(&[1, 2, 3]), MESH);
+    }
+
+    #[test]
+    fn link_losses_need_proof() {
+        // Only the last 24 hours count: 96 intervals.
+        let old = |first: u64| {
+            check(100, move |n, r| {
+                r.links("sta", &[(PEER, up(n, &[first, 50, 60]))]);
+            })
+        };
+        one(&old(3), MESH, Severity::Warn);
+        quiet(&old(2), MESH);
+        // A restart of this device ends its links.
+        let report = check(10, |n, r| {
+            let since = n % 3;
+            r.set(INFO, json!({"uptime": 10 + since * 900}));
+            r.links("sta", &[(PEER, 5 + since * 900)]);
+        });
+        quiet(&report, MESH);
+        // Without the time, a link that is there says nothing.
+        for time in [json!(null), json!(0), json!("9")] {
+            let report = check(10, |n, r| {
+                r.links("sta", &[(PEER, 50_000 + n * 900)]);
+                r.replies.get_mut(ASSOC).unwrap()["results"][0]["connected_time"] = time.clone();
+            });
+            indeterminate(&report, MESH, "how long the link is up");
+        }
+        // A list that was not read, and an interface that was an AP, are no loss.
+        let report = check(10, |n, r| {
+            r.links("sta", &[(PEER, 50_000 + n * 900)]);
+            if n % 4 == 1 {
+                r.fail(ASSOC);
+            }
+            if n % 4 == 3 {
+                r.links("ap", &[]);
+            }
+        });
+        assert!(of(&report, MESH).is_empty(), "{report:?}");
+        // Losses count also where the driver gives no noise.
+        let report = check(10, |n, r| {
+            r.links("sta", &[(PEER, up(n, &[2, 4, 7]))]);
+            r.replies.get_mut(ASSOC).unwrap()["results"][0]["noise"] = json!(0);
+        });
+        one(&report, MESH, Severity::Warn);
+        assert_eq!(unknown(&report, MESH).len(), 1);
     }
 
     #[test]

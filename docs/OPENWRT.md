@@ -748,8 +748,11 @@ newest 100 snapshots, which is 25 hours at one each 15 minutes. Limits:
 - Rule 30 counts link changes only on ports with a fixed name (`eth0`, `eth1`, `wan`, `lan1` to
   `lan4`). Ports behind a `swconfig` switch have no counters, so they are `INDET`. Bridge port
   state (STP) is not collected.
-- Rule 35 uses the signal-to-noise ratio only. It does not count link flaps yet, so it is `INDET`
-  where noise is not reported.
+- Rule 35 is `INDET` for the signal-to-noise ratio where noise is not reported. Link losses are
+  counted there too. They come from `connected_time` and the list of peers in each read, so more
+  losses between two reads count as one. The limit of three in 24 hours is uniscope's. Tested on
+  built data only, because no sampled device has a wireless uplink. The kernel can keep the entry
+  of a mesh peer while its link is down, and only `mesh plink` shows that (Sourced).
 - The mt7915 radios give almost the same number for `retries` and `failed` over an interval too
   (Measured). Rules 17, 18 and 23 stay at Info.
 - The 0.05% limit of `ap_health.radio_silent` comes from six healthy radios and two failures.

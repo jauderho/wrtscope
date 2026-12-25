@@ -482,14 +482,18 @@ Words used below:
 
 ## ap_health.mesh_backhaul_degraded
 
-- Looks at: signal minus noise of each peer of each client (`sta`) or mesh interface.
+- Looks at: signal minus noise of each peer of each client (`sta`) or mesh interface, and how
+  long each link is up.
 - Info: never.
-- Warn: the median of 6 or more reads is below 20 dB.
-- INDET: no peer, no noise or signal (some drivers report no noise), or fewer than 6 reads.
-- Causes: distance, walls, antennas, low power, noise from others.
+- Warn: the median of 6 or more reads is below 20 dB. Or the link ended in 3 or more intervals of
+  the last 24 hours. More losses in one interval count as one.
+- INDET: no peer, no noise or signal (some drivers report no noise), fewer than 6 reads, or no
+  link time. Losses are counted also without noise.
+- Causes: distance, walls, antennas, low power, noise from others. For losses also radar, a new
+  channel, or a restart at the other end.
 - Next: `wrtscope inspect clients`, `wrtscope inspect radios`, `wrtscope events`.
 - A person can: move the device, or use a cable.
-- Wrong if: later reads have a median of 20 dB or more.
+- Wrong if: later reads have a median of 20 dB or more, or the link stays up for a day.
 
 ## ap_health.memory_or_storage_low
 

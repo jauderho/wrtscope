@@ -44,6 +44,12 @@ const REPEATED_REBOOTS: usize = 2;
 const LISTED_REBOOTS: usize = 5;
 /// 90 minutes of reads, so that one moment of fading does not decide.
 const MESH_SAMPLES: usize = 6;
+/// A wireless uplink that ends this often in `LINK_WINDOW_MS` is not one restart or one new
+/// channel.
+const LINK_LOSSES: usize = 3;
+const LINK_WINDOW_MS: u64 = 86_400_000;
+/// How many losses the evidence lists.
+const LISTED_LOSSES: usize = 5;
 /// Rounding of the differences of two decimals must not move a boundary.
 const EPSILON: f64 = 1e-9;
 
@@ -500,15 +506,106 @@ fn reboot(report: &mut Report, track: &Track) {
     );
 }
 
-/// Client and mesh interfaces of one read.
-fn uplinks(shot: &Shot) -> Result<Vec<Option<IfName>>, String> {
+/// Client and mesh interfaces of one read, with their mode.
+fn uplinks(shot: &Shot) -> Result<Vec<(String, Option<IfName>)>, String> {
     Ok(radio::radios(shot.device)?
         .into_iter()
         .filter(|r| !r.disabled)
         .flat_map(|r| r.ifaces)
         .filter(|i| i.mode == "sta" || i.mode == "mesh")
-        .map(|i| i.ifname)
+        .map(|i| (i.mode, i.ifname))
         .collect())
+}
+
+/// The interface is an uplink in this read, so its list holds peers and not clients.
+fn is_uplink(shot: &Shot, ifname: &IfName) -> bool {
+    uplinks(shot).is_ok_and(|all| all.iter().any(|(_, i)| i.as_ref() == Some(ifname)))
+}
+
+/// The link to a peer ended between two reads. `None` when the replies do not say.
+fn link_lost(from: &Value, to: Option<&Value>, ms: u64) -> Option<bool> {
+    // A mesh peer stays in the list while its link is down.
+    let up = |row: &Value| {
+        row.get("mesh plink")
+            .and_then(Value::as_str)
+            .is_none_or(|state| state.is_empty() || state == "ESTAB")
+    };
+    let Some(to) = to.filter(|row| up(row)) else {
+        return up(from).then_some(true);
+    };
+    let known = |row: &Value| row.get("connected_time").and_then(Value::as_u64);
+    // 0 is also what a driver without this counter gives.
+    let known = known(from).is_some() && known(to).is_some_and(|time| time > 0);
+    (known && up(from)).then(|| !series::stayed(from, to, ms))
+}
+
+/// Links of an uplink interface that end again and again. A read shows only the newest link, so
+/// more losses between two reads count as one.
+fn link_losses(report: &mut Report, track: &Track, mode: &str, ifname: &IfName) {
+    let at = format!("{} {ifname}", track.name);
+    let source = Source::IwinfoAssoc(ifname.clone());
+    let start = track.shots.last().map_or(0, |s| s.at_ms);
+    let start = start.saturating_sub(LINK_WINDOW_MS);
+    let (mut read, mut peers) = (Vec::new(), false);
+    // By mesh peer. A client has one link, and its peer can change.
+    let mut losses: BTreeMap<Option<Mac>, Vec<Interval>> = BTreeMap::new();
+    for interval in track.intervals().filter(|i| i.from.at_ms >= start) {
+        let listed = |shot: &Shot| is_uplink(shot, ifname) && reply(shot.device, &source).is_ok();
+        if interval.rebooted || !listed(&interval.from) || !listed(&interval.to) {
+            continue;
+        }
+        let after = series::clients(interval.to.device, ifname);
+        let mut judged = false;
+        for (mac, from) in series::clients(interval.from.device, ifname) {
+            peers = true;
+            let Some(lost) = link_lost(from, after.get(&mac).copied(), interval.ms) else {
+                continue;
+            };
+            judged = true;
+            if lost {
+                let peer = (mode == "mesh").then_some(mac);
+                losses.entry(peer).or_default().push(interval);
+            }
+        }
+        if judged {
+            read.push(interval);
+        }
+    }
+    if read.is_empty() && peers {
+        report.unknown(
+            MESH,
+            format!("{at}: no two reads show how long the link is up"),
+        );
+    }
+    for (peer, lost) in losses {
+        if lost.len() < LINK_LOSSES {
+            continue;
+        }
+        let mut evidence = vec![format!(
+            "the link ended in {} of {} intervals; threshold: {LINK_LOSSES} in 24 hours",
+            lost.len(),
+            read.len()
+        )];
+        let skip = lost.len().saturating_sub(LISTED_LOSSES);
+        evidence.extend(lost.iter().skip(skip).map(|i| {
+            let (from, to) = (utc(i.from.at_ms), utc(i.to.at_ms));
+            format!("link lost between {from} and {to}")
+        }));
+        evidence.push("more losses in one interval count as one".to_string());
+        evidence.push(span(&read));
+        evidence.push(
+            "a weak signal, radar, a new channel or a restart at the other end can each cause this"
+                .to_string(),
+        );
+        let to = peer.map_or(String::new(), |mac| format!(" to {mac}"));
+        report.find(
+            MESH,
+            Severity::Warn,
+            format!("{at}: the wireless uplink{to} loses its link again and again"),
+            evidence,
+            "Later reads in which the link stays up for a day disprove a lasting fault.",
+        );
+    }
 }
 
 /// The SNR of each peer in one read. `None` when the driver gives no noise or signal.
@@ -544,7 +641,7 @@ fn mesh(report: &mut Report, track: &Track, limit: f64) {
             return;
         }
     };
-    for ifname in current {
+    for (mode, ifname) in current {
         let Some(ifname) = ifname else {
             report.unknown(
                 MESH,
@@ -552,12 +649,11 @@ fn mesh(report: &mut Report, track: &Track, limit: f64) {
             );
             continue;
         };
+        link_losses(report, track, &mode, &ifname);
         let mut samples: BTreeMap<Mac, Vec<(u64, f64)>> = BTreeMap::new();
         let mut rows = false;
         for shot in &track.shots {
-            let present =
-                uplinks(shot).is_ok_and(|all| all.iter().any(|i| i.as_ref() == Some(&ifname)));
-            if !present {
+            if !is_uplink(shot, &ifname) {
                 continue;
             }
             for (mac, snr) in peers(shot, &ifname) {
