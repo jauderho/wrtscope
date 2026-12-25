@@ -778,7 +778,9 @@ that follows the config, also with an undo and with a radio that does not come u
 the power, a radio that ignores the new value was tested too. For the channel: `apply` is
 killed in the window, someone applies without rollback, and the config was edited, also by a
 change that waits for its own confirmation. A network cut and a restart of rpcd were tested on a
-fake device only, and a power cut not at all. Still open:
+fake device only, and a power cut not at all. The width was also tested on 23.05.5, where netifd itself
+reloads the made-up radio: a change, an undo, a radio that does not come up, and one that ignores
+the new value. Still open:
 
 - **No real radio was changed.** How long each driver needs to be on air again is not known. This
   needs a test device (step 5 of [Phase 0](#phase-0-capture-real-devices)).
