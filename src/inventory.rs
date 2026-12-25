@@ -58,6 +58,8 @@ pub struct Inventory {
     pub timeout: Duration,
     /// Share of airtime used by others, in percent, that the owner calls a problem.
     pub airtime_limit: Option<f64>,
+    /// Retry index of a radio, in percent, that the owner calls a problem.
+    pub retry_limit: Option<f64>,
     pub devices: Vec<Device>,
 }
 
@@ -96,6 +98,7 @@ struct RawInventory {
 #[serde(deny_unknown_fields)]
 struct RawImprove {
     airtime_not_self_pct: Option<f64>,
+    radio_retry_pct: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -186,6 +189,10 @@ fn parse(text: &str) -> Result<Inventory, String> {
     if airtime_limit.is_some_and(|p| !(1.0..=100.0).contains(&p)) {
         return Err("airtime_not_self_pct must be 1 to 100".to_string());
     }
+    let retry_limit = raw.improve.radio_retry_pct;
+    if retry_limit.is_some_and(|p| !(1.0..=100.0).contains(&p)) {
+        return Err("radio_retry_pct must be 1 to 100".to_string());
+    }
     if raw.device.is_empty() {
         return Err("no [[device]] is listed".to_string());
     }
@@ -216,6 +223,7 @@ fn parse(text: &str) -> Result<Inventory, String> {
         data_dir,
         timeout: Duration::from_secs(timeout_s),
         airtime_limit,
+        retry_limit,
         devices,
     })
 }

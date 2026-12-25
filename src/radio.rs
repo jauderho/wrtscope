@@ -145,6 +145,19 @@ pub fn width(mode: &str) -> Option<u64> {
     }
 }
 
+/// Width in MHz of a global operating class, as `hostapd.get_status` reports it. `None` for a
+/// class that is not in this list.
+#[must_use]
+pub fn op_class_width(class: u64) -> Option<u64> {
+    match class {
+        81 | 82 | 115 | 118 | 121 | 124 | 125 => Some(20),
+        83 | 84 | 116 | 117 | 119 | 120 | 122 | 123 | 126 | 127 => Some(40),
+        128 => Some(80),
+        129 | 130 => Some(160),
+        _ => None,
+    }
+}
+
 /// The reply of a source, or why there is none. The text names the source.
 pub fn reply<'a>(device: &'a DeviceSnapshot, source: &Source) -> Result<&'a Value, Missing> {
     let name = source.name();

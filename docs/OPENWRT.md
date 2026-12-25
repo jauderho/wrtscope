@@ -7,8 +7,8 @@ changes that the evidence supports**. The first two parts are modelled on [unisc
 Status: **Phases [1](#phase-1-record) (record), [2](#phase-2-configuration) (configuration),
 [3](#phase-3-measurement) (measurement), [4](#phase-4-events) (events),
 [5](#phase-5-experiment-and-release) (experiment) and [7](#phase-7-optional-sources) (optional
-sources) are built, but there is no release yet. Of phase [6](#phase-6-improve) (improve), one
-action is built, and it was never used on a real device.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
+sources) are built, but there is no release yet. Of phase [6](#phase-6-improve) (improve), two
+actions are built, and they were never used on a real device.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
 [packages that fill the gaps](#packages-that-fill-the-gaps) are listed after it, then
 [how changes are made](#improving-the-network).
 
@@ -520,7 +520,7 @@ tests.
 | Action | Options | Answers rules | Extra precondition |
 |---|---|---|---|
 | Set a fixed channel | `wireless` `channel` | 1, 6, 12, 15 to 19 | Neighbor data for the target channel. Without it, no proposal. Never move a mesh or uplink radio |
-| Set channel width | `wireless` `htmode` | 3, 6, 15, 16, 19 | The radio supports it |
+| Set channel width, one step narrower | `wireless` `htmode` | 3, 6, 15, 16, 19 | A fixed channel, a scan, and enough free air for half the width |
 | Set transmit power | `wireless` `txpower` | 4, 5, 15, 21, 24 | Within `txpowerlist`. Clients near the edge keep enough signal |
 | Correct WLAN options | `legacy_rates`, `dtim_period`, `ieee80211k`, `ieee80211w` | 9 | No current client depends on the old value |
 | Adjust association limits | `rssi_reject_assoc_rssi`, `rssi_ignore_probe_request` | 7 | Client signal history covers a week |
@@ -545,7 +545,7 @@ out or weaken security.
   connection. `apply --at`, to set a quiet time, is planned.
 - **`INDET` never leads to a change.** Neither does a threshold that is still graded Assumed.
   So `propose` stays silent until the owner sets a limit of their own under `[improve]` in the
-  config. That makes it a decision of the owner, and not a guess of wrtscope.
+  config, one for each action. That makes it a decision of the owner, and not a guess of wrtscope.
 - **A setting that only looks wrong is not enough.** Many config findings are Info, such as
   an `auto` channel. They support a change only together with a measured problem, such as
   high airtime, retries or weak signal.
@@ -755,7 +755,8 @@ snapshots of a real access point (Measured).
 
 ### Phase 6: improve
 
-**One action is built: a fixed channel.** The other actions of the catalog are plans. It was
+**Two actions are built: a fixed channel, and a narrower channel.** The other actions of the
+catalog are plans. The first was
 tested with the real rpcd and uhttpd of OpenWrt 25.12.7 in a container, with a made-up radio
 that follows the config. The failures tested there: the radio does not come up, `apply` is
 killed in the window, someone applies without rollback, and the config was edited, also by a
@@ -766,14 +767,34 @@ fake device only, and a power cut not at all. Still open:
   needs a test device (step 5 of [Phase 0](#phase-0-capture-real-devices)).
 - `propose` needs a scan of the last 24 hours, from `collect --neighbors`. A scan sees other
   networks as the access point hears them, not as clients do.
-- It proposes only channels without radar checks. At 160 MHz, and at 6 GHz, there are none.
+- For a channel, it proposes only those without radar checks. At 160 MHz, and at 6 GHz, there are none.
 - It trusts the `restricted` mark of `iwinfo.freqlist`. Some access points gave marks and flags
   there that make no sense (Measured), so a good channel can be left out.
-- The numbers behind it are Assumed: 12 intervals of evidence, and 10 points as harm to another
+- The numbers behind the channel are Assumed: 12 intervals of evidence, and 10 points as harm to another
   radio. The -82 dBm for a network that counts is the preamble detection level of 802.11.
-- After a change, the main prediction and one for each of our other radios on the band are graded
-  after 24 hours. `grade` shows the result. The undo is a decision of a person.
+- After a change of the channel, the main prediction and one for each of our other radios on the
+  band are graded after 24 hours. `grade` shows the result. The undo is a decision of a person.
 - `apply` checks the other devices too, so it needs the read-only password of all of them.
+
+**The narrower channel** was tested on a fake device and on recorded data of real access points
+only, not with the real rpcd. How it works:
+
+- It needs `radio_retry_pct` under `[improve]`. A better channel comes first, because it costs no
+  speed. So there is at most one proposal for a radio.
+- The proof is the retry index, and not the airtime of others. `ath9k` counts busy time on the
+  primary 20 MHz only (Sourced: `AR_RCCNT` in `ath/hw.c`), so that number cannot show the effect.
+  The unit of the index differs by driver, so one limit does not fit all radios.
+- A scan must show a transmitter that is only in the part that is dropped. This does not prove
+  that it causes the retries. Clients that are far away cause them too, and the grade decides.
+- Half the width can need twice the time for our own traffic. When the radio would then be busy for
+  70% or more of the time in its worst hours, there is no proposal. The same limit is a second
+  prediction. The 70% is not calibrated.
+- The channel must be fixed. With `auto`, the radio could move at the same time.
+- The health check takes the width from `op_class` of hostapd. It was right on real access points
+  at 20 and 80 MHz (Measured). When it is missing, the change does not start.
+- After an undo, a smaller width on air than in the config is right too, because hostapd uses 20 MHz
+  at 2.4 GHz when neighbors are near.
+- It never proposes a wider channel, and nothing at 6 GHz.
 
 `propose`, `apply`, `undo`, the write login and the action catalog. Start with one action, the
 fixed channel, and add the others one by one.
@@ -845,7 +866,7 @@ Measured on a made-up site with 12 APs, 1800 clients and 100 snapshots: `check` 
 
 - The memory grows with clients times snapshots. `series` and `predict` read up to 1000 snapshots,
   so a site with thousands of clients needs more memory than a small computer has.
-- `propose` never selects a channel that needs radar checks, a smaller width or 6 GHz. In a full
+- `propose` never selects a channel that needs radar checks or 6 GHz. In a full
   building these can be the only good answers, and a person must choose them.
 - 70% busy time and 5 clients are not calibrated on real dense sites. The limits of the uneven
   load, the wide channel and the memory trend are not calibrated either.

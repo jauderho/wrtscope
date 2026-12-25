@@ -542,7 +542,7 @@ the record only. Exit `1` when there is a proposal.
 ```console
 $ wrtscope propose
 no proposal
-site: no limit is set. The limits of `check` are not calibrated, so they do not lead to a change. Set airtime_not_self_pct under [improve] in the config
+site: no limit is set. The limits of `check` are not calibrated, so they do not lead to a change. Set airtime_not_self_pct or radio_retry_pct under [improve] in the config
 ```
 
 ## apply

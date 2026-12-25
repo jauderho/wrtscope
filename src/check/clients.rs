@@ -51,7 +51,7 @@ pub(super) const AIR_INTERVALS: usize = 6;
 /// Other users hold this much of the air: our own clients notice it.
 pub(super) const NOT_SELF_PERCENT: f64 = 40.0;
 /// Not calibrated. At this level the waiting time of each frame grows fast.
-pub(super) const BUSY_PERCENT: f64 = 70.0;
+pub(crate) const BUSY_PERCENT: f64 = 70.0;
 /// Up to this number, each affected client of a device has its own finding. Above it, the
 /// device has one finding that names this many.
 const NAMED_CLIENTS: usize = 5;

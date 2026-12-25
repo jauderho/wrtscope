@@ -60,6 +60,7 @@ site = "home"
 
 # [improve]
 # airtime_not_self_pct = 40 # share of airtime used by others that you call a problem, 1 to 100
+# radio_retry_pct = 30     # retries of a radio that you call a problem, 1 to 100. The scale differs between drivers
 "#;
 
 const LOGIN_STEPS: &str = r"Add to /etc/config/rpcd (there is no write list):

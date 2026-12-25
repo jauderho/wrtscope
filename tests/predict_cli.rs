@@ -660,12 +660,13 @@ mod t {
             device: "ap-one".to_string(),
             mac: Mac::parse(ID).expect("mac"),
             radio: RadioName::parse("radio0").expect("name"),
-            from: Channel::Fixed(36),
-            to: Channel::Fixed(149),
+            from: Channel::Fixed(36).into(),
+            to: Channel::Fixed(149).into(),
             approved: String::new(),
             evidence: Vec::new(),
             prediction: Some(main.id),
             undoes: None,
+            timer_s: None,
         };
         let text = "the change is ROLLED BACK (c-1@1), so the result says nothing about it";
         for (state, count) in [(apply::State::Kept, 0), (apply::State::RolledBack, 2)] {

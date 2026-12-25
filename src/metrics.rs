@@ -94,7 +94,11 @@ pub struct Point {
 pub type Values = BTreeMap<String, Vec<Point>>;
 
 /// The values of one interval by subject.
-fn of_interval(metric: Metric, device: &str, interval: &Interval) -> Vec<(String, Option<f64>)> {
+pub(crate) fn of_interval(
+    metric: Metric,
+    device: &str,
+    interval: &Interval,
+) -> Vec<(String, Option<f64>)> {
     let retries = |key: fn(&ClientDelta) -> String, packets: u64| {
         let mut groups: BTreeMap<String, Vec<ClientDelta>> = BTreeMap::new();
         for delta in client_deltas(interval) {

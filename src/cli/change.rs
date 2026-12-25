@@ -6,7 +6,7 @@ use std::io::{BufRead, IsTerminal as _};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use wrtscope::action::WriteCall;
+use wrtscope::action::{Channel, Setting, WriteCall};
 use wrtscope::apply::{
     self, CHANGE_SCHEMA, Change, Clock, End, Order, State, blocked, current, resolved,
 };
@@ -15,12 +15,15 @@ use wrtscope::fingerprint::Fingerprinter;
 use wrtscope::inventory::{Device, Inventory};
 use wrtscope::ledger::{Claim, Entry, LEDGER_SCHEMA, Prediction};
 use wrtscope::metrics::{Metric, Stat};
-use wrtscope::propose::{GRADE_HOURS, Outcome, Proposal, address, propose};
+use wrtscope::propose::{GRADE_HOURS, Limits, Outcome, Proposal, address, propose};
+use wrtscope::radio::reply;
 use wrtscope::record::Snapshot;
+use wrtscope::registry::{Source, UciPackage};
 use wrtscope::store::Store;
 use wrtscope::terminal::sanitize;
 use wrtscope::transport::{DeviceAccess, Session, WriteSession};
 use wrtscope::types::{now_unix_millis, utc};
+use wrtscope::uci;
 
 use super::collect::key_path;
 use super::series::load_one;
@@ -61,7 +64,11 @@ fn load(ctx: &Ctx) -> Result<Data> {
     if list.last().map(|r| r.taken_ms) != snapshots.last().map(|s| s.taken_ms) {
         bail!("the newest snapshot cannot be read: run collect first");
     }
-    let outcome = propose(&snapshots, inventory.airtime_limit);
+    let limits = Limits {
+        airtime: inventory.airtime_limit,
+        retry: inventory.retry_limit,
+    };
+    let outcome = propose(&snapshots, limits);
     Ok(Data {
         inventory,
         store,
@@ -81,13 +88,19 @@ fn describe(p: &Proposal) -> String {
         line(format!("  {text}"));
     }
     line(format!(
-        "  expected: median airtime.not_self of {} below {:.1}% in the next {GRADE_HOURS} hours",
+        "  expected: median {} of {} below {:.1}% in the next {GRADE_HOURS} hours",
+        p.metric.name(),
         p.subject(),
         p.below
     ));
-    for (subject, limit) in &p.guards {
+    for guard in &p.guards {
+        let what = match guard.metric {
+            Metric::AirtimeNotSelf => guard.subject.clone(),
+            other => format!("{} of {}", other.name(), guard.subject),
+        };
         line(format!(
-            "  must not get worse: {subject} stays below {limit:.1}%"
+            "  must not get worse: {what} stays below {:.1}%",
+            guard.below
         ));
     }
     let clients: Vec<&str> = p.clients.iter().map(|m| m.as_str()).collect();
@@ -164,15 +177,24 @@ fn typed(id: &str, mut input: impl BufRead) -> Result<()> {
     Ok(())
 }
 
-fn dryrun(out: &mut String, text: &str, order: &Order) -> Result<()> {
+/// The timer that `apply::run` will use, when the newest snapshot has the config.
+fn known_timer(data: &Data, p: &Proposal) -> Option<u32> {
+    let devices = &data.snapshots.last()?.devices;
+    let device = devices.iter().find(|d| d.name == p.device)?;
+    let body = reply(device, &Source::Uci(UciPackage::Wireless)).ok()?;
+    Some(apply::timer_s(&uci::sections(body)?, &p.radio, &p.to))
+}
+
+/// Without the config of the device, `timer` is `None` and the slowest timer is shown.
+fn dryrun(out: &mut String, text: &str, order: &Order, timer: Option<u32>) -> Result<()> {
     out.push_str(text);
     let calls = [
-        WriteCall::SetChannel {
+        WriteCall::Set {
             radio: order.radio.clone(),
-            channel: order.to,
+            value: order.to,
         },
         WriteCall::Apply {
-            timeout_s: apply::timeout_s(order.to),
+            timeout_s: timer.unwrap_or_else(|| apply::timeout_s(Channel::Auto, 160)),
         },
         WriteCall::Confirm,
     ];
@@ -217,8 +239,11 @@ fn predictions(p: &Proposal, now_ms: u64, anchor_ms: u64) -> Result<Vec<Entry>> 
         recorded_ms: now_ms,
         anchor_ms,
         deadline_ms: now_ms.saturating_add(GRADE_HOURS * HOUR_MS),
-        hypothesis: format!("channel {} has less airtime of others", p.to),
-        metric: Metric::AirtimeNotSelf,
+        hypothesis: match p.to {
+            Setting::Channel(_) => format!("channel {} has less airtime of others", p.to),
+            Setting::Width(_) => format!("htmode {} has fewer retries", p.to),
+        },
+        metric: p.metric,
         subject: p.subject(),
         stat: Stat::Median,
         above: None,
@@ -240,11 +265,17 @@ fn predictions(p: &Proposal, now_ms: u64, anchor_ms: u64) -> Result<Vec<Entry>> 
         .entry()
         .context("cannot encode the prediction")?;
     let mut out = vec![main];
-    for (subject, limit) in &p.guards {
+    for guard in &p.guards {
+        let harm = if guard.subject == p.subject() {
+            "fill"
+        } else {
+            "harm"
+        };
         let guard = Prediction {
-            hypothesis: format!("the change does not harm {subject}"),
-            subject: subject.clone(),
-            below: Some(*limit),
+            hypothesis: format!("the change does not {harm} {}", guard.subject),
+            metric: guard.metric,
+            subject: guard.subject.clone(),
+            below: Some(guard.below),
             claims: Vec::new(),
             control_of: Some(out.first().map(|e| e.id.clone()).unwrap_or_default()),
             baseline: None,
@@ -307,8 +338,9 @@ fn execute(
         &secrets,
         order,
         &mut || others(&accesses),
-        &mut || {
+        &mut |timer_s| {
             begun = true;
+            change.timer_s = Some(timer_s);
             start(&change)
         },
     );
@@ -355,7 +387,7 @@ fn line(change: &Change) -> String {
         change.state.label(),
         change.id,
         change.device,
-        address(&change.radio),
+        address(&change.radio, &change.to),
         change.from,
         change.to,
         utc(change.at_ms),
@@ -445,7 +477,7 @@ pub(super) fn apply_command(
     let anchor_ms = data.snapshots.last().map_or(0, |s| s.taken_ms);
     predictions(proposal, now_ms, anchor_ms)?;
     if dry {
-        dryrun(out, &text, &order)?;
+        dryrun(out, &text, &order, known_timer(&data, proposal))?;
         return Ok(CLEAN);
     }
     let approved = approval(&text, id, approve)?;
@@ -467,6 +499,7 @@ pub(super) fn apply_command(
         evidence: proposal.evidence.clone(),
         prediction: entries.first().map(|e| e.id.clone()),
         undoes: None,
+        timer_s: None,
     };
     let done = execute(&data, &order, change, &entries, &waiting)?;
     finish(out, &done)
@@ -503,12 +536,12 @@ pub(super) fn undo_command(
         "undo {id} on {}\n  {}: {} -> {}\n  the clients of this radio lose the connection for \
          some seconds\n",
         old.device,
-        address(&old.radio),
+        address(&old.radio, &order.to),
         order.from,
         order.to
     );
     if dry {
-        dryrun(out, &text, &order)?;
+        dryrun(out, &text, &order, None)?;
         return Ok(CLEAN);
     }
     let approved = approval(&text, id, approve)?;
@@ -524,6 +557,7 @@ pub(super) fn undo_command(
         evidence: Vec::new(),
         prediction: None,
         undoes: Some(id.to_string()),
+        timer_s: None,
         ..old
     };
     let data = Data {
@@ -611,6 +645,32 @@ pub(super) fn changes_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_width_is_predicted_by_retries_and_guarded_by_busy_time() -> Result<()> {
+        let p: Proposal = serde_json::from_value(serde_json::json!({
+            "id": "c-1", "device": "ap-one", "mac": "02:00:00:00:00:aa", "radio": "radio0",
+            "from": "HE80", "to": "HE40", "config": "0", "evidence": [], "clients": [],
+            "metric": "radio.retry_index", "below": 30.0,
+            "baseline": {"samples": 12, "p10": 40.0, "median": 40.0, "p90": 40.0},
+            "guards": [{"metric": "airtime.busy", "subject": "ap-one/radio0", "below": 70.0}],
+        }))?;
+        let entries = predictions(&p, 2, 1)?;
+        let [main, guard] = &entries[..] else {
+            bail!("{} predictions", entries.len());
+        };
+        assert_eq!(main.prediction.metric, Metric::RadioRetry);
+        assert_eq!(main.prediction.hypothesis, "htmode HE40 has fewer retries");
+        assert_eq!(main.prediction.claims[0].address, "wireless.radio0.htmode");
+        assert_eq!(guard.prediction.metric, Metric::AirtimeBusy);
+        assert_eq!(
+            guard.prediction.hypothesis,
+            "the change does not fill ap-one/radio0"
+        );
+        assert_eq!(guard.prediction.below, Some(70.0));
+        assert_eq!(guard.prediction.control_of.as_ref(), Some(&main.id));
+        Ok(())
+    }
 
     #[test]
     fn only_the_id_is_an_approval() {

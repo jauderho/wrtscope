@@ -3,6 +3,7 @@
 mod applied;
 mod capacity;
 mod clients;
+pub(crate) use clients::BUSY_PERCENT;
 mod compare;
 mod coverage;
 mod events;

@@ -2,6 +2,10 @@
 //!
 //! A proposal needs a measured problem, a limit that the owner set, and a scan that shows a
 //! better place. Everything else is a reason for no proposal.
+//!
+//! The channel comes first, because it costs no speed. A narrower width is judged by the retries
+//! of the radio: some drivers count the airtime of others only on the primary 20 MHz, so that
+//! number cannot show what a narrower channel gains.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -9,16 +13,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::action::{Channel, RadioName, channel_of};
+use crate::action::{Channel, HtMode, RadioName, Setting, channel_of};
+use crate::check::BUSY_PERCENT;
 use crate::ledger::Baseline;
-use crate::metrics::Point;
+use crate::metrics::{Metric, Point, Stat, of_interval};
 use crate::neighbors::{
-    HEARD_DBM, Hearing, hearing, meets, neighbor, own_bssids, scan, transmitters,
+    HEARD_DBM, Hearing, Transmitter, hearing, meets, neighbor, own_bssids, scan, transmitters,
 };
 use crate::radio::{Band, Radio, radios, reply};
 use crate::record::{DeviceSnapshot, Snapshot};
 use crate::registry::{Source, UciPackage};
-use crate::series::{Track, airtime, client_points, tracks};
+use crate::series::{Airtime, Interval, Track, airtime, client_points, percent, tracks};
 use crate::types::{IfName, Mac, utc};
 use crate::uci::{self, Section};
 
@@ -75,14 +80,14 @@ pub fn config_hash(sections: &[Section]) -> String {
     hex(json!(all).to_string().as_bytes())
 }
 
-/// The hash after the channel of `radio` is set to `channel`, and nothing else is changed.
+/// The hash after one option of `radio` is set to `value`, and nothing else is changed.
 #[must_use]
-pub fn config_hash_with(sections: &[Section], radio: &RadioName, channel: Channel) -> String {
+pub fn config_hash_with(sections: &[Section], radio: &RadioName, value: &Setting) -> String {
     let mut all = sections.to_vec();
     for section in &mut all {
         if section.kind == "wifi-device" && section.key == radio.as_str() {
-            let value = json!(channel.to_string());
-            section.options.insert("channel".to_string(), value);
+            let text = json!(value.to_string());
+            section.options.insert(value.option().to_string(), text);
         }
     }
     config_hash(&all)
@@ -102,25 +107,35 @@ pub struct Proposal {
     pub device: String,
     pub mac: Mac,
     pub radio: RadioName,
-    pub from: Channel,
-    pub to: Channel,
+    pub from: Setting,
+    pub to: Setting,
     /// `config_hash` before the change.
     pub config: String,
     pub evidence: Vec<String>,
     /// Clients that lose their connection for some seconds.
     pub clients: Vec<Mac>,
-    /// The median of `airtime.not_self` must fall below this in `GRADE_HOURS`.
+    /// What shows the effect.
+    pub metric: Metric,
+    /// The median of `metric` must fall below this in `GRADE_HOURS`.
     pub below: f64,
     pub baseline: Baseline,
-    /// Our other radios on the band, and the median that they must stay below.
-    pub guards: Vec<(String, f64)>,
+    /// What must not get worse.
+    pub guards: Vec<Guard>,
+}
+
+/// The median of `metric` of `subject` must stay below `below`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Guard {
+    pub metric: Metric,
+    pub subject: String,
+    pub below: f64,
 }
 
 impl Proposal {
     /// `package.section.option`, as `diff` shows it.
     #[must_use]
     pub fn address(&self) -> String {
-        address(&self.radio)
+        address(&self.radio, &self.to)
     }
 
     #[must_use]
@@ -130,11 +145,11 @@ impl Proposal {
 }
 
 #[must_use]
-pub fn address(radio: &RadioName) -> String {
-    format!("wireless.{}.channel", radio.as_str())
+pub fn address(radio: &RadioName, setting: &Setting) -> String {
+    format!("wireless.{}.{}", radio.as_str(), setting.option())
 }
 
-fn id(mac: &Mac, radio: &RadioName, from: Channel, to: Channel, config: &str) -> String {
+fn id(mac: &Mac, radio: &RadioName, from: Setting, to: Setting, config: &str) -> String {
     let text = json!([mac.as_str(), radio.as_str(), from, to, config]).to_string();
     format!("c-{}", hex(text.as_bytes()))
 }
@@ -158,31 +173,33 @@ struct Measured {
     upper_bound: bool,
 }
 
-fn measured(track: &Track, radio: &Radio) -> Measured {
+/// The airtime of `radio` in one interval, when it was on the present channel and width.
+fn present_air(interval: &Interval, radio: &Radio) -> Option<Airtime> {
     let on_channel = |mhz: u64| {
         let spans = &radio.operating.spans;
         spans.iter().any(|(low, high)| (*low..*high).contains(&mhz))
     };
+    airtime(interval).into_iter().find(|air| {
+        air.radio == radio.name && air.width == radio.operating.width && on_channel(air.frequency)
+    })
+}
+
+fn measured(track: &Track, radio: &Radio) -> Measured {
     let mut out = Measured {
         points: Vec::new(),
         upper_bound: false,
     };
     for interval in track.intervals() {
-        for air in airtime(&interval) {
-            if air.radio != radio.name
-                || air.width != radio.operating.width
-                || !on_channel(air.frequency)
-            {
-                continue;
-            }
-            if let Some(value) = air.not_self_percent() {
-                out.upper_bound |= air.own_rx.is_none();
-                out.points.push(Point {
-                    from_ms: interval.from.at_ms,
-                    at_ms: interval.to.at_ms,
-                    value,
-                });
-            }
+        let Some(air) = present_air(&interval, radio) else {
+            continue;
+        };
+        if let Some(value) = air.not_self_percent() {
+            out.upper_bound |= air.own_rx.is_none();
+            out.points.push(Point {
+                from_ms: interval.from.at_ms,
+                at_ms: interval.to.at_ms,
+                value,
+            });
         }
     }
     out
@@ -260,10 +277,20 @@ struct Input<'a> {
     tracks: Vec<Track<'a>>,
     /// BSSIDs of our own interfaces.
     own: HashSet<Mac>,
-    limit: f64,
 }
 
-fn one(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Proposal, String> {
+/// What each attempt needs to know about a radio.
+struct Basis {
+    band: Band,
+    width: u64,
+    /// The present frequency range.
+    used: Span,
+    mac: Mac,
+    name: RadioName,
+    sections: Vec<Section>,
+}
+
+fn basis(device: &DeviceSnapshot, radio: &Radio) -> Result<Basis, String> {
     let say = |text: &str| Err(text.to_string());
     if radio.follows_another() {
         return say("a client or mesh interface sets the channel of this radio");
@@ -284,42 +311,50 @@ fn one(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Proposal
         .ok()
         .and_then(uci::sections)
         .ok_or("uci.wireless is not known")?;
-    let from = channel_of(&sections, &name).ok_or("the channel option is not set")?;
+    Ok(Basis {
+        band,
+        width,
+        used: *used,
+        mac,
+        name,
+        sections,
+    })
+}
+
+/// The reads of the device, when the radio does what the config says about its width.
+fn track_of<'a>(
+    input: &'a Input,
+    device: &DeviceSnapshot,
+    radio: &Radio,
+    width: u64,
+) -> Result<&'a Track<'a>, String> {
     let configured = radio.option("htmode").and_then(|m| crate::radio::width(&m));
     if configured != Some(width) {
-        return say("the width in the config is not the width on air");
+        return Err("the width in the config is not the width on air".to_string());
     }
-
-    let track = input
+    input
         .tracks
         .iter()
         .find(|t| t.name == device.name)
-        .ok_or("no measurement is recorded")?;
-    let air = measured(track, radio);
-    let baseline = Baseline::of(&air.points)
-        .filter(|b| b.samples >= MIN_INTERVALS)
-        .ok_or_else(|| {
-            format!(
-                "{} intervals on this channel are recorded, {MIN_INTERVALS} are needed",
-                air.points.len()
-            )
-        })?;
-    if baseline.median < input.limit {
-        return Err(format!(
-            "no measured problem: others use {:.1}% of the airtime, the limit is {:.1}%",
-            baseline.median, input.limit
-        ));
-    }
-    if air.upper_bound {
-        return say("the airtime of others is only an upper bound, so it can be our own traffic");
-    }
+        .ok_or_else(|| "no measurement is recorded".to_string())
+}
 
+/// The newest scan of the radio.
+struct Scan {
+    at_ms: u64,
+    names: Vec<IfName>,
+    /// Transmitters of others that are loud enough to count.
+    heard: Vec<Transmitter>,
+}
+
+fn scanned(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Scan, String> {
+    let say = |text: &str| Err(text.to_string());
     let names: Vec<IfName> = radio
         .ifaces
         .iter()
         .filter_map(|i| i.ifname.clone())
         .collect();
-    let (scanned_ms, rows) = scan(input.snapshots, device, &names)
+    let (at_ms, rows) = scan(input.snapshots, device, &names)
         .filter(|(at, _)| input.newest.taken_ms.saturating_sub(*at) <= MAX_SCAN_AGE_MS)
         .ok_or("no scan of the last 24 hours at this place is recorded: ask the owner, then run `wrtscope collect --neighbors`")?;
     let mut heard = transmitters(
@@ -337,40 +372,124 @@ fn one(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Proposal
             "the scan shows no other network, so another channel is not known to be better",
         );
     }
+    Ok(Scan {
+        at_ms,
+        names,
+        heard,
+    })
+}
+
+fn load(own: &[Own], heard: &[Transmitter], place: Span) -> Load {
+    let (apart, near): (Vec<&Own>, Vec<&Own>) = own
+        .iter()
+        .filter(|o| meets(o.span, place))
+        .partition(|o| o.apart);
+    let others: Vec<i64> = heard
+        .iter()
+        .filter(|t| meets(t.span, place))
+        .map(|t| t.signal)
+        .collect();
+    Load {
+        ours: near.len(),
+        apart: apart.into_iter().map(|o| o.subject.clone()).collect(),
+        others: others.len(),
+        strongest: others.into_iter().max(),
+    }
+}
+
+fn loud(level: Option<i64>) -> String {
+    level.map_or_else(String::new, |l| format!(", the strongest at {l} dBm"))
+}
+
+/// What is on a range of frequencies, for the evidence.
+fn on_range(at: &str, found: &Load) -> String {
+    format!(
+        "{at}: {} transmitters of others{} and {} of our radios",
+        found.others,
+        loud(found.strongest),
+        found.ours
+    )
+}
+
+fn scan_line(at_ms: u64) -> String {
+    format!(
+        "scan of {}, networks at {HEARD_DBM} dBm or more, as this AP hears them",
+        utc(at_ms)
+    )
+}
+
+/// Clients of the radio at the newest read.
+fn clients_of(track: &Track, radio: &Radio) -> Vec<Mac> {
+    track
+        .shots
+        .last()
+        .map(client_points)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.radio == radio.name)
+        .map(|c| c.mac)
+        .collect()
+}
+
+fn channel_proposal(
+    input: &Input,
+    device: &DeviceSnapshot,
+    radio: &Radio,
+    limit: f64,
+) -> Result<Proposal, String> {
+    let say = |text: &str| Err(text.to_string());
+    let Basis {
+        band,
+        width,
+        used,
+        mac,
+        name,
+        sections,
+    } = basis(device, radio)?;
+    let from = channel_of(&sections, &name).ok_or("the channel option is not set")?;
+    let from = Setting::from(from);
+    let track = track_of(input, device, radio, width)?;
+    let air = measured(track, radio);
+    let baseline = Baseline::of(&air.points)
+        .filter(|b| b.samples >= MIN_INTERVALS)
+        .ok_or_else(|| {
+            format!(
+                "{} intervals on this channel are recorded, {MIN_INTERVALS} are needed",
+                air.points.len()
+            )
+        })?;
+    if baseline.median < limit {
+        return Err(format!(
+            "no measured problem: others use {:.1}% of the airtime, the limit is {:.1}%",
+            baseline.median, limit
+        ));
+    }
+    if air.upper_bound {
+        return say("the airtime of others is only an upper bound, so it can be our own traffic");
+    }
+
+    let Scan {
+        at_ms,
+        names,
+        heard,
+    } = scanned(input, device, radio)?;
     let permitted = names
         .iter()
         .find_map(|n| permitted(device, n))
         .ok_or("the list of permitted channels is not known")?;
     let own = own_radios(input, device, radio)?;
 
-    let load = |place: (u64, u64)| {
-        let (apart, near): (Vec<&Own>, Vec<&Own>) = own
-            .iter()
-            .filter(|o| meets(o.span, place))
-            .partition(|o| o.apart);
-        let others: Vec<i64> = heard
-            .iter()
-            .filter(|t| meets(t.span, place))
-            .map(|t| t.signal)
-            .collect();
-        Load {
-            ours: near.len(),
-            apart: apart.into_iter().map(|o| o.subject.clone()).collect(),
-            others: others.len(),
-            strongest: others.into_iter().max(),
-        }
-    };
-    let present = load(*used);
+    let present = load(&own, &heard, used);
     let best = candidates(band, width)
         .iter()
         .filter_map(|channel| Some((*channel, span(band, *channel, width)?)))
-        .filter(|(_, place)| !meets(*place, *used))
+        .filter(|(_, place)| !meets(*place, used))
         .filter(|(_, place)| {
             // Each 20 MHz part must be permitted.
             let mut parts = (place.0 + 10..place.1).step_by(20);
             parts.all(|mhz| permitted.contains(&mhz))
         })
-        .map(|(channel, place)| (channel, load(place)))
+        .map(|(channel, place)| (channel, load(&own, &heard, place)))
         .filter(|(_, l)| l.ours == 0 && l.others < present.ours + present.others)
         // A channel with none of our radios comes first.
         .min_by_key(|(channel, l)| {
@@ -384,22 +503,14 @@ fn one(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Proposal
         );
     };
 
-    let to = Channel::Fixed(channel);
-    let loud = |level: Option<i64>| {
-        level.map_or_else(String::new, |l| format!(", the strongest at {l} dBm"))
-    };
+    let to = Setting::from(Channel::Fixed(channel));
     let evidence = vec![
         format!(
             "others use {:.1}% of the airtime (median of {} intervals, p10 {:.1}%, p90 {:.1}%), \
              your limit is {:.1}%",
-            baseline.median, baseline.samples, baseline.p10, baseline.p90, input.limit
+            baseline.median, baseline.samples, baseline.p10, baseline.p90, limit
         ),
-        format!(
-            "on the present channel: {} transmitters of others{} and {} of our radios",
-            present.others,
-            loud(present.strongest),
-            present.ours
-        ),
+        on_range("on the present channel", &present),
         format!(
             "on channel {channel}: {} transmitters of others{} and {}",
             found.others,
@@ -414,20 +525,8 @@ fn one(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Proposal
                 )
             }
         ),
-        format!(
-            "scan of {}, networks at {HEARD_DBM} dBm or more, as this AP hears them",
-            utc(scanned_ms)
-        ),
+        scan_line(at_ms),
     ];
-    let clients = track
-        .shots
-        .last()
-        .map(client_points)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|c| c.radio == radio.name)
-        .map(|c| c.mac)
-        .collect();
     let mut guards = Vec::new();
     for other in &input.tracks {
         let Some(Ok(radios)) = input.all.get(other.name) else {
@@ -437,11 +536,12 @@ fn one(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Proposal
             let same = other.name == device.name && r.name == radio.name;
             let found = measured(other, r);
             if let Some(b) = Baseline::of(&found.points).filter(|_| !same && !found.upper_bound) {
-                guards.push((
-                    format!("{}/{}", other.name, r.name),
+                guards.push(Guard {
+                    metric: Metric::AirtimeNotSelf,
+                    subject: format!("{}/{}", other.name, r.name),
                     // Worse than all but its worst hours now.
-                    (b.p90 + GUARD_POINTS).max(input.limit),
-                ));
+                    below: (b.p90 + GUARD_POINTS).max(limit),
+                });
             }
         }
     }
@@ -455,23 +555,190 @@ fn one(input: &Input, device: &DeviceSnapshot, radio: &Radio) -> Result<Proposal
         to,
         config,
         evidence,
-        clients,
+        clients: clients_of(track, radio),
+        metric: Metric::AirtimeNotSelf,
         // Better than nine of ten intervals before, and no longer a problem.
-        below: baseline.p10.min(input.limit).max(MIN_BOUND),
+        below: baseline.p10.min(limit).max(MIN_BOUND),
         baseline,
         guards,
     })
 }
 
-/// Below this no share of airtime can be expected.
+/// The retry index of the radio on the present channel, one value for each interval. The second
+/// list says how busy the radio would be at half the width in each of them: our own traffic then
+/// needs up to twice the time. `None` when the airtime of our clients is not known.
+fn retries(track: &Track, radio: &Radio) -> (Vec<Point>, Vec<Option<f64>>) {
+    let subject = format!("{}/{}", track.name, radio.name);
+    let (mut points, mut need) = (Vec::new(), Vec::new());
+    for interval in track.intervals() {
+        let Some(air) = present_air(&interval, radio) else {
+            continue;
+        };
+        // The same function as for the grade, so that both are the same number.
+        let found = of_interval(Metric::RadioRetry, track.name, &interval);
+        let Some(value) = found
+            .into_iter()
+            .find_map(|(s, v)| v.filter(|_| s == subject))
+        else {
+            continue;
+        };
+        points.push(Point {
+            from_ms: interval.from.at_ms,
+            at_ms: interval.to.at_ms,
+            value,
+        });
+        need.push(air.own_rx.and_then(|rx| {
+            let own = percent(air.tx.saturating_add(rx), air.active)?;
+            Some(air.busy_percent()? + own)
+        }));
+    }
+    (points, need)
+}
+
+fn width_proposal(
+    input: &Input,
+    device: &DeviceSnapshot,
+    radio: &Radio,
+    limit: f64,
+) -> Result<Proposal, String> {
+    let say = |text: &str| Err(text.to_string());
+    let Basis {
+        band,
+        width,
+        used,
+        mac,
+        name,
+        sections,
+    } = basis(device, radio)?;
+    let track = track_of(input, device, radio, width)?;
+    if band == Band::G6 {
+        return say("6 GHz is not supported");
+    }
+    let Some(Channel::Fixed(channel)) = channel_of(&sections, &name) else {
+        return say("the channel is automatic, so the radio could move at the same time");
+    };
+    if radio.operating.channel != Some(u64::from(channel)) {
+        return say("the channel in the config is not the channel on air");
+    }
+    let from = radio
+        .option("htmode")
+        .and_then(|m| HtMode::parse(&m))
+        .ok_or("the htmode in the config is not one that wrtscope can change")?;
+    let to = from.narrower().ok_or("the radio already uses 20 MHz")?;
+
+    let (points, need) = retries(track, radio);
+    let baseline = Baseline::of(&points)
+        .filter(|b| b.samples >= MIN_INTERVALS)
+        .ok_or_else(|| {
+            format!(
+                "{} intervals on this channel with a retry index are recorded, {MIN_INTERVALS} \
+                 are needed",
+                points.len()
+            )
+        })?;
+    if baseline.median < limit {
+        return Err(format!(
+            "no measured problem: the retry index is {:.1}%, the limit is {:.1}%",
+            baseline.median, limit
+        ));
+    }
+    let need: Option<Vec<f64>> = need.into_iter().collect();
+    let busy = need.and_then(|all| Stat::P90.of(all)).ok_or(
+        "the airtime of our own clients is not known, so a narrower channel could be too small",
+    )?;
+    if busy >= BUSY_PERCENT {
+        return Err(format!(
+            "at half the width the radio could be busy {busy:.0}% of the time"
+        ));
+    }
+
+    let Scan { at_ms, heard, .. } = scanned(input, device, radio)?;
+    let place = span(band, channel, to.width())
+        .filter(|place| used.0 <= place.0 && place.1 <= used.1)
+        .ok_or("the narrower channel is not a part of the present one")?;
+    let own = own_radios(input, device, radio)?;
+    let present = load(&own, &heard, used);
+    let kept = load(&own, &heard, place);
+    if kept.ours + kept.others >= present.ours + present.others {
+        return say("no transmitter is only in the part that would be dropped");
+    }
+
+    let evidence = vec![
+        format!(
+            "the retry index of the radio is {:.1}% (median of {} intervals, p10 {:.1}%, p90 \
+             {:.1}%), your limit is {:.1}%",
+            baseline.median, baseline.samples, baseline.p10, baseline.p90, limit
+        ),
+        on_range(&format!("in the present {width} MHz"), &present),
+        on_range(&format!("in the {} MHz that stay", to.width()), &kept),
+        scan_line(at_ms),
+        "the highest speed falls to about half".to_string(),
+        "the cause is not proven: clients that are far away also cause retries".to_string(),
+    ];
+    let (from, to) = (Setting::from(from), Setting::from(to));
+    let config = config_hash(&sections);
+    let guard = Guard {
+        metric: Metric::AirtimeBusy,
+        subject: format!("{}/{}", device.name, radio.name),
+        below: BUSY_PERCENT,
+    };
+    Ok(Proposal {
+        id: id(&mac, &name, from, to, &config),
+        device: device.name.clone(),
+        mac,
+        radio: name,
+        from,
+        to,
+        config,
+        evidence,
+        clients: clients_of(track, radio),
+        metric: Metric::RadioRetry,
+        below: baseline.p10.min(limit).max(MIN_BOUND),
+        baseline,
+        guards: vec![guard],
+    })
+}
+
+/// Below this no share can be expected.
 const MIN_BOUND: f64 = 1.0;
 /// Points above the p90 of a neighbor radio that count as harm.
 const GUARD_POINTS: f64 = 10.0;
 
-/// Judges each radio of the newest snapshot. `snapshots` is oldest first. `limit` is the share
-/// of airtime used by others, in percent, that the owner calls a problem.
+/// What the owner calls a problem, in percent.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Limits {
+    /// Share of airtime used by others.
+    pub airtime: Option<f64>,
+    /// Retry index of a radio.
+    pub retry: Option<f64>,
+}
+
+/// At most one proposal for a radio. Each attempt that gives none says why.
+fn judge(input: &Input, device: &DeviceSnapshot, radio: &Radio, limits: Limits, out: &mut Outcome) {
+    let subject = format!("{}/{}", device.name, radio.name);
+    let mut skip = |reason: String| {
+        out.skipped.push(Skipped {
+            subject: subject.clone(),
+            reason,
+        });
+    };
+    if let Some(limit) = limits.airtime {
+        match channel_proposal(input, device, radio, limit) {
+            Ok(proposal) => return out.proposals.push(proposal),
+            Err(reason) => skip(reason),
+        }
+    }
+    if let Some(limit) = limits.retry {
+        match width_proposal(input, device, radio, limit) {
+            Ok(proposal) => out.proposals.push(proposal),
+            Err(reason) => skip(format!("width: {reason}")),
+        }
+    }
+}
+
+/// Judges each radio of the newest snapshot. `snapshots` is oldest first.
 #[must_use]
-pub fn propose(snapshots: &[Snapshot], limit: Option<f64>) -> Outcome {
+pub fn propose(snapshots: &[Snapshot], limits: Limits) -> Outcome {
     let mut out = Outcome::default();
     let skip = |subject: String, reason: String| Skipped { subject, reason };
     let Some(newest) = snapshots.last() else {
@@ -479,15 +746,15 @@ pub fn propose(snapshots: &[Snapshot], limit: Option<f64>) -> Outcome {
             .push(skip("site".into(), "no snapshot is recorded".into()));
         return out;
     };
-    let Some(limit) = limit else {
+    if limits == Limits::default() {
         out.skipped.push(skip(
             "site".into(),
             "no limit is set. The limits of `check` are not calibrated, so they do not lead to a \
-             change. Set airtime_not_self_pct under [improve] in the config"
+             change. Set airtime_not_self_pct or radio_retry_pct under [improve] in the config"
                 .into(),
         ));
         return out;
-    };
+    }
     // The channel of a device that was not read is not known, and can be the one proposed.
     let missing: BTreeSet<&str> = snapshots
         .iter()
@@ -516,19 +783,12 @@ pub fn propose(snapshots: &[Snapshot], limit: Option<f64>) -> Outcome {
         all,
         tracks: tracks(snapshots),
         own,
-        limit,
     };
     for device in &newest.devices {
         match input.all.get(&device.name) {
             Some(Ok(radios)) => {
                 for radio in radios.iter().filter(|r| !r.disabled) {
-                    match one(&input, device, radio) {
-                        Ok(proposal) => out.proposals.push(proposal),
-                        Err(reason) => {
-                            let subject = format!("{}/{}", device.name, radio.name);
-                            out.skipped.push(skip(subject, reason));
-                        }
-                    }
+                    judge(&input, device, radio, limits, &mut out);
                 }
             }
             Some(Err(why)) => out.skipped.push(skip(device.name.clone(), why.clone())),

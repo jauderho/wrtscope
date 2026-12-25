@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::action::{Channel, RadioName, WriteCall, channel_of};
+use crate::action::{Channel, RadioName, Setting, WriteCall, channel_of, setting_like};
 use crate::fingerprint::Fingerprinter;
 use crate::propose::{address, config_hash, config_hash_with};
+use crate::radio::{op_class_width, width};
 use crate::record::FetchOutcome;
 use crate::registry::{Source, UciPackage};
 use crate::transport::Fetcher;
@@ -57,10 +58,10 @@ pub trait Clock {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Order {
     pub radio: RadioName,
-    pub from: Channel,
-    pub to: Channel,
-    /// The config that the approval is about. `None` for an undo: only the channel must be
-    /// the one that wrtscope set.
+    pub from: Setting,
+    pub to: Setting,
+    /// The config that the approval is about. `None` for an undo: only the changed option must
+    /// have the value that wrtscope set.
     pub config: Option<String>,
 }
 
@@ -75,14 +76,41 @@ pub enum End {
     Open(String),
 }
 
-/// Timer of the rollback. A radar channel is silent for 60 seconds first, and for 10 minutes at
-/// 5600 to 5650 MHz.
+/// Timer of the rollback, from the channel and the width in MHz after the change. A radar channel
+/// is silent for 60 seconds first, and for 10 minutes at 5600 to 5650 MHz. One radar channel in
+/// the block is enough. At 160 MHz the blocks are 36-64, 100-128 and 149-177.
 #[must_use]
-pub fn timeout_s(to: Channel) -> u32 {
+pub fn timeout_s(channel: Channel, width: u64) -> u32 {
+    let Channel::Fixed(n) = channel else {
+        return 780;
+    };
+    match n {
+        // 2.4 GHz, and the channels from 149.
+        ..=14 | 149.. => 90,
+        36..=64 if width >= 160 => 180,
+        _ if width >= 160 => 780,
+        15..=48 => 90,
+        116..=128 => 780,
+        _ => 180,
+    }
+}
+
+/// The timer for a change of `radio` to `to`. The config gives the other one of channel and width.
+/// When it is not known, the slowest answer counts.
+#[must_use]
+pub fn timer_s(sections: &[Section], radio: &RadioName, to: &Setting) -> u32 {
     match to {
-        Channel::Fixed(n) if n <= 48 || n >= 149 => 90,
-        Channel::Fixed(n) if !(116..=128).contains(&n) => 180,
-        _ => 780,
+        Setting::Channel(channel) => {
+            let mode = sections
+                .iter()
+                .find(|s| s.kind == "wifi-device" && s.key == radio.as_str())
+                .and_then(|s| uci::text(s.options.get("htmode")?));
+            timeout_s(*channel, mode.and_then(|m| width(&m)).unwrap_or(160))
+        }
+        Setting::Width(mode) => {
+            let channel = channel_of(sections, radio).unwrap_or(Channel::Auto);
+            timeout_s(channel, mode.width())
+        }
     }
 }
 
@@ -103,8 +131,15 @@ fn wireless(device: &impl Fetcher, secrets: &Fingerprinter) -> Result<Vec<Sectio
     uci::sections(&body).ok_or_else(|| "uci.wireless: unexpected shape".to_string())
 }
 
-/// The channel of each interface of `radio`, as hostapd says it. `Err` when one of the interfaces of the radio does not transmit.
-fn on_air(device: &impl Fetcher, radio: &RadioName) -> Result<Vec<u64>, String> {
+/// What hostapd says about one interface.
+struct OnAir {
+    channel: u64,
+    /// In MHz. `None` when hostapd does not tell it.
+    width: Option<u64>,
+}
+
+/// Each interface of `radio`. `Err` when one of them does not transmit.
+fn on_air(device: &impl Fetcher, radio: &RadioName) -> Result<Vec<OnAir>, String> {
     let status = read(device, &Source::WirelessStatus)?;
     let ifaces = status
         .get(radio.as_str())
@@ -124,7 +159,11 @@ fn on_air(device: &impl Fetcher, radio: &RadioName) -> Result<Vec<u64>, String> 
             return Err(format!("{name} is not on air"));
         }
         let channel = hostapd.get("channel").and_then(Value::as_u64);
-        out.push(channel.ok_or_else(|| format!("{name}: the channel is not known"))?);
+        let class = hostapd.get("op_class").and_then(Value::as_u64);
+        out.push(OnAir {
+            channel: channel.ok_or_else(|| format!("{name}: the channel is not known"))?,
+            width: class.and_then(op_class_width),
+        });
     }
     if out.is_empty() {
         return Err("the radio has no interface".to_string());
@@ -152,6 +191,42 @@ pub fn all_on_air(device: &impl Fetcher) -> Result<(), String> {
     Ok(())
 }
 
+/// The radio does what `to` asks for. `channel` is the `channel` option in the config.
+fn as_wanted(
+    air: &[OnAir],
+    to: &Setting,
+    channel: Option<Channel>,
+    undo: bool,
+) -> Result<(), String> {
+    let on = |want: u16| match air.iter().find(|a| a.channel != u64::from(want)) {
+        Some(a) => Err(format!(
+            "the radio is on channel {} and not on {want}",
+            a.channel
+        )),
+        None => Ok(()),
+    };
+    match to {
+        Setting::Channel(Channel::Fixed(want)) => on(*want),
+        Setting::Channel(Channel::Auto) => Ok(()),
+        Setting::Width(mode) => {
+            let want = mode.width();
+            for a in air {
+                let got = a.width.ok_or("the width is not known")?;
+                // An undo restores the old text. With neighbors near, hostapd uses 20 MHz at
+                // 2.4 GHz although the config asks for 40. So a smaller width is also right.
+                if got > want || (got < want && !undo) {
+                    return Err(format!("the radio is {got} MHz wide and not {want}"));
+                }
+            }
+            match channel {
+                // That fallback can also select another channel, so an undo does not look at it.
+                Some(Channel::Fixed(n)) if !undo => on(n),
+                _ => Ok(()),
+            }
+        }
+    }
+}
+
 struct Run<'a, W, C> {
     device: &'a W,
     clock: &'a C,
@@ -161,6 +236,9 @@ struct Run<'a, W, C> {
     before: usize,
     old: String,
     new: String,
+    /// The `channel` option before. A change of the width does not touch it.
+    channel: Option<Channel>,
+    timeout_s: u32,
 }
 
 impl<W: Writer, C: Clock> Run<'_, W, C> {
@@ -174,12 +252,8 @@ impl<W: Writer, C: Clock> Run<'_, W, C> {
         if now.len() != self.before {
             return Err("not every interface is back".to_string());
         }
-        if let Channel::Fixed(want) = self.order.to
-            && let Some(got) = now.iter().find(|c| **c != u64::from(want))
-        {
-            return Err(format!("the radio is on channel {got} and not on {want}"));
-        }
-        Ok(())
+        let undo = self.order.config.is_none();
+        as_wanted(&now, &self.order.to, self.channel, undo)
     }
 
     /// Looks until the radio passed several times in a row, or the time is over.
@@ -245,28 +319,36 @@ impl<W: Writer, C: Clock> Run<'_, W, C> {
 const EDITED: &str = "someone else changed the Wi-Fi config at the same time";
 
 /// Runs `order`. `others` says whether the other devices are healthy; it is asked before and
-/// after. `begin` must write the change to disk, and nothing is applied when it fails.
+/// after. `begin` gets the timer of the rollback. It must write the change to disk, and nothing is
+/// applied when it fails.
 pub fn run(
     device: &impl Writer,
     clock: &impl Clock,
     secrets: &Fingerprinter,
     order: &Order,
     others: &mut dyn FnMut() -> Result<(), String>,
-    begin: &mut dyn FnMut() -> Result<(), String>,
+    begin: &mut dyn FnMut(u32) -> Result<(), String>,
 ) -> End {
     let prepared = (|| {
         let sections = wireless(device, secrets)?;
         let old = config_hash(&sections);
-        if channel_of(&sections, &order.radio) != Some(order.from) {
-            let address = address(&order.radio);
+        if setting_like(&sections, &order.radio, &order.to) != Some(order.from) {
+            let address = address(&order.radio, &order.to);
             return Err(format!("{address} is not {} any more", order.from));
         }
         if order.config.as_ref().is_some_and(|c| *c != old) {
             return Err("the Wi-Fi config was edited after the proposal".to_string());
         }
+        let channel = channel_of(&sections, &order.radio);
         // An undo must also work on a radio that is not on air.
         let before = match on_air(device, &order.radio) {
-            Ok(before) => before.len(),
+            Ok(before) => {
+                // Without the width before, the width after cannot be checked.
+                if order.config.is_some() && matches!(order.to, Setting::Width(_)) {
+                    as_wanted(&before, &order.from, channel, false)?;
+                }
+                before.len()
+            }
             Err(why) if order.config.is_some() => return Err(why),
             Err(_) => enabled(&sections, &order.radio),
         };
@@ -278,26 +360,28 @@ pub fn run(
             order,
             before,
             old,
-            new: config_hash_with(&sections, &order.radio, order.to),
+            new: config_hash_with(&sections, &order.radio, &order.to),
+            channel,
+            timeout_s: timer_s(&sections, &order.radio, &order.to),
         })
     })();
     let run = match prepared {
         Ok(run) => run,
         Err(why) => return End::NotStarted(why),
     };
-    let stage = WriteCall::SetChannel {
+    let stage = WriteCall::Set {
         radio: order.radio.clone(),
-        channel: order.to,
+        value: order.to,
     };
     // Staged values belong to this session, and go away with it.
     if let Err(e) = device.write(&stage) {
         return End::NotStarted(format!("the value cannot be staged: {e}"));
     }
-    if let Err(why) = begin() {
+    if let Err(why) = begin(run.timeout_s) {
         return End::NotStarted(why);
     }
 
-    let timeout_s = timeout_s(order.to);
+    let timeout_s = run.timeout_s;
     let timer_end = clock.seconds().saturating_add(timeout_s);
     match device.write(&WriteCall::Apply { timeout_s }) {
         Ok(()) => {}
@@ -385,8 +469,8 @@ pub struct Change {
     pub device: String,
     pub mac: Mac,
     pub radio: RadioName,
-    pub from: Channel,
-    pub to: Channel,
+    pub from: Setting,
+    pub to: Setting,
     /// How the person approved it.
     pub approved: String,
     pub evidence: Vec<String>,
@@ -394,6 +478,9 @@ pub struct Change {
     pub prediction: Option<String>,
     /// The change that this one undoes.
     pub undoes: Option<String>,
+    /// The timer of the rollback that the device got. `None` in lines of an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer_s: Option<u32>,
 }
 
 /// The newest line of each change, in order of their start.
@@ -486,7 +573,12 @@ pub fn resolved(
     secrets: &Fingerprinter,
 ) -> (State, String) {
     let open = |why: String| (State::Open, why);
-    let timer_ms = u64::from(timeout_s(change.to) + GRACE_S) * 1000;
+    // Nothing that the config says now can make this time shorter. When it is not recorded,
+    // the slowest timer counts.
+    let timer_s = change
+        .timer_s
+        .unwrap_or_else(|| timeout_s(Channel::Auto, 160));
+    let timer_ms = u64::from(timer_s + GRACE_S) * 1000;
     if now_ms < change.at_ms.saturating_add(timer_ms) {
         return open(
             "the device can still restore the old value by itself: try again later".into(),
@@ -496,27 +588,21 @@ pub fn resolved(
         Ok(sections) => sections,
         Err(why) => return open(format!("the config cannot be read: {why}")),
     };
-    let now = channel_of(&sections, &change.radio);
-    let air = on_air(device, &change.radio);
-    match (now, air) {
-        (Some(now), _) if now == change.from => {
-            (State::RolledBack, "the old value is in effect".to_string())
-        }
-        (Some(now), Ok(air)) if now == change.to => {
-            let on = |want: u16| air.iter().all(|c| *c == u64::from(want));
-            match change.to {
-                Channel::Fixed(want) if !on(want) => {
-                    open("the radio is not on the new channel: undo the change".to_string())
-                }
-                _ => (
-                    State::Kept,
-                    "the new value is in effect and the radio is on air".to_string(),
-                ),
-            }
-        }
-        (Some(now), Err(why)) if now == change.to => {
-            open(format!("the new value is set, but {why}: undo the change"))
-        }
-        _ => open("the channel is neither the old nor the new one".to_string()),
+    let now = setting_like(&sections, &change.radio, &change.to);
+    if now == Some(change.from) {
+        return (State::RolledBack, "the old value is in effect".to_string());
+    }
+    if now != Some(change.to) {
+        let option = change.to.option();
+        return open(format!("the {option} is neither the old nor the new one"));
+    }
+    let channel = channel_of(&sections, &change.radio);
+    let undo = change.undoes.is_some();
+    match on_air(device, &change.radio).and_then(|air| as_wanted(&air, &change.to, channel, undo)) {
+        Ok(()) => (
+            State::Kept,
+            "the new value is in effect and the radio is on air".to_string(),
+        ),
+        Err(why) => open(format!("the new value is set, but {why}: undo the change")),
     }
 }

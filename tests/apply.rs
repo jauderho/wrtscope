@@ -7,10 +7,10 @@ mod t {
     use std::time::Duration;
 
     use serde_json::{Value, json};
-    use wrtscope::action::{self, Channel, RadioName, WriteCall};
+    use wrtscope::action::{self, Channel, HtMode, RadioName, Setting, WriteCall};
     use wrtscope::apply::{
         CHANGE_SCHEMA, Change, Clock, End, Order, State, WriteError, Writer, all_on_air, blocked,
-        current, resolved, run, timeout_s,
+        current, resolved, run, timeout_s, timer_s,
     };
     use wrtscope::fingerprint::Fingerprinter;
     use wrtscope::propose::{config_hash, config_hash_with};
@@ -52,6 +52,12 @@ mod t {
         Edited,
         /// The session of the write login ends in the window.
         Expired,
+        /// After a change, the radio is this many MHz wide, and not as the file says.
+        Width(u64),
+        /// After a change, hostapd reports a class that wrtscope does not know.
+        OddClass,
+        /// After a change, hostapd reports no class.
+        NoClass,
     }
 
     struct Device {
@@ -59,9 +65,18 @@ mod t {
         faults: Vec<Fault>,
         /// The channel in the file.
         file: RefCell<String>,
+        /// The htmode in the file.
+        htmode: RefCell<String>,
+        /// Whether hostapd reports `op_class`.
+        classes: bool,
+        /// The htmode on air, when it is not the one in the file.
+        on_air: Option<&'static str>,
         country: RefCell<String>,
-        staged: RefCell<Option<String>>,
-        saved: RefCell<Option<String>>,
+        /// Channel and htmode.
+        staged: RefCell<Option<(String, String)>>,
+        saved: RefCell<Option<(String, String)>>,
+        /// The values of each `set`.
+        sets: RefCell<Vec<Value>>,
         timer: Cell<Option<u32>>,
         applied_at: Cell<Option<u32>>,
         sent: RefCell<Vec<&'static str>>,
@@ -73,12 +88,24 @@ mod t {
                 now: Cell::new(5),
                 faults: faults.to_vec(),
                 file: RefCell::new("36".to_string()),
+                htmode: RefCell::new("HE80".to_string()),
+                classes: false,
+                on_air: None,
                 country: RefCell::new("DE".to_string()),
                 staged: RefCell::new(None),
                 saved: RefCell::new(None),
                 timer: Cell::new(None),
                 applied_at: Cell::new(None),
+                sets: RefCell::new(Vec::new()),
                 sent: RefCell::new(Vec::new()),
+            }
+        }
+
+        /// Its hostapd reports `op_class`, so a change of the width can be checked.
+        fn wide(faults: &[Fault]) -> Self {
+            Self {
+                classes: true,
+                ..Self::new(faults)
             }
         }
 
@@ -111,9 +138,20 @@ mod t {
                 // The whole file comes back, so an edit in the window is lost.
                 self.country.replace("DE".to_string());
                 // rpcd stages the value again in the session that applied it.
-                let new = self.file.replace(old);
+                let new = self.swap(old);
                 self.staged.replace(Some(new));
             }
+        }
+
+        /// Puts channel and htmode in the file, and gives the ones before.
+        fn swap(&self, (channel, htmode): (String, String)) -> (String, String) {
+            (self.file.replace(channel), self.htmode.replace(htmode))
+        }
+
+        /// What the session of the write login reads: the staged values, else the file.
+        fn shown(&self) -> (String, String) {
+            let file = || (self.file.borrow().clone(), self.htmode.borrow().clone());
+            self.staged.borrow().clone().unwrap_or_else(file)
         }
 
         fn cut(&self) -> bool {
@@ -125,13 +163,14 @@ mod t {
 
         fn body(&self, name: &str) -> Value {
             let file = self.file.borrow().clone();
-            let shown = self.staged.borrow().clone().unwrap_or_else(|| file.clone());
+            let (shown, shown_mode) = self.shown();
+            let htmode = self.htmode.borrow().clone();
             let country = self.country.borrow().clone();
-            let moved = file != "36";
+            let moved = file != "36" || htmode != "HE80";
             match name {
                 "uci.wireless" => json!({"values": {
                     "radio0": {".type": "wifi-device", ".anonymous": false, ".index": 0,
-                        "channel": shown, "country": country},
+                        "channel": shown, "htmode": shown_mode, "country": country},
                     "a": {".type": "wifi-iface", ".anonymous": false, ".index": 1,
                         "device": "radio0", "key": "a secret"},
                     "b": {".type": "wifi-iface", ".anonymous": false, ".index": 2,
@@ -156,7 +195,30 @@ mod t {
                         "ENABLED"
                     };
                     let cac = moved && self.has(Fault::RadarCheck);
-                    json!({"status": state, "channel": channel, "dfs": {"cac_active": cac}})
+                    let mut out =
+                        json!({"status": state, "channel": channel, "dfs": {"cac_active": cac}});
+                    if self.classes {
+                        let mode = self.on_air.unwrap_or(&htmode);
+                        let mut width = HtMode::parse(mode).unwrap().width();
+                        for fault in &self.faults {
+                            if let Fault::Width(on_air) = fault
+                                && moved
+                            {
+                                width = *on_air;
+                            }
+                        }
+                        let class = match width {
+                            _ if moved && self.has(Fault::OddClass) => 200,
+                            20 => 115,
+                            40 => 116,
+                            80 => 128,
+                            _ => 129,
+                        };
+                        if !(moved && self.has(Fault::NoClass)) {
+                            out["op_class"] = json!(class);
+                        }
+                    }
+                    out
                 }
             }
         }
@@ -196,11 +258,19 @@ mod t {
                 return Err(WriteError::Refused);
             }
             match call {
-                WriteCall::SetChannel { channel, .. } => {
+                WriteCall::Set { value, .. } => {
                     if self.has(Fault::SetRefused) {
                         return Err(WriteError::Refused);
                     }
-                    self.staged.replace(Some(channel.to_string()));
+                    self.sets
+                        .borrow_mut()
+                        .push(call.call().args["values"].clone());
+                    let (mut channel, mut htmode) = self.shown();
+                    match value {
+                        Setting::Channel(to) => channel = to.to_string(),
+                        Setting::Width(to) => htmode = to.to_string(),
+                    }
+                    self.staged.replace(Some((channel, htmode)));
                     Ok(())
                 }
                 WriteCall::Apply { timeout_s } => {
@@ -213,7 +283,7 @@ mod t {
                     let Some(new) = self.staged.take() else {
                         return Err(WriteError::NoData);
                     };
-                    self.saved.replace(Some(self.file.replace(new)));
+                    self.saved.replace(Some(self.swap(new)));
                     self.timer.set(Some(self.now.get() + timeout_s));
                     self.applied_at.set(Some(self.now.get()));
                     if self.has(Fault::ApplyLost) {
@@ -284,8 +354,8 @@ mod t {
     fn order(device: &Device) -> Order {
         Order {
             radio: radio(),
-            from: Channel::Fixed(36),
-            to: Channel::Fixed(149),
+            from: Channel::Fixed(36).into(),
+            to: Channel::Fixed(149).into(),
             config: Some(hash(device)),
         }
     }
@@ -297,7 +367,7 @@ mod t {
             &secrets(),
             order,
             &mut || Ok(()),
-            &mut || Ok(()),
+            &mut |_| Ok(()),
         )
     }
 
@@ -408,7 +478,7 @@ mod t {
         let device = Device::new(&[]);
         let good = order(&device);
         let mut wrong = good.clone();
-        wrong.from = Channel::Fixed(40);
+        wrong.from = Channel::Fixed(40).into();
         not_started(
             &device,
             &wrong,
@@ -424,7 +494,7 @@ mod t {
         let silent = Device::new(&[Fault::Silent]);
         silent.file.replace("40".to_string());
         let mut from = order(&silent);
-        from.from = Channel::Fixed(40);
+        from.from = Channel::Fixed(40).into();
         let End::NotStarted(why) = go(&silent, &from) else {
             panic!("started");
         };
@@ -441,7 +511,7 @@ mod t {
         for (others, begin) in [(Err("ap-two is down"), Ok(())), (Ok(()), Err("disk full"))] {
             let device = Device::new(&[]);
             let mut others = || others.map_err(str::to_string);
-            let mut begin = || begin.map_err(str::to_string);
+            let mut begin = |_| begin.map_err(str::to_string);
             let end = run(&device, &device, &secrets(), &good, &mut others, &mut begin);
             assert!(matches!(end, End::NotStarted(_)), "{end:?}");
             assert!(!device.sent.borrow().contains(&"apply"));
@@ -466,7 +536,7 @@ mod t {
             &secrets(),
             &order(&device),
             &mut others,
-            &mut || Ok(()),
+            &mut |_| Ok(()),
         );
         assert_eq!(end, End::RolledBack("ap-two is silent".to_string()));
         // Someone edits the config while the others are asked.
@@ -485,7 +555,7 @@ mod t {
             &secrets(),
             &order(&device),
             &mut edits,
-            &mut || Ok(()),
+            &mut |_| Ok(()),
         );
         assert!(matches!(end, End::RolledBack(_)), "{end:?}");
         assert!(!device.sent.borrow().contains(&"confirm"));
@@ -505,7 +575,7 @@ mod t {
             &secrets(),
             &order(&device),
             &mut slow,
-            &mut || Ok(()),
+            &mut |_| Ok(()),
         );
         assert_eq!(end, End::RolledBack("the checks took too long".to_string()));
         assert_eq!(*device.file.borrow(), "36");
@@ -514,7 +584,8 @@ mod t {
     #[test]
     fn the_change_is_on_disk_before_it_is_applied() {
         let device = Device::new(&[]);
-        let mut begin = || {
+        let mut begin = |timer_s| {
+            assert_eq!(timer_s, 90);
             assert_eq!(*device.sent.borrow(), ["set"]);
             Ok(())
         };
@@ -536,8 +607,8 @@ mod t {
         device.country.replace("FR".to_string());
         let undo = Order {
             radio: radio(),
-            from: Channel::Fixed(149),
-            to: Channel::Fixed(36),
+            from: Channel::Fixed(149).into(),
+            to: Channel::Fixed(36).into(),
             config: None,
         };
         assert_eq!(go(&device, &undo), End::Kept);
@@ -545,8 +616,8 @@ mod t {
         // Back to `auto`: any channel is right.
         let device = Device::new(&[]);
         let auto = Order {
-            from: Channel::Fixed(36),
-            to: Channel::Auto,
+            from: Channel::Fixed(36).into(),
+            to: Channel::Auto.into(),
             ..undo
         };
         assert_eq!(go(&device, &auto), End::Kept);
@@ -566,18 +637,57 @@ mod t {
             (132, 180),
             (149, 90),
         ] {
-            assert_eq!(timeout_s(Channel::Fixed(channel)), want, "{channel}");
+            assert_eq!(timeout_s(Channel::Fixed(channel), 80), want, "{channel}");
         }
-        assert_eq!(timeout_s(Channel::Auto), 780);
+        assert_eq!(timeout_s(Channel::Auto, 80), 780);
+        for (channel, want) in [
+            (1, 90),
+            (14, 90),
+            (36, 180),
+            (48, 180),
+            (64, 180),
+            (100, 780),
+            (112, 780),
+            (128, 780),
+            (132, 780),
+            (149, 90),
+            (165, 90),
+        ] {
+            assert_eq!(timeout_s(Channel::Fixed(channel), 160), want, "{channel}");
+        }
+        assert_eq!(timeout_s(Channel::Auto, 160), 780);
+    }
+
+    #[test]
+    fn the_timer_takes_the_other_value_from_the_config() {
+        let sections = |options: Value| {
+            let mut radio = json!({".type": "wifi-device", ".anonymous": false, ".index": 0});
+            for (name, value) in options.as_object().unwrap() {
+                radio[name] = value.clone();
+            }
+            uci::sections(&json!({"values": {"radio0": radio}})).unwrap()
+        };
+        let timer = |options, to: Setting| timer_s(&sections(options), &radio(), &to);
+        let channel = Setting::from(Channel::Fixed(36));
+        assert_eq!(timer(json!({"htmode": "HE80"}), channel), 90);
+        assert_eq!(timer(json!({"htmode": "HE160"}), channel), 180);
+        // A width that is not known counts as 160 MHz.
+        assert_eq!(timer(json!({}), channel), 180);
+        assert_eq!(timer(json!({"htmode": "WIDE"}), channel), 180);
+        let to = |mode| Setting::from(HtMode::parse(mode).unwrap());
+        assert_eq!(timer(json!({"channel": "36"}), to("HE80")), 90);
+        assert_eq!(timer(json!({"channel": "36"}), to("HE160")), 180);
+        assert_eq!(timer(json!({"channel": "116"}), to("HE40")), 780);
+        assert_eq!(timer(json!({}), to("HE20")), 780);
     }
 
     #[test]
     fn hashes_follow_the_config() {
         let device = Device::new(&[]);
         let sections = uci::sections(&device.body("uci.wireless")).unwrap();
-        let same = config_hash_with(&sections, &radio(), Channel::Fixed(36));
+        let same = config_hash_with(&sections, &radio(), &Channel::Fixed(36).into());
         assert_eq!(same, config_hash(&sections));
-        let moved = config_hash_with(&sections, &radio(), Channel::Fixed(149));
+        let moved = config_hash_with(&sections, &radio(), &Channel::Fixed(149).into());
         assert_ne!(moved, same);
         device.file.replace("149".to_string());
         let after = uci::sections(&device.body("uci.wireless")).unwrap();
@@ -594,12 +704,13 @@ mod t {
             device: "ap-one".to_string(),
             mac: Mac::parse("02:00:00:00:00:aa").unwrap(),
             radio: radio(),
-            from: Channel::Fixed(36),
-            to: Channel::Fixed(149),
+            from: Channel::Fixed(36).into(),
+            to: Channel::Fixed(149).into(),
             approved: "typed in a terminal".to_string(),
             evidence: Vec::new(),
             prediction: Some(format!("p-{id}")),
             undoes: None,
+            timer_s: Some(90),
         }
     }
 
@@ -688,9 +799,9 @@ mod t {
     #[test]
     fn only_these_calls_can_be_written() {
         let calls = [
-            WriteCall::SetChannel {
+            WriteCall::Set {
                 radio: radio(),
-                channel: Channel::Fixed(149),
+                value: Channel::Fixed(149).into(),
             },
             WriteCall::Apply { timeout_s: 90 },
             WriteCall::Confirm,
@@ -727,6 +838,221 @@ mod t {
         }
         assert_eq!(Channel::parse("auto"), Some(Channel::Auto));
         assert_eq!(Channel::parse("233"), Some(Channel::Fixed(233)));
+    }
+
+    // --- The width ---
+
+    fn mode(text: &str) -> Setting {
+        HtMode::parse(text).unwrap().into()
+    }
+
+    fn narrower(device: &Device) -> Order {
+        Order {
+            from: mode("HE80"),
+            to: mode("HE40"),
+            ..order(device)
+        }
+    }
+
+    #[test]
+    fn a_healthy_width_change_is_kept() {
+        let device = Device::wide(&[]);
+        assert_eq!(go(&device, &narrower(&device)), End::Kept);
+        assert_eq!(*device.htmode.borrow(), "HE40");
+        assert_eq!(*device.file.borrow(), "36");
+        assert_eq!(*device.sent.borrow(), ["set", "apply", "confirm"]);
+        assert_eq!(*device.sets.borrow(), [json!({"htmode": "HE40"})]);
+    }
+
+    #[test]
+    fn each_fault_of_a_width_change_ends_in_the_old_config() {
+        for (device, part) in [
+            (
+                Device::wide(&[Fault::Width(80)]),
+                "the radio is 80 MHz wide and not 40",
+            ),
+            (Device::wide(&[Fault::Width(20)]), "20 MHz wide and not 40"),
+            (Device::wide(&[Fault::NoClass]), "the width is not known"),
+            (Device::wide(&[Fault::OddClass]), "the width is not known"),
+            (
+                Device::wide(&[Fault::WrongChannel]),
+                "on channel 40 and not on 36",
+            ),
+            (Device::wide(&[Fault::Silent]), "not on air"),
+            (Device::wide(&[Fault::Edited]), "someone else changed"),
+        ] {
+            let end = go(&device, &narrower(&device));
+            device.now.set(device.now.get() + 5000);
+            device.tick();
+            let End::RolledBack(why) = end else {
+                panic!("{part}: {end:?}");
+            };
+            assert!(why.contains(part), "{part}: {why}");
+            assert_eq!(*device.htmode.borrow(), "HE80", "{part}");
+            assert_eq!(*device.file.borrow(), "36", "{part}");
+            assert!(!device.sent.borrow().contains(&"confirm"), "{part}");
+        }
+        // Without the width before, nothing is staged.
+        for (mut device, why) in [
+            (Device::new(&[]), "the width is not known"),
+            (Device::wide(&[]), "the radio is 40 MHz wide and not 80"),
+        ] {
+            let order = narrower(&device);
+            device.on_air = device.classes.then_some("HE40");
+            assert_eq!(go(&device, &order), End::NotStarted(why.to_string()));
+            assert!(device.sent.borrow().is_empty(), "{why}");
+        }
+        // The value of the proposal is not there any more.
+        let device = Device::wide(&[]);
+        let order = narrower(&device);
+        device.htmode.replace("HE20".to_string());
+        let why = "wireless.radio0.htmode is not HE80 any more".to_string();
+        assert_eq!(go(&device, &order), End::NotStarted(why));
+    }
+
+    #[test]
+    fn undo_of_a_width_accepts_a_smaller_one_on_air() {
+        let undo = |faults: &[Fault], from: &str, to: &str| {
+            let device = Device::wide(faults);
+            device.htmode.replace(from.to_string());
+            let order = Order {
+                radio: radio(),
+                from: mode(from),
+                to: mode(to),
+                config: None,
+            };
+            let end = go(&device, &order);
+            let htmode = device.htmode.borrow().clone();
+            (end, htmode)
+        };
+        let kept = (End::Kept, "HE160".to_string());
+        assert_eq!(undo(&[], "HE40", "HE160"), kept);
+        // hostapd falls back to 20 MHz, and can then use another channel.
+        for faults in [
+            &[Fault::Width(20)][..],
+            &[Fault::Width(20), Fault::WrongChannel],
+        ] {
+            assert_eq!(undo(faults, "HE40", "HE160"), kept, "{faults:?}");
+        }
+        let (end, htmode) = undo(&[Fault::Width(160)], "HE80", "HE40");
+        let why = "the radio is 160 MHz wide and not 40".to_string();
+        assert_eq!(end, End::RolledBack(why));
+        assert_eq!(htmode, "HE80");
+        // The old text comes back exactly.
+        assert_eq!(undo(&[], "HT20", "HT40+"), (End::Kept, "HT40+".to_string()));
+    }
+
+    #[test]
+    fn an_interrupted_width_change_is_settled_from_the_device() {
+        let c = Change {
+            from: mode("HE80"),
+            to: mode("HE40"),
+            ..change("a", State::Started)
+        };
+        let look = |c: &Change, device: &Device, now| resolved(c, now, device, &secrets()).0;
+        let moved = |faults: &[Fault], htmode: &str| {
+            let device = Device::wide(faults);
+            device.htmode.replace(htmode.to_string());
+            device
+        };
+        let later = T0 + 100_000;
+        assert_eq!(look(&c, &moved(&[], "HE80"), later), State::RolledBack);
+        assert_eq!(look(&c, &moved(&[], "HE40"), later), State::Kept);
+        assert_eq!(look(&c, &moved(&[], "HE40"), later - 1), State::Open);
+        assert_eq!(look(&c, &moved(&[], "HE20"), later), State::Open);
+        for fault in [
+            Fault::Silent,
+            Fault::WrongChannel,
+            Fault::Width(80),
+            Fault::Width(20),
+            Fault::OddClass,
+        ] {
+            let device = moved(&[fault], "HE40");
+            assert_eq!(look(&c, &device, later), State::Open, "{fault:?}");
+        }
+        let undo = Change {
+            undoes: Some("b".to_string()),
+            ..c.clone()
+        };
+        let narrow = moved(&[Fault::Width(20)], "HE40");
+        assert_eq!(look(&undo, &narrow, later), State::Kept);
+        let broad = moved(&[Fault::Width(80)], "HE40");
+        assert_eq!(look(&undo, &broad, later), State::Open);
+    }
+
+    /// The config of the moment has no influence on how long `resolved` waits.
+    #[test]
+    fn the_recorded_timer_counts() {
+        let c = Change {
+            timer_s: Some(780),
+            ..change("a", State::Started)
+        };
+        let look = |c: &Change, device: &Device, now| resolved(c, now, device, &secrets()).0;
+        for (channel, htmode) in [("36", "HE20"), ("1", "HE80"), ("149", "HE160")] {
+            let device = Device::new(&[]);
+            device.file.replace(channel.to_string());
+            device.htmode.replace(htmode.to_string());
+            assert_eq!(look(&c, &device, T0 + 789_999), State::Open, "{channel}");
+        }
+        let old = Device::new(&[]);
+        assert_eq!(look(&c, &old, T0 + 790_000), State::RolledBack);
+        // A line of an older version has no timer.
+        let c = Change { timer_s: None, ..c };
+        assert_eq!(look(&c, &old, T0 + 789_999), State::Open);
+        assert_eq!(look(&c, &old, T0 + 790_000), State::RolledBack);
+    }
+
+    #[test]
+    fn htmodes() {
+        for (text, width, narrower) in [
+            ("HT20", 20, None),
+            ("HT40", 40, Some("HT20")),
+            ("HT40+", 40, Some("HT20")),
+            ("HT40-", 40, Some("HT20")),
+            ("VHT20", 20, None),
+            ("VHT40", 40, Some("VHT20")),
+            ("VHT80", 80, Some("VHT40")),
+            ("VHT160", 160, Some("VHT80")),
+            ("HE20", 20, None),
+            ("HE40", 40, Some("HE20")),
+            ("HE80", 80, Some("HE40")),
+            ("HE160", 160, Some("HE80")),
+            ("EHT20", 20, None),
+            ("EHT40", 40, Some("EHT20")),
+            ("EHT80", 80, Some("EHT40")),
+            ("EHT160", 160, Some("EHT80")),
+        ] {
+            let mode = HtMode::parse(text).unwrap();
+            assert_eq!(mode.to_string(), text);
+            assert_eq!(mode.width(), width, "{text}");
+            let step = mode.narrower().map(|m| m.to_string());
+            assert_eq!(step.as_deref(), narrower, "{text}");
+            assert_eq!(serde_json::to_value(mode).unwrap(), json!(text));
+        }
+        for bad in [
+            "", "HE320", "EHT320", "VHT80+80", "HT80", "HT160", "HE40+", "he80", "HE80 ", "NOHT",
+        ] {
+            assert_eq!(HtMode::parse(bad), None, "{bad}");
+            assert!(serde_json::from_value::<HtMode>(json!(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn written_changes_keep_their_form() {
+        // A line as wrtscope wrote it when only the channel could change.
+        let line = r#"{"schema":1,"id":"a","at_ms":1768046400000,"state":"kept","why":"","device":"ap-one","mac":"02:00:00:00:00:aa","radio":"radio0","from":"auto","to":{"fixed":36},"approved":"typed in a terminal","evidence":[],"prediction":"p-a","undoes":null}"#;
+        let old = Change {
+            from: Channel::Auto.into(),
+            to: Channel::Fixed(36).into(),
+            timer_s: None,
+            ..change("a", State::Kept)
+        };
+        assert_eq!(serde_json::from_str::<Change>(line).unwrap(), old);
+        assert_eq!(serde_json::to_string(&old).unwrap(), line);
+        let width: Setting = serde_json::from_value(json!("HE80")).unwrap();
+        assert_eq!(width, mode("HE80"));
+        assert_eq!(serde_json::to_value(width).unwrap(), json!("HE80"));
+        assert!(serde_json::from_value::<Setting>(json!("HE320")).is_err());
     }
 
     #[test]

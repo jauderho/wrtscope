@@ -42,6 +42,130 @@ impl fmt::Display for Channel {
     }
 }
 
+/// The `htmode` of a `wifi-device` section: the mode and the channel width. It keeps the exact
+/// text, so that an undo writes the same text again. It refers to a row of the list, because serde
+/// cannot derive for a `&'static str` field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct HtMode(&'static Mode);
+
+#[derive(Debug, PartialEq, Eq)]
+struct Mode {
+    text: &'static str,
+    width: u64,
+}
+
+const fn mode(text: &'static str, width: u64) -> Mode {
+    Mode { text, width }
+}
+
+const MODES: [Mode; 16] = [
+    mode("HT20", 20),
+    mode("HT40", 40),
+    mode("HT40+", 40),
+    mode("HT40-", 40),
+    mode("VHT20", 20),
+    mode("VHT40", 40),
+    mode("VHT80", 80),
+    mode("VHT160", 160),
+    mode("HE20", 20),
+    mode("HE40", 40),
+    mode("HE80", 80),
+    mode("HE160", 160),
+    mode("EHT20", 20),
+    mode("EHT40", 40),
+    mode("EHT80", 80),
+    mode("EHT160", 160),
+];
+
+impl HtMode {
+    /// `None` for a mode that is not in the list. Case counts.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        MODES.iter().find(|m| m.text == text).map(Self)
+    }
+
+    /// Channel width in MHz.
+    #[must_use]
+    pub fn width(&self) -> u64 {
+        self.0.width
+    }
+
+    /// One step down in the same family, without `+` or `-`. `None` at 20 MHz.
+    #[must_use]
+    pub fn narrower(&self) -> Option<Self> {
+        let family = |m: &Mode| m.text.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+        MODES
+            .iter()
+            .find(|m| {
+                family(m) == family(self.0)
+                    && m.width * 2 == self.0.width
+                    && !m.text.ends_with(['+', '-'])
+            })
+            .map(Self)
+    }
+}
+
+impl fmt::Display for HtMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.text)
+    }
+}
+
+impl TryFrom<String> for HtMode {
+    type Error = &'static str;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw).ok_or("not an htmode")
+    }
+}
+
+impl From<HtMode> for String {
+    fn from(mode: HtMode) -> Self {
+        mode.0.text.to_string()
+    }
+}
+
+/// The value of one option that can be changed. In JSON it is the value alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Setting {
+    Channel(Channel),
+    Width(HtMode),
+}
+
+impl Setting {
+    /// Name of the UCI option.
+    #[must_use]
+    pub fn option(&self) -> &'static str {
+        match self {
+            Self::Channel(_) => "channel",
+            Self::Width(_) => "htmode",
+        }
+    }
+}
+
+impl fmt::Display for Setting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Channel(channel) => channel.fmt(f),
+            Self::Width(mode) => mode.fmt(f),
+        }
+    }
+}
+
+impl From<Channel> for Setting {
+    fn from(channel: Channel) -> Self {
+        Self::Channel(channel)
+    }
+}
+
+impl From<HtMode> for Setting {
+    fn from(mode: HtMode) -> Self {
+        Self::Width(mode)
+    }
+}
+
 /// Name of a `wifi-device` section, such as `radio0`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -77,9 +201,9 @@ impl From<RadioName> for String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteCall {
     /// Only stages the value in this session.
-    SetChannel {
+    Set {
         radio: RadioName,
-        channel: Channel,
+        value: Setting,
     },
     /// Puts the staged value in effect. Without `Confirm`, the device restores the old files
     /// after `timeout_s`.
@@ -98,12 +222,12 @@ impl WriteCall {
     #[must_use]
     pub fn call(&self) -> UbusCall {
         let (method, args) = match self {
-            Self::SetChannel { radio, channel } => (
+            Self::Set { radio, value } => (
                 "set",
                 json!({
                     "config": "wireless",
                     "section": radio.as_str(),
-                    "values": { "channel": channel.to_string() },
+                    "values": { (value.option()): value.to_string() },
                 }),
             ),
             Self::Apply { timeout_s } => {
@@ -145,12 +269,28 @@ pub fn acl() -> Value {
     })
 }
 
+/// The text of an option of a radio in the sections of `wireless`.
+fn radio_option(sections: &[Section], radio: &RadioName, name: &str) -> Option<String> {
+    let section = sections
+        .iter()
+        .find(|s| s.kind == "wifi-device" && s.key == radio.as_str())?;
+    crate::uci::text(section.options.get(name)?)
+}
+
 /// The `channel` option of a radio in the sections of `wireless`. `None` when it is not set or
 /// is not a channel.
 #[must_use]
 pub fn channel_of(sections: &[Section], radio: &RadioName) -> Option<Channel> {
-    let section = sections
-        .iter()
-        .find(|s| s.kind == "wifi-device" && s.key == radio.as_str())?;
-    Channel::parse(&crate::uci::text(section.options.get("channel")?)?)
+    Channel::parse(&radio_option(sections, radio, "channel")?)
+}
+
+/// The present value of the option that `like` is about. `None` when it is not set or is not a
+/// value of that kind.
+#[must_use]
+pub fn setting_like(sections: &[Section], radio: &RadioName, like: &Setting) -> Option<Setting> {
+    let text = radio_option(sections, radio, like.option())?;
+    match like {
+        Setting::Channel(_) => Channel::parse(&text).map(Setting::Channel),
+        Setting::Width(_) => HtMode::parse(&text).map(Setting::Width),
+    }
 }

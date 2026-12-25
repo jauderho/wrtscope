@@ -9,17 +9,21 @@ mod t {
     use std::process::Command;
 
     use serde_json::{Value, json};
-    use wrtscope::action::{Channel, RadioName};
+    use wrtscope::action::{Channel, HtMode, RadioName, Setting};
     use wrtscope::apply::{CHANGE_SCHEMA, Change, State};
     use wrtscope::inventory::Inventory;
-    use wrtscope::propose::{MAX_SCAN_AGE_MS, Outcome, propose};
+    use wrtscope::metrics::Metric;
+    use wrtscope::propose::{Guard, Limits, MAX_SCAN_AGE_MS, Outcome, propose};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
     use wrtscope::store::Store;
     use wrtscope::types::{Mac, Site, now_unix_millis};
 
     const T0: u64 = 1_768_046_400_000;
     const QUARTER: u64 = 900_000;
-    const LIMIT: Option<f64> = Some(40.0);
+    const LIMIT: Limits = Limits {
+        airtime: Some(40.0),
+        retry: None,
+    };
 
     /// How an AP is, for all of its reads.
     #[derive(Clone)]
@@ -91,7 +95,10 @@ mod t {
             ),
             (
                 "iwinfo.assoclist:w0",
-                json!({"results": [{"mac": mac(0x20 + ap.number), "signal": -60}]}),
+                // A retry index of 40% in each interval.
+                json!({"results": [{"mac": mac(0x20 + ap.number), "signal": -60,
+                    "connected_time": 1000 + n * 900,
+                    "tx": {"packets": n * 600, "retries": n * 400, "failed": 0}}]}),
             ),
             ("iwinfo.freqlist:w0", json!({"results": list})),
             (
@@ -193,12 +200,23 @@ mod t {
         assert_eq!(found.proposals.len(), 1, "{found:?}");
         let p = &found.proposals[0];
         assert_eq!(p.address(), "wireless.radio0.channel");
-        assert_eq!((p.from, p.to), (Channel::Fixed(36), Channel::Fixed(149)));
+        assert_eq!(
+            (p.from, p.to),
+            (Channel::Fixed(36).into(), Channel::Fixed(149).into())
+        );
         assert_eq!(p.clients, [Mac::parse(&mac(0x21)).unwrap()]);
         assert!((p.below - 40.0).abs() < 1e-9);
         assert!((p.baseline.median - 60.0).abs() < 1e-9);
         // The other AP on this band must not get worse.
-        assert_eq!(p.guards, [("ap-two/radio0".to_string(), 40.0)]);
+        let guard = Guard {
+            metric: Metric::AirtimeNotSelf,
+            subject: "ap-two/radio0".to_string(),
+            below: 40.0,
+        };
+        assert_eq!(
+            (p.metric, &p.guards[..]),
+            (Metric::AirtimeNotSelf, &[guard][..])
+        );
         let text = p.evidence.join("\n");
         for part in [
             "60.0% of the airtime (median of 12 intervals",
@@ -217,16 +235,23 @@ mod t {
         assert_ne!(propose(&later, LIMIT).proposals[0].id, p.id);
     }
 
+    fn airtime(limit: f64) -> Limits {
+        Limits {
+            airtime: Some(limit),
+            ..Limits::default()
+        }
+    }
+
     #[test]
     fn no_limit_no_proposal() {
-        let found = propose(&site(&[ONE, TWO], T0), None);
+        let found = propose(&site(&[ONE, TWO], T0), Limits::default());
         assert!(reason(&found, "site").contains("airtime_not_self_pct"));
         assert!(reason(&propose(&[], LIMIT), "site").contains("no snapshot"));
         assert!(
-            reason(&propose(&site(&[ONE], T0), Some(60.1)), "ap-one/radio0")
+            reason(&propose(&site(&[ONE], T0), airtime(60.1)), "ap-one/radio0")
                 .contains("no measured problem")
         );
-        assert_eq!(propose(&site(&[ONE], T0), Some(60.0)).proposals.len(), 1);
+        assert_eq!(propose(&site(&[ONE], T0), airtime(60.0)).proposals.len(), 1);
     }
 
     #[test]
@@ -334,7 +359,10 @@ mod t {
         let mut pair = heard(0x32, 161, -60);
         pair["ht_operation"] = json!({"secondary_channel_offset": "below"});
         scan(&mut all, vec![wide, pair, heard(0x33, 149, -70)]);
-        assert_eq!(propose(&all, LIMIT).proposals[0].to, Channel::Fixed(153));
+        assert_eq!(
+            propose(&all, LIMIT).proposals[0].to,
+            Channel::Fixed(153).into()
+        );
     }
 
     /// `collect --device` reads one AP. The channel of the other one is then not known.
@@ -386,7 +414,10 @@ mod t {
             json!({"results": list}),
         );
         // 3 and 8 touch 6. 8 touches 11 too, so 11 has one and 6 has two.
-        assert_eq!(propose(&all, LIMIT).proposals[0].to, Channel::Fixed(11));
+        assert_eq!(
+            propose(&all, LIMIT).proposals[0].to,
+            Channel::Fixed(11).into()
+        );
     }
 
     // --- Networks of one transmitter ---
@@ -462,7 +493,7 @@ mod t {
     fn a_channel_of_own_aps_out_of_range_can_be_proposed() {
         let found = propose(&house([44, 44, 149, 149, 157]), LIMIT);
         let p = &found.proposals[0];
-        assert_eq!(p.to, Channel::Fixed(44), "{found:?}");
+        assert_eq!(p.to, Channel::Fixed(44).into(), "{found:?}");
         let text = p.evidence.join("\n");
         for part in [
             "and 0 of our radios",
@@ -479,7 +510,7 @@ mod t {
         // 157 has a network of others. 44 and 149 have only our APs, out of range.
         let found = propose(&house([44, 44, 149, 149, 149]), LIMIT);
         let p = &found.proposals[0];
-        assert_eq!(p.to, Channel::Fixed(157), "{found:?}");
+        assert_eq!(p.to, Channel::Fixed(157).into(), "{found:?}");
         assert!(p.evidence.join("\n").contains("none of our radios"));
     }
 
@@ -519,7 +550,10 @@ mod t {
         let rows = vec![heard(0x31, 36, -60), heard(0x33, 149, -80)];
         scan(&mut all, rows.clone());
         // Its scan is not known, so it counts and 149 is better.
-        assert_eq!(propose(&all, LIMIT).proposals[0].to, Channel::Fixed(149));
+        assert_eq!(
+            propose(&all, LIMIT).proposals[0].to,
+            Channel::Fixed(149).into()
+        );
         put(
             &mut all[0].devices[1],
             "iwinfo.scan:w0",
@@ -560,7 +594,10 @@ mod t {
         }
         assert!(propose(&all, LIMIT).proposals.is_empty());
         all[0].devices[1].responses["hostapd.get_status:w0"]["status"] = json!("DISABLED");
-        assert_eq!(propose(&all, LIMIT).proposals[0].to, Channel::Fixed(149));
+        assert_eq!(
+            propose(&all, LIMIT).proposals[0].to,
+            Channel::Fixed(149).into()
+        );
     }
 
     #[test]
@@ -586,6 +623,277 @@ mod t {
         }
         let why = reason(&propose(&all, LIMIT), "ap-one/radio0");
         assert!(why.contains("none of ours"), "{why}");
+    }
+
+    // --- A narrower width ---
+
+    /// Not busy enough for a channel, and quiet enough to lose half of the width.
+    const WIDE: Ap = Ap { others: 30, ..ONE };
+
+    const BOTH: Limits = Limits {
+        airtime: Some(40.0),
+        retry: Some(30.0),
+    };
+
+    fn retry(limit: f64) -> Limits {
+        Limits {
+            airtime: None,
+            retry: Some(limit),
+        }
+    }
+
+    fn htmode(text: &str) -> Setting {
+        HtMode::parse(text).unwrap().into()
+    }
+
+    fn width_reason(found: &Outcome, subject: &str) -> String {
+        assert!(!found.proposals.iter().any(|p| p.subject() == subject));
+        let mut all = found.skipped.iter().filter(|s| s.subject == subject);
+        let reason = all.find_map(|s| s.reason.strip_prefix("width: "));
+        reason.expect(subject).to_string()
+    }
+
+    #[test]
+    fn the_width_proposal_says_why() {
+        let found = propose(&site(&[WIDE, TWO], T0), BOTH);
+        let p = &found.proposals[0];
+        assert_eq!(p.address(), "wireless.radio0.htmode");
+        assert_eq!((p.from, p.to), (htmode("HE80"), htmode("HE40")));
+        assert_eq!(p.clients, [Mac::parse(&mac(0x21)).unwrap()]);
+        assert_eq!(p.metric, Metric::RadioRetry);
+        assert!((p.below - 30.0).abs() < 1e-9);
+        assert!((p.baseline.median - 40.0).abs() < 1e-9);
+        assert_eq!(p.baseline.samples, 12);
+        let guard = Guard {
+            metric: Metric::AirtimeBusy,
+            subject: "ap-one/radio0".to_string(),
+            below: 70.0,
+        };
+        assert_eq!(p.guards, [guard]);
+        assert_eq!(
+            p.evidence[..3],
+            [
+                "the retry index of the radio is 40.0% (median of 12 intervals, p10 40.0%, p90 \
+                 40.0%), your limit is 30.0%",
+                "in the present 80 MHz: 2 transmitters of others, the strongest at -60 dBm and 0 \
+                 of our radios",
+                "in the 40 MHz that stay: 1 transmitters of others, the strongest at -60 dBm and \
+                 0 of our radios",
+            ]
+        );
+        assert!(p.evidence[3].starts_with("scan of "), "{}", p.evidence[3]);
+        assert_eq!(
+            p.evidence[4..],
+            [
+                "the highest speed falls to about half",
+                "the cause is not proven: clients that are far away also cause retries",
+            ]
+        );
+        // The channel says why it has none.
+        let own: Vec<&str> = found
+            .skipped
+            .iter()
+            .filter(|s| s.subject == "ap-one/radio0")
+            .map(|s| s.reason.as_str())
+            .collect();
+        assert_eq!(own.len(), 1, "{own:?}");
+        assert!(own[0].starts_with("no measured problem: others use 30.0%"));
+    }
+
+    #[test]
+    fn the_channel_comes_first() {
+        let busy = Ap { others: 50, ..ONE };
+        let all = site(std::slice::from_ref(&busy), T0);
+        let width = propose(&all, retry(30.0));
+        assert_eq!(width.proposals[0].to, htmode("HE40"), "{width:?}");
+        let found = propose(&all, BOTH);
+        assert_eq!(found.proposals.len(), 1);
+        assert_eq!(found.proposals[0].to, Channel::Fixed(149).into());
+        assert!(found.skipped.is_empty(), "{:?}", found.skipped);
+        // As much on 149 as here: no channel is better.
+        let mut all = site(&[busy], T0);
+        let mut rows = rows();
+        rows.extend([heard(0x34, 149, -80), heard(0x35, 149, -80)]);
+        scan(&mut all, rows);
+        let found = propose(&all, BOTH);
+        assert_eq!(found.proposals[0].to, htmode("HE40"), "{found:?}");
+        assert!(found.skipped[0].reason.contains("has fewer"), "{found:?}");
+        // Without the retry limit nothing is said about the width.
+        let found = propose(&all, LIMIT);
+        assert!(found.proposals.is_empty());
+        assert_eq!(found.skipped.len(), 1);
+        assert!(!found.skipped[0].reason.starts_with("width: "));
+    }
+
+    #[test]
+    fn each_gap_is_a_reason_for_no_width() {
+        type Edit = fn(&mut Vec<Snapshot>);
+        fn last(s: &mut [Snapshot]) -> &mut DeviceSnapshot {
+            &mut s[12].devices[0]
+        }
+        fn option(s: &mut [Snapshot], name: &str, value: &str) {
+            last(s).responses["uci.wireless"]["values"]["radio0"][name] = json!(value);
+        }
+        let cases: [(&str, Edit); 20] = [
+            ("client or mesh", |s| {
+                last(s).responses["network.wireless.status"]["radio0"]["interfaces"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"ifname": "w1", "config": {"mode": "mesh"}}));
+            }),
+            ("not known to be on air", |s| {
+                last(s).responses["hostapd.get_status:w0"]["status"] = json!("DISABLED");
+            }),
+            ("frequencies are not known", |s| {
+                last(s).responses["iwinfo.info:w0"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("htmode");
+            }),
+            ("MAC address", |s| last(s).id = None),
+            ("name of the radio", |s| {
+                let status = &mut last(s).responses["network.wireless.status"];
+                let radio = status["radio0"].take();
+                *status = json!({"radio 0": radio});
+            }),
+            ("uci.wireless is not known", |s| {
+                last(s).responses.remove("uci.wireless");
+            }),
+            ("width in the config", |s| option(s, "htmode", "HE40")),
+            ("6 GHz is not supported", |s| {
+                last(s).responses["hostapd.get_status:w0"]["freq"] = json!(5975);
+                last(s).responses["iwinfo.info:w0"]["center_chan1"] = json!(7);
+            }),
+            ("the channel is automatic", |s| option(s, "channel", "auto")),
+            ("not the channel on air", |s| option(s, "channel", "40")),
+            ("not one that wrtscope can change", |s| {
+                option(s, "htmode", "he80");
+            }),
+            ("11 intervals on this channel with a retry index", |s| {
+                s.remove(1);
+            }),
+            ("no scan", |s| {
+                s[0].devices[0].responses.remove("iwinfo.scan:w0");
+            }),
+            ("no scan", |s| {
+                s[0].taken_ms = s[12].taken_ms - MAX_SCAN_AGE_MS - 1
+            }),
+            ("no other network", |s| scan(s, Vec::new())),
+            ("no other network", |s| scan(s, vec![heard(0x31, 44, -83)])),
+            ("no other network", |s| scan(s, vec![heard(0x12, 44, -40)])),
+            ("cannot be read", |s| {
+                scan(s, vec![heard(0x31, 44, -60), json!({})])
+            }),
+            ("not a part of the present one", |s| {
+                for snapshot in s {
+                    snapshot.devices[0].responses["iwinfo.info:w0"]["center_chan1"] = json!(44);
+                }
+            }),
+            ("only in the part that would be dropped", |s| {
+                scan(s, vec![heard(0x31, 36, -60), heard(0x33, 149, -80)]);
+            }),
+        ];
+        for (part, edit) in cases {
+            let mut all = site(&[WIDE, TWO], T0);
+            edit(&mut all);
+            let found = propose(&all, retry(30.0));
+            let subject = if part == "name of the radio" {
+                "ap-one/radio 0"
+            } else {
+                "ap-one/radio0"
+            };
+            let why = width_reason(&found, subject);
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        let only = |ap: Ap, limits: Limits| {
+            width_reason(&propose(&site(&[ap], T0), limits), "ap-one/radio0")
+        };
+        let narrow = Ap {
+            center: 36,
+            htmode: "HE20",
+            ..WIDE
+        };
+        assert_eq!(only(narrow, retry(30.0)), "the radio already uses 20 MHz");
+        assert_eq!(
+            only(WIDE, retry(40.1)),
+            "no measured problem: the retry index is 40.0%, the limit is 40.1%"
+        );
+        let blind = Ap {
+            client_airtime: false,
+            ..WIDE
+        };
+        assert!(only(blind, retry(30.0)).contains("airtime of our own clients is not known"));
+        // Busy 65% and our own 5%: exactly 70% at half the width.
+        let full = Ap { others: 60, ..ONE };
+        assert_eq!(
+            only(full, retry(30.0)),
+            "at half the width the radio could be busy 70% of the time"
+        );
+        // Two busy hours of many quiet ones are enough to refuse.
+        let mut all = site(&[WIDE], T0);
+        for (extra, snapshot) in (1..).zip(&mut all[11..]) {
+            let row = &mut snapshot.devices[0].responses["iwinfo.survey:w0"]["results"][0];
+            row["busy_time"] = json!(row["busy_time"].as_u64().unwrap() + extra * 405_000);
+        }
+        let why = width_reason(&propose(&all, retry(30.0)), "ap-one/radio0");
+        assert!(why.contains("could be busy"), "{why}");
+        // At the edge of both limits there is a proposal.
+        let edge = Ap { others: 59, ..ONE };
+        let found = propose(&site(&[edge], T0), retry(40.0));
+        assert_eq!(found.proposals.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn our_own_radios_in_the_dropped_part_count_when_they_can_be_in_range() {
+        let near = Ap {
+            mhz: 5220,
+            channel: 44,
+            center: 44,
+            htmode: "HE20",
+            ..TWO
+        };
+        let mut all = site(&[WIDE, near], T0);
+        scan(&mut all, vec![heard(0x31, 36, -60)]);
+        // Its scan is not known, so it can be in range.
+        let found = propose(&all, retry(30.0));
+        let p = &found.proposals[0];
+        assert_eq!(p.subject(), "ap-one/radio0", "{found:?}");
+        assert!(p.evidence[1].ends_with("and 1 of our radios"), "{p:?}");
+        assert!(p.evidence[2].ends_with("and 0 of our radios"), "{p:?}");
+        put(
+            &mut all[0].devices[1],
+            "iwinfo.scan:w0",
+            json!({"results": [heard(0x39, 36, -90)]}),
+        );
+        let why = width_reason(&propose(&all, retry(30.0)), "ap-one/radio0");
+        assert!(why.contains("only in the part"), "{why}");
+    }
+
+    #[test]
+    fn each_band_and_width_steps_down_once() {
+        let g2 = Ap {
+            mhz: 2437,
+            channel: 6,
+            center: 8,
+            htmode: "HT40",
+            ..WIDE
+        };
+        let mut all = site(&[g2], T0);
+        scan(
+            &mut all,
+            vec![json!({"bssid": mac(0x31), "mhz": 2462, "signal": -60})],
+        );
+        let found = propose(&all, retry(30.0));
+        assert_eq!(found.proposals[0].to, htmode("HT20"), "{found:?}");
+        let wide = Ap {
+            center: 50,
+            htmode: "HE160",
+            ..WIDE
+        };
+        let mut all = site(&[wide], T0);
+        scan(&mut all, vec![heard(0x31, 52, -60)]);
+        let found = propose(&all, retry(30.0));
+        assert_eq!(found.proposals[0].to, htmode("HE80"), "{found:?}");
     }
 
     // --- The commands ---
@@ -654,12 +962,13 @@ mod t {
             device: "ap-one".to_string(),
             mac: Mac::parse(&mac(1)).unwrap(),
             radio: RadioName::parse("radio0").unwrap(),
-            from: Channel::Fixed(36),
-            to: Channel::Fixed(149),
+            from: Channel::Fixed(36).into(),
+            to: Channel::Fixed(149).into(),
             approved: "--approve".to_string(),
             evidence: Vec::new(),
             prediction: None,
             undoes: None,
+            timer_s: None,
         }
     }
 
@@ -688,6 +997,54 @@ mod t {
         }
         assert!(home.store().changes().unwrap().0.is_empty());
         assert!(home.store().ledger().unwrap().0.is_empty());
+    }
+
+    fn add_retry_limit(home: &Home, value: &str) {
+        let path = home.0.path().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let with = format!("[improve]\nradio_retry_pct = {value}\n");
+        std::fs::write(&path, text.replace("[improve]\n", &with)).unwrap();
+    }
+
+    #[test]
+    fn a_width_proposal_and_its_dryrun() {
+        let snapshots = site(
+            &[WIDE, TWO],
+            now_unix_millis().unwrap() - 12 * QUARTER - 60_000,
+        );
+        let id = propose(&snapshots, BOTH).proposals[0].id.clone();
+        let home = Home::new(ASK, &snapshots);
+        add_retry_limit(&home, "30");
+        let (code, out, err) = home.run(&["apply", &id, "--dryrun"]);
+        assert_eq!(code, 0, "{err}");
+        for part in [
+            "wireless.radio0.htmode: HE80 -> HE40\n",
+            "expected: median radio.retry_index of ap-one/radio0 below 30.0% in the next 24 hours",
+            "must not get worse: airtime.busy of ap-one/radio0 stays below 70.0%",
+            "sets wireless.radio0.htmode to HE80 again",
+            "\"values\":{\"htmode\":\"HE40\"}",
+            "uci apply {\"rollback\":true,\"timeout\":90}",
+        ] {
+            assert!(out.contains(part), "{part}: {out}");
+        }
+        assert!(home.store().changes().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn the_retry_limit_is_checked() {
+        for bad in ["0.9", "101"] {
+            let home = Home::new(ASK, &[]);
+            add_retry_limit(&home, bad);
+            let (code, _, err) = home.run(&["propose"]);
+            assert_eq!(code, 2, "{bad}");
+            assert!(err.contains("radio_retry_pct must be 1 to 100"), "{err}");
+        }
+        for good in ["1", "100"] {
+            let home = Home::new(ASK, &[]);
+            add_retry_limit(&home, good);
+            let inventory = Inventory::load(&home.0.path().join("config.toml")).unwrap();
+            assert_eq!(inventory.retry_limit, good.parse().ok());
+        }
     }
 
     #[test]
