@@ -89,6 +89,10 @@ mod t {
         assert_eq!(at("-71"), Some(("wl1-ap0".to_string(), -71.0, View::Ap)));
         assert_eq!(at("-110").map(|h| h.1), Some(-110.0));
         assert_eq!(at("-1").map(|h| h.1), Some(-1.0));
+        // A line of the real daemon on 25.12.7.
+        let real = "usteer: usteer event=probe_req_accept node=hostapd.w0 \
+                    sta=02:00:00:00:00:01 signal=-60";
+        assert_eq!(heard(real), Some(("w0".to_string(), -60.0, View::Ap)));
         for signal in ["-111", "0", "255", "", "x", "-99999999999"] {
             assert_eq!(at(signal), None, "{signal}");
         }

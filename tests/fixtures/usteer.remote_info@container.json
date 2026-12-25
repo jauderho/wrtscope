@@ -1,0 +1,20 @@
+{
+  "x1": {
+    "bssid": "02:00:00:00:00:b2",
+    "ssid": "x2",
+    "freq": 2462,
+    "n_assoc": 0,
+    "noise": 0,
+    "load": 0,
+    "max_assoc": 0,
+    "roam_events": {
+      "source": 0,
+      "target": 0
+    },
+    "rrm_nr": [
+      "02:00:00:00:00:b2",
+      "x2",
+      "x3"
+    ]
+  }
+}

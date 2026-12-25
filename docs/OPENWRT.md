@@ -275,7 +275,7 @@ Everything here is read through ubus. "Base" means a normal image with LuCI.
 | Kernel files | `file.read`, exact paths | `/proc/stat`, thermal and hwmon sensors, `carrier_changes`, bridge port state | Base. Sensors vary |
 | Hostnames | DHCP leases file | Client names | The DHCP server only |
 | Events | `log.read` | hostapd, netifd, kernel and login messages | Base |
-| Steering | `dawn.get_hearing_map`, or `usteer.get_clients` with `usteer.remote_info` | Signal of one client at several APs at the same time | Optional: `dawn` (Measured) or `usteer` (Sourced) |
+| Steering | `dawn.get_hearing_map`, or `usteer.get_clients` with `usteer.remote_info` | Signal of one client at several APs at the same time | Optional: `dawn` (Measured) or `usteer` (Measured in a container) |
 | Neighbors | `iwinfo.scan` | Nearby BSSs with channel, width and signal | Base, opt-in |
 | PoE | `poe` ubus object, or `pse` in port status | Budget and per-port power | Optional: `realtek-poe`. `pse` is in netifd's main branch, not 25.12 |
 | WAN tracking | `mwan3.status` | State of each WAN interface, such as `online` or `offline` | Optional: `mwan3` (Sourced for 23.05, 24.10 and the main branch) |
@@ -732,7 +732,8 @@ radio replies of real access points, and on one access point (ath9k and ath10k).
 - The `uci.dawn` fixtures are of real devices. Those of `uci.usteer` and `uci.wifi_schedule` are
   the default files of the packages, read by `rpcd` in a container.
 - Rule 8 is silent for the default config of `usteer`. But by default `usteer` asks clients at
-  2.4 GHz to move to 5 GHz on the same access point (Sourced, current source).
+  2.4 GHz to move to 5 GHz on the same access point (Sourced). Its
+  defaults on 25.12.7 have this on (Measured).
 - A change of only the order of firewall sections is a note, with exit code 0.
 
 UCI identity, `inspect`, `diff`, `history`, `check`, and the rules that need one snapshot:
@@ -763,9 +764,11 @@ newest 100 snapshots, which is 25 hours at one each 15 minutes. Limits:
   same SSID names as OpenWrt (Measured).
 - `usteer.get_clients` names the node that hears a client, but not its BSSID or SSID. Both are in
   `usteer.remote_info`, so an ACL from before this reply was read needs an update. `usteer` keeps
-  the signal of a client that is not connected for 120 seconds by default. This is Sourced and
-  tested on built data only, because no sampled device runs `usteer`. If both daemons run, DAWN is
-  used.
+  the signal of a client that is not connected for 120 seconds by default. If both daemons run,
+  DAWN is used.
+- `usteer` was tested in two containers with OpenWrt 25.12.7: the real daemons, their messages over
+  IPv4 and IPv6, and `collect` over HTTPS with the read-only login (Measured). The Wi-Fi below them
+  was made up. No sampled access point runs `usteer`.
 
 Counter deltas, `series`, and rules 17 to 19, 21 to 24, 29 to 33 and 35.
 → verify: property tests show that no reset, reboot or roam produces a negative or invented
@@ -961,7 +964,7 @@ is missing, each is `INDET` with a reason that names what to run, set or install
 | Rule | Turned on by | Tested on |
 |---|---|---|
 | 16 | `collect --neighbors`, and an ACL from `config acl --neighbors` | Built data, and scans on real APs (ath79 and MT7622): 1.4 s on 2.4 GHz, 4 to 6 s on 5 GHz. One ath10k radio stopped sending (trap 9). The check after a scan came later and was tested on built data only |
-| 26 | Nothing. It reads lines that DAWN or `usteer` cause in the log | Recorded logs of real APs with DAWN. `usteer` lines are Sourced |
+| 26 | Nothing. It reads lines that DAWN or `usteer` cause in the log | Recorded logs of real APs with DAWN. The format of `usteer` lines was seen in a container |
 | 28 | Nothing. It reads the `poe` object when `realtek-poe` is installed | A made-up `poe` object in a container. Replies are Sourced |
 | 36 | `ping = "<IPv4>"` for the router, and an ACL from `config acl --ping <IPv4>` | OpenWrt 25.12.7 in a container. No real router |
 

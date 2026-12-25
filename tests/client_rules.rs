@@ -1142,6 +1142,32 @@ mod t {
         quiet(&roam_usteer(-80, &[(1, -40), (2, -79)], no_node), ALTERNATE);
     }
 
+    /// Replies of the real usteer in a container, where ap-two hears a client of ap-one at -60 dBm.
+    #[test]
+    fn recorded_usteer_replies() {
+        let read = |method: &str| -> Value {
+            let path = format!(
+                "{}/tests/fixtures/usteer.{method}@container.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let text = std::fs::read_to_string(path).unwrap();
+            // The names of this test.
+            let text = text.replace("02:00:00:00:00:0a", CLIENT);
+            serde_json::from_str(&text.replace("02:00:00:00:00:b2", &bssid(1))).unwrap()
+        };
+        let report = roam_usteer(-80, &[], |clients, nodes| {
+            *clients = read("get_clients");
+            *nodes = read("remote_info");
+            nodes["x1"]["ssid"] = json!("net-a");
+        });
+        fires(
+            &report,
+            ALTERNATE,
+            Severity::Info,
+            &["at ap-one -80.0 dBm, at ap-two -60.0 dBm, in 3 reads"],
+        );
+    }
+
     #[test]
     fn usteer_without_data() {
         // No other AP runs usteer, or its messages do not arrive.
