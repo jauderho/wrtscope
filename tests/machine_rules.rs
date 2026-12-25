@@ -2,9 +2,12 @@
 
 #[cfg(test)]
 mod t {
+    use std::collections::BTreeMap;
+
     use serde_json::{Map, Value, json};
-    use wrtscope::check::{Finding, Report, Severity, run};
+    use wrtscope::check::{Finding, Report, Severity, run, run_with};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
+    use wrtscope::thresholds::Thresholds;
 
     const SPEED: &str = "ap_health.port_speed_renegotiated";
     const PORTS: &str = "ap_health.port_errors_or_flaps_climbing";
@@ -580,6 +583,42 @@ mod t {
                 });
                 let _ = check(13, |_, r| r.set(source, value.clone()));
             }
+        }
+    }
+
+    /// Findings of `rule` with one limit from the config.
+    fn with_limit(site: &[Snapshot], rule: &str, key: &str, value: f64) -> Vec<Finding> {
+        let limits = Thresholds::new(&BTreeMap::from([(key.to_string(), value)])).unwrap();
+        let mut findings = run_with(site, &[], &[], &limits).findings;
+        findings.retain(|f| f.rule() == rule);
+        findings
+    }
+
+    #[test]
+    fn limits_from_the_config_are_used() {
+        let busy = step(1000, 3000, 9);
+        let cpu = make(13, |n, r| {
+            let past: u64 = busy[..usize::try_from(n).unwrap()].iter().sum();
+            r.text(
+                STAT,
+                format!("cpu  {past} 0 0 {} 0 0 0 0", n * 10_000 - past),
+            );
+        });
+        let key = "cpu_baseline_delta_pct";
+        assert_eq!(with_limit(&cpu, CPU, key, 20.0).len(), 1);
+        assert!(with_limit(&cpu, CPU, key, 21.0).is_empty());
+
+        let mesh = make(6, |_, r| r.uplink(-70, -94));
+        let weak = with_limit(&mesh, MESH, "mesh_min_snr_db", 24.5);
+        assert!(weak[0].falsifier().contains("24.5 dB"), "{weak:?}");
+        assert!(with_limit(&mesh, MESH, "mesh_min_snr_db", 24.0).is_empty());
+
+        let hot = make(1, |_, r| r.text(TEMP, 80_000));
+        for (limit, severity) in [(80.0, Severity::Warn), (90.0, Severity::Info)] {
+            let found = with_limit(&hot, HEAT, "device_temp_warn_c", limit);
+            assert_eq!(found[0].severity(), severity);
+            let text = found[0].evidence().join("\n");
+            assert!(text.contains(&format!("{limit} C to warn")), "{text}");
         }
     }
 }

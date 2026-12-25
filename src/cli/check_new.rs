@@ -7,9 +7,10 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use wrtscope::check::{self, Finding, Indeterminate, Severity};
 use wrtscope::store::{SnapshotRef, Store, StoreError};
+use wrtscope::thresholds::Changed;
 use wrtscope::types::utc;
 
-use super::{CLEAN, CONTENT, Ctx, assess, finding_text, indeterminate_text, json, warn};
+use super::{CLEAN, CONTENT, Ctx, Hidden, Policy, assess, indeterminate_text, json, warn};
 
 const HOUR_MS: u64 = 3_600_000;
 /// How long before the newest snapshot the compared state is.
@@ -26,6 +27,11 @@ struct Output<'a> {
     not_known_now: Vec<&'a Finding>,
     indeterminate: Vec<&'a Indeterminate>,
     unchanged: usize,
+    /// All quiet findings of now, not only the new ones.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    quiet: Vec<Hidden<'a>>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    limits: &'a [Changed],
 }
 
 fn length(ms: u64) -> String {
@@ -44,7 +50,8 @@ fn newest(store: &Store, list: &[SnapshotRef]) -> Result<u64> {
     bail!("no snapshot is recorded that can be read")
 }
 
-pub(super) fn run(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
+pub(super) fn run(ctx: &Ctx, out: &mut String, all: bool, as_json: bool) -> Result<u8> {
+    let inventory = ctx.inventory()?;
     let (store, list) = ctx.snapshots()?;
     let oldest = list.first().context("no snapshot is recorded")?.taken_ms;
     let newest = newest(&store, &list)?;
@@ -58,16 +65,27 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
         );
     };
     // First the earlier state: its snapshots are dropped before those of now are loaded.
-    let before = assess(ctx, Some(&store), old, Some(cut))?;
+    let before = assess(ctx, Some(&store), old, Some(cut), &inventory.thresholds)?;
     let Some(compared) = before.newest_ms else {
         bail!("each snapshot that is 24 h older than the newest one cannot be read");
     };
-    let now = assess(ctx, Some(&store), &list, None)?;
-    let delta = check::compare(
+    let now = assess(ctx, Some(&store), &list, None, &inventory.thresholds)?;
+    let mut delta = check::compare(
         &before.report,
         &now.report,
         before.reached.is_subset(&now.reached),
     );
+    let policy = Policy::new(&inventory, now.newest_ms);
+    if as_json || !all {
+        for list in [
+            &mut delta.new,
+            &mut delta.worse,
+            &mut delta.gone,
+            &mut delta.not_known_now,
+        ] {
+            list.retain(|f| !policy.is_quiet(f));
+        }
+    }
     let age = newest.saturating_sub(compared);
     let gap = (age > GAP_MS).then(|| {
         format!(
@@ -76,7 +94,11 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
             length(age)
         )
     });
-    let warns = !delta.worse.is_empty() || delta.new.iter().any(|f| f.severity() == Severity::Warn);
+    let warns = delta
+        .new
+        .iter()
+        .chain(&delta.worse)
+        .any(|f| f.severity() == Severity::Warn && !policy.is_quiet(f));
     if as_json {
         if let Some(note) = &gap {
             warn(note);
@@ -91,6 +113,8 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
                 not_known_now: delta.not_known_now,
                 indeterminate: delta.indeterminate,
                 unchanged: delta.unchanged,
+                quiet: policy.hidden(&now.report.findings),
+                limits: &policy.limits,
             },
         )?;
     } else {
@@ -104,10 +128,10 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
             && delta.not_known_now.is_empty()
             && delta.indeterminate.is_empty();
         for finding in &delta.new {
-            finding_text(out, "NEW ", finding)?;
+            policy.finding_text(out, "NEW ", finding)?;
         }
         for finding in &delta.worse {
-            finding_text(out, "WORSE ", finding)?;
+            policy.finding_text(out, "WORSE ", finding)?;
         }
         for (label, findings) in [
             ("GONE", &delta.gone),
@@ -123,6 +147,7 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
             writeln!(out, "nothing is new")?;
         }
         writeln!(out, "{} findings are unchanged", delta.unchanged)?;
+        policy.summary_text(out, &now.report.findings, all)?;
     }
     Ok(if warns { CONTENT } else { CLEAN })
 }

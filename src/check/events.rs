@@ -29,7 +29,6 @@ const RADAR_WARN: usize = 3;
 const DFS_SPANS: [(u64, u64); 2] = [(5250, 5350), (5470, 5725)];
 const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 24 * HOUR_MS;
-const REVERSALS: usize = 4;
 /// Lines of one link loss are closer together than this.
 const SAME_LOSS_MS: u64 = 60_000;
 /// Uptime is in whole seconds, and the calls of a snapshot take some time.
@@ -271,7 +270,7 @@ fn peak(list: &[Reversal]) -> Option<(usize, u64, u64)> {
     best
 }
 
-fn ping_pong(report: &mut Report, nodes: &[Node], logs: &[DeviceLog], now: u64) {
+fn ping_pong(report: &mut Report, nodes: &[Node], logs: &[DeviceLog], now: u64, limit: f64) {
     let aps: Vec<&Node> = nodes
         .iter()
         .filter(|n| n.radios.is_err() || ap_count(std::slice::from_ref(*n)) > 0)
@@ -288,7 +287,7 @@ fn ping_pong(report: &mut Report, nodes: &[Node], logs: &[DeviceLog], now: u64) 
     if logs.len() >= 2 {
         let gap = logs.iter().any(|l| gaps(l) > 0);
         for (mac, client) in roams(logs) {
-            ping_pong_of(report, &mac, &client, logs, gap, &mut named);
+            ping_pong_of(report, (&mac, &client), logs, gap, limit, &mut named);
         }
     }
     for node in aps {
@@ -298,12 +297,16 @@ fn ping_pong(report: &mut Report, nodes: &[Node], logs: &[DeviceLog], now: u64) 
     }
 }
 
+fn number(count: usize) -> f64 {
+    f64::from(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
 fn ping_pong_of<'a>(
     report: &mut Report,
-    mac: &Mac,
-    client: &Roams,
+    (mac, client): (&Mac, &Roams),
     logs: &'a [DeviceLog],
     gap: bool,
+    limit: f64,
     named: &mut BTreeSet<&'a str>,
 ) {
     let (mut most, mut found) = (0, false);
@@ -315,7 +318,7 @@ fn ping_pong_of<'a>(
         let (Some(a), Some(b)) = (logs.get(devices.0), logs.get(devices.1)) else {
             continue;
         };
-        if count < REVERSALS {
+        if number(count) < limit {
             continue;
         }
         found = true;
@@ -328,7 +331,7 @@ fn ping_pong_of<'a>(
             .filter(|r| first <= r.at_ms && r.at_ms <= last)
             .count();
         let mut evidence = vec![
-            format!("{count} reversals in one hour; threshold: {REVERSALS}"),
+            format!("{count} reversals in one hour; threshold: {limit}"),
             format!("{in_peak} roams in that hour"),
             window("peak", [first, last]),
             format!(
@@ -350,11 +353,13 @@ fn ping_pong_of<'a>(
                 a.name, b.name
             ),
             evidence,
-            "Complete logs in which this client has fewer than 4 reversals in each hour \
-             disprove this.",
+            &format!(
+                "Complete logs in which this client has fewer than {limit} reversals in each hour \
+             disprove this."
+            ),
         );
     }
-    if !found && client.unordered > 0 && most + 2 * client.unordered >= REVERSALS {
+    if !found && client.unordered > 0 && number(most + 2 * client.unordered) >= limit {
         report.unknown(
             PING_PONG,
             format!(
@@ -901,6 +906,7 @@ pub(super) fn run(
     snapshots: &[Snapshot],
     tracks: &[Track],
     logs: &[DeviceLog],
+    ping_pong_limit: f64,
 ) {
     let newest = snapshots.last();
     let now = newest.map_or(0, |s| s.taken_ms);
@@ -925,7 +931,7 @@ pub(super) fn run(
     for node in &nodes {
         dfs_radar(report, node, logs, now);
     }
-    ping_pong(report, &nodes, logs, now);
+    ping_pong(report, &nodes, logs, now, ping_pong_limit);
     let mut routers = devices.iter().filter(|d| d.role == "router").peekable();
     if routers.peek().is_none() {
         report.unknown(

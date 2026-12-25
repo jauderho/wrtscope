@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
+use super::clients::level;
 use super::{Node, Report, Severity, ap_count, events};
 use crate::events::DeviceLog;
 use crate::radio::{self, Air, Band, Iface, Missing, Radio, reply};
 use crate::record::DeviceSnapshot;
 use crate::registry::{Source, UciPackage};
+use crate::thresholds::Thresholds;
 use crate::uci::{self, Section};
 
 pub(super) const CHANNEL_AUTO: &str = "governance.channel_auto";
@@ -23,13 +25,11 @@ pub(super) const HYGIENE: &str = "governance.wlan_protocol_hygiene";
 pub(super) const OPTIMIZER: &str = "governance.optimizer_state";
 pub(super) const FIRMWARE: &str = "governance.firmware_skew";
 
-/// The 5 GHz power must be this much above the 2.4 GHz power.
-const BAND_GAP_DB: i64 = 6;
 /// This many AP SSIDs on one radio are too many.
 const MANY_SSIDS: usize = 4;
 const NO_UCI: &str = "uci.wireless has no data for this radio";
 
-pub(super) fn run(report: &mut Report, nodes: &[Node], logs: &[DeviceLog]) {
+pub(super) fn run(report: &mut Report, nodes: &[Node], logs: &[DeviceLog], limits: &Thresholds) {
     let aps = ap_count(nodes);
     for node in nodes {
         for radio in node.active() {
@@ -54,7 +54,7 @@ pub(super) fn run(report: &mut Report, nodes: &[Node], logs: &[DeviceLog]) {
             }
         }
     }
-    band_imbalance(report, nodes, aps);
+    band_imbalance(report, nodes, aps, limits.band_power_delta_db);
     for node in nodes {
         for radio in node.active() {
             overlap_2g(report, node, radio);
@@ -327,7 +327,7 @@ fn tx_power(report: &mut Report, node: &Node, radio: &Radio) {
     }
 }
 
-fn band_imbalance(report: &mut Report, nodes: &[Node], aps: usize) {
+fn band_imbalance(report: &mut Report, nodes: &[Node], aps: usize, limit: f64) {
     let mut dual = false;
     for node in nodes {
         for radio in node.active() {
@@ -359,7 +359,7 @@ fn band_imbalance(report: &mut Report, nodes: &[Node], aps: usize) {
             report.unknown(BAND_IMBALANCE, reason);
             continue;
         };
-        if high.saturating_sub(low) >= BAND_GAP_DB {
+        if level(high.saturating_sub(low)) >= limit {
             continue;
         }
         report.find(
@@ -374,10 +374,10 @@ fn band_imbalance(report: &mut Report, nodes: &[Node], aps: usize) {
                 node.name()
             ),
             vec![
-                format!("2.4 GHz {low} dBm, 5 GHz {high} dBm, wanted gap {BAND_GAP_DB} dB"),
+                format!("2.4 GHz {low} dBm, 5 GHz {high} dBm, wanted gap {limit} dB"),
                 "conducted power; antenna gain is not known".to_string(),
             ],
-            "A 5 GHz power at least 6 dB above the 2.4 GHz power disproves this.",
+            &format!("A 5 GHz power at least {limit} dB above the 2.4 GHz power disproves this."),
         );
     }
     if !dual {

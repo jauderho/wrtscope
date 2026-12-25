@@ -611,4 +611,136 @@ mod t {
         );
         assert_eq!(new("ap: no log is recorded", log), 1);
     }
+
+    impl Home {
+        fn config(&self, text: &str) {
+            let path = self.0.path().join("config.toml");
+            let old = std::fs::read_to_string(&path).expect("read");
+            std::fs::write(&path, format!("{old}{text}")).expect("write");
+        }
+    }
+
+    fn quiet_rule(text: &str, until: &str) -> String {
+        format!(
+            "[[quiet]]\nrule = \"{UPLINK}\"\nmatch = \"{text}\"\nwhy = \"old switch\"\n\
+             until = \"{until}\"\n"
+        )
+    }
+
+    #[test]
+    fn check_counts_a_quiet_finding_and_does_not_warn() {
+        let home = Home::full(|_, one, _| one.slow_port = true);
+        let plain = home.run(&["check"]);
+        assert_eq!(plain.code, 1, "{}", plain.out);
+        assert!(!plain.out.contains("quiet"), "{}", plain.out);
+        home.config(&quiet_rule("ap-one lan1", "2026-12-31"));
+
+        let run = home.run(&["check"]);
+        assert_eq!(run.code, 0, "{}", run.out);
+        assert!(!run.out.contains(UPLINK), "{}", run.out);
+        assert!(
+            has(&run, "1 finding is quiet, --all shows it"),
+            "{}",
+            run.out
+        );
+
+        let run = home.run(&["check", "--all"]);
+        assert_eq!(run.code, 0, "{}", run.out);
+        assert!(
+            has(&run, &format!("QUIET WARN {UPLINK}: ap-one lan1")),
+            "{}",
+            run.out
+        );
+        assert!(
+            run.out
+                .contains("\n  quiet (until 2026-12-31): old switch\n"),
+            "{}",
+            run.out
+        );
+        assert!(!run.out.contains("matches no finding"), "{}", run.out);
+
+        let run = home.run(&["check", "--json"]);
+        assert_eq!(run.code, 0, "{}", run.out);
+        let json: Value = serde_json::from_str(&run.out).expect("JSON");
+        assert_eq!(json["quiet"][0]["rule"], UPLINK);
+        assert_eq!(json["quiet"][0]["why"], "old switch");
+        assert_eq!(json["quiet"][0]["until"], "2026-12-31");
+        let shown = json["findings"].as_array().expect("list");
+        assert!(shown.iter().all(|f| f["rule"] != UPLINK), "{json}");
+    }
+
+    #[test]
+    fn a_quiet_rule_for_another_device_or_one_that_ended_hides_nothing() {
+        let home = Home::full(|_, one, _| one.slow_port = true);
+        home.config(&quiet_rule("ap-two", "2026-12-31"));
+        // The newest snapshot is of 3 January.
+        home.config(&quiet_rule("ap-one", "2026-01-02"));
+        let run = home.run(&["check", "--all"]);
+        assert_eq!(run.code, 1, "{}", run.out);
+        assert!(
+            has(&run, &format!("WARN {UPLINK}: ap-one lan1")),
+            "{}",
+            run.out
+        );
+        let note = "\n  a quiet rule for this ended after 2026-01-02: old switch\n";
+        assert!(run.out.contains(note), "{}", run.out);
+        let unused = format!("quiet rule 1: {UPLINK} with \"ap-two\" matches no finding now");
+        assert!(has(&run, &unused), "{}", run.out);
+        assert!(!run.out.contains("quiet rule 2"), "{}", run.out);
+        assert!(!run.out.contains("finding is quiet"), "{}", run.out);
+    }
+
+    #[test]
+    fn check_new_leaves_out_quiet_findings() {
+        // New on ap-one, gone on ap-two.
+        let home = Home::full(|n, one, two| {
+            one.slow_port = n == NEWEST;
+            two.slow_port = n <= CUT;
+        });
+        let run = home.new_text();
+        assert_eq!(run.code, 1, "{}", run.out);
+        assert!(has(&run, &format!("GONE {UPLINK}: ap-two")), "{}", run.out);
+        home.config(&quiet_rule("lan1", "2026-12-31"));
+
+        let run = home.new_text();
+        assert_eq!(run.code, 0, "{}", run.out);
+        assert!(!run.out.contains(UPLINK), "{}", run.out);
+        assert!(has(&run, "1 finding is quiet"), "{}", run.out);
+
+        let run = home.run(&["check", "--new", "--all"]);
+        assert_eq!(run.code, 0, "{}", run.out);
+        assert!(
+            has(&run, &format!("QUIET NEW WARN {UPLINK}: ap-one lan1")),
+            "{}",
+            run.out
+        );
+        assert!(has(&run, &format!("GONE {UPLINK}: ap-two")), "{}", run.out);
+
+        let json = home.new_json();
+        let new = json["new"].as_array().expect("list");
+        assert!(new.iter().all(|f| f["rule"] != UPLINK), "{json}");
+        assert_eq!(json["gone"], json!([]));
+        assert_eq!(json["quiet"][0]["rule"], UPLINK);
+    }
+
+    #[test]
+    fn limits_of_the_config_are_used_and_printed() {
+        let home = Home::full(|_, one, _| one.weak_clients = 1);
+        let weak = "WARN coverage.client_signal_sustained";
+        assert!(home.run(&["check"]).out.contains(weak));
+        home.config("[thresholds]\nclient_signal_dbm = -84\n");
+        let line = "limit from the config: client_signal_dbm -84 (default -72)";
+        for args in [&["check"][..], &["check", "--new"]] {
+            let run = home.run(args);
+            assert!(!run.out.contains(weak), "{}", run.out);
+            assert!(has(&run, line), "{}", run.out);
+        }
+        // The state of the day before is judged with the same limits, so nothing is gone.
+        assert!(has(&home.new_text(), "nothing is new"));
+        let limits = json!([{"key": "client_signal_dbm", "value": -84.0, "default": -72.0}]);
+        assert_eq!(home.new_json()["limits"], limits);
+        let run = home.run(&["check", "--json"]);
+        let json: Value = serde_json::from_str(&run.out).expect("JSON");
+        assert_eq!(json["limits"], limits);
+    }
 }

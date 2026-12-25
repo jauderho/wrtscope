@@ -3,9 +3,12 @@
 
 #[cfg(test)]
 mod t {
+    use std::collections::BTreeMap;
+
     use serde_json::{Value, json};
-    use wrtscope::check::{Finding, Report, Severity, run};
+    use wrtscope::check::{Finding, Report, Severity, run, run_with};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
+    use wrtscope::thresholds::Thresholds;
     use wrtscope::types::Mac;
 
     const UNEVEN: &str = "capacity.client_load_uneven";
@@ -844,5 +847,28 @@ mod t {
         all[1].devices[0].connect_error = Some("refused".to_string());
         let report = check(&all);
         assert!(says(only(&report, MEMORY), "2026-01-10T12:00:00Z"));
+    }
+
+    /// Findings of `rule` with one limit from the config.
+    fn with_limit(site: &[Snapshot], rule: &str, key: &str, value: f64) -> Vec<Finding> {
+        let limits = Thresholds::new(&BTreeMap::from([(key.to_string(), value)])).unwrap();
+        let mut findings = run_with(site, &[], &[], &limits).findings;
+        findings.retain(|f| f.rule() == rule);
+        findings
+    }
+
+    #[test]
+    fn limits_from_the_config_are_used() {
+        let full = site(&[ap(1, 60, 12), ap(2, 10, 4)], READS);
+        let found = with_limit(&full, UNEVEN, "radio_busy_pct", 60.0);
+        assert!(found[0].falsifier().contains("below 60%"), "{found:?}");
+        assert!(with_limit(&full, UNEVEN, "radio_busy_pct", 61.0).is_empty());
+
+        let air = crowded(&at_36(), rows(&[5220, 5240]));
+        assert_eq!(
+            with_limit(&air, WIDE, "airtime_not_self_pct", 50.0).len(),
+            1
+        );
+        assert!(with_limit(&air, WIDE, "airtime_not_self_pct", 51.0).is_empty());
     }
 }

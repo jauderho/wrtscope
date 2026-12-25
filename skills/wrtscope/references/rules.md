@@ -1,7 +1,8 @@
 # Rules
 
 One section for each rule that `wrtscope check` can report. `wrtscope explain <RULE>`
-prints one section. The thresholds are not calibrated.
+prints one section. The thresholds are the defaults, and they are not calibrated. The owner can
+change some of them in the config. `check` then prints them.
 
 Words used below:
 

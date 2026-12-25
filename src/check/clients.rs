@@ -12,6 +12,7 @@ use crate::series::{
     Airtime, ClientDelta, ClientPoint, Shot, Sum, Track, airtime, client_counts, client_deltas,
     client_points, hourly, median, percent,
 };
+use crate::thresholds::Thresholds;
 use crate::types::{IfName, Mac};
 
 pub(super) const AP_RETRY: &str = "capacity.ap_retry_share";
@@ -40,16 +41,12 @@ const HOUR_PACKETS: u64 = 200;
 /// One bad hour or two can be one event.
 const AP_HOURS: usize = 3;
 /// Above the retry level of an ordinary cell. Not yet calibrated, so Info.
-const AP_RETRY_PERCENT: f64 = 10.0;
 /// The same reason as for an hour, for one interval of one radio.
 const RADIO_PACKETS: u64 = 100;
 /// 90 minutes of traffic, so that one burst does not decide.
 const RADIO_INTERVALS: usize = 6;
-const RADIO_RETRY_PERCENT: f64 = 10.0;
 /// 90 minutes on one channel.
 pub(super) const AIR_INTERVALS: usize = 6;
-/// Other users hold this much of the air: our own clients notice it.
-pub(super) const NOT_SELF_PERCENT: f64 = 40.0;
 /// Not calibrated. At this level the waiting time of each frame grows fast.
 pub(crate) const BUSY_PERCENT: f64 = 70.0;
 /// Up to this number, each affected client of a device has its own finding. Above it, the
@@ -58,8 +55,6 @@ const NAMED_CLIENTS: usize = 5;
 /// One sample says nothing about an hour.
 const HOUR_SAMPLES: usize = 2;
 const SIGNAL_HOURS: usize = 3;
-/// Below this level high rates are not reliable. Also the weak end of rule 24.
-const WEAK_DBM: i64 = -72;
 /// Two hours of samples.
 const RATE_SAMPLES: usize = 8;
 /// The lowest OFDM rate and all CCK rates up to it.
@@ -70,8 +65,6 @@ const IDLE_MS: f64 = 10_000.0;
 /// Fewer packets give no index for one client.
 const CLIENT_PACKETS: u64 = 50;
 const CLIENT_INTERVALS: usize = 8;
-/// Twice the radio level: one client is noisier than a radio.
-const CLIENT_RETRY_PERCENT: f64 = 20.0;
 /// A smaller difference is within the noise of signal values.
 pub(crate) const BETTER_DB: i64 = 6;
 const ALTERNATE_READS: usize = 3;
@@ -140,7 +133,7 @@ fn float(n: u64) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
-fn level(dbm: i64) -> f64 {
+pub(super) fn level(dbm: i64) -> f64 {
     f64::from(i32::try_from(dbm).unwrap_or(i32::MIN))
 }
 
@@ -155,7 +148,7 @@ fn retry_notes(used: &[Sum]) -> Vec<String> {
     notes
 }
 
-fn ap_retry(report: &mut Report, device: &History) {
+fn ap_retry(report: &mut Report, device: &History, limit: f64) {
     let hours: Vec<(u64, Sum)> = hourly(device.deltas.iter().map(|d| (d.at_ms, d)))
         .into_iter()
         .filter(|(hour, _)| *hour < device.newest_hour)
@@ -176,14 +169,14 @@ fn ap_retry(report: &mut Report, device: &History) {
     let Some(middle) = median(hours.iter().filter_map(|(_, s)| s.index())) else {
         return;
     };
-    if middle <= AP_RETRY_PERCENT {
+    if middle <= limit {
         return;
     }
     let used: Vec<Sum> = hours.iter().map(|(_, s)| *s).collect();
     let mut evidence = vec![
         format!(
             "median retry index {middle:.1}% of {} settled UTC hours, threshold above \
-             {AP_RETRY_PERCENT:.1}%",
+             {limit:.1}%",
             used.len()
         ),
         window(
@@ -203,7 +196,7 @@ fn ap_retry(report: &mut Report, device: &History) {
         Severity::Info,
         format!("{name}: many transmissions are retried"),
         evidence,
-        "Later settled hours with a median index of 10% or less disprove this.",
+        &format!("Later settled hours with a median index of {limit}% or less disprove this."),
     );
 }
 
@@ -240,7 +233,7 @@ fn expected(device: &History) -> BTreeSet<String> {
     device.radios.clone().unwrap_or_default()
 }
 
-fn radio_retry(report: &mut Report, device: &History) {
+fn radio_retry(report: &mut Report, device: &History, limit: f64) {
     let mut intervals: BTreeMap<(&str, u64), Vec<&ClientDelta>> = BTreeMap::new();
     // All deltas of one interval have the same time.
     for delta in &device.deltas {
@@ -270,7 +263,7 @@ fn radio_retry(report: &mut Report, device: &History) {
         let Some(middle) = median(values.iter().copied()) else {
             continue;
         };
-        if middle < RADIO_RETRY_PERCENT {
+        if middle < limit {
             continue;
         }
         let low = values.iter().copied().fold(f64::INFINITY, f64::min);
@@ -279,7 +272,7 @@ fn radio_retry(report: &mut Report, device: &History) {
         let mut evidence = vec![
             format!(
                 "median retry index {middle:.1}% (min {low:.1}%, max {high:.1}%) of {} intervals \
-                 with {RADIO_PACKETS} packets, threshold {RADIO_RETRY_PERCENT:.1}%",
+                 with {RADIO_PACKETS} packets, threshold {limit:.1}%",
                 used.len()
             ),
             window("sample", used.iter().map(|(at, _)| *at)),
@@ -295,7 +288,7 @@ fn radio_retry(report: &mut Report, device: &History) {
             Severity::Info,
             format!("{name} {radio}: many transmissions are retried"),
             evidence,
-            "Later intervals with a median index below 10% disprove this.",
+            &format!("Later intervals with a median index below {limit}% disprove this."),
         );
     }
 }
@@ -339,7 +332,7 @@ pub(super) fn radio_not_self(track: &Track, radio: &str) -> Option<NotSelf> {
     not_self(air_groups(track).get(radio)?)
 }
 
-fn air(report: &mut Report, device: &History, track: &Track) {
+fn air(report: &mut Report, device: &History, track: &Track, limits: &Thresholds) {
     let mut groups = air_groups(track);
     for radio in expected(device) {
         groups.entry(radio).or_default();
@@ -349,13 +342,13 @@ fn air(report: &mut Report, device: &History, track: &Track) {
     short_radios(report, AIRTIME, name, &counts, AIR_INTERVALS);
     short_radios(report, RADIO_BUSY, name, &counts, AIR_INTERVALS);
     for (radio, samples) in &groups {
-        busy(report, device, track, radio, samples);
+        busy(report, device, track, (radio, samples), limits);
     }
     for (radio, samples) in &groups {
         let Some(found) = not_self(samples) else {
             continue;
         };
-        if found.median < NOT_SELF_PERCENT {
+        if found.median < limits.airtime_not_self_pct {
             continue;
         }
         let of = |value: &dyn Fn(&Airtime) -> Option<f64>| {
@@ -367,8 +360,8 @@ fn air(report: &mut Report, device: &History, track: &Track) {
         let mut evidence = vec![
             format!(
                 "median air time used by others {:.1}% of {} intervals at {} MHz, {width} MHz \
-                 wide, threshold {NOT_SELF_PERCENT:.1}%",
-                found.median, found.samples, found.frequency
+                 wide, threshold {:.1}%",
+                found.median, found.samples, found.frequency, limits.airtime_not_self_pct
             ),
             format!(
                 "median busy {:.1}%, median own tx {:.1}%",
@@ -395,7 +388,10 @@ fn air(report: &mut Report, device: &History, track: &Track) {
             severity,
             format!("{name} {radio}: others use much of the air time"),
             evidence,
-            "Later intervals on this channel with a median below 40% disprove this.",
+            &format!(
+                "Later intervals on this channel with a median below {}% disprove this.",
+                limits.airtime_not_self_pct
+            ),
         );
     }
 }
@@ -424,12 +420,19 @@ fn clients_on(device: &History, track: &Track, radio: &str, samples: &[Airtime])
 }
 
 /// The channel is full, no matter who fills it.
-fn busy(report: &mut Report, device: &History, track: &Track, radio: &str, samples: &[Airtime]) {
+fn busy(
+    report: &mut Report,
+    device: &History,
+    track: &Track,
+    (radio, samples): (&str, &[Airtime]),
+    limits: &Thresholds,
+) {
+    let limit = limits.radio_busy_pct;
     let Some(newest) = samples.last().filter(|_| samples.len() >= AIR_INTERVALS) else {
         return;
     };
     let of = |value: &dyn Fn(&Airtime) -> Option<f64>| median(samples.iter().filter_map(value));
-    let Some(middle) = of(&Airtime::busy_percent).filter(|m| *m >= BUSY_PERCENT) else {
+    let Some(middle) = of(&Airtime::busy_percent).filter(|m| *m >= limit) else {
         return;
     };
     let (Some(tx), Some(others)) = (
@@ -454,7 +457,7 @@ fn busy(report: &mut Report, device: &History, track: &Track, radio: &str, sampl
     let mut evidence = vec![
         format!(
             "median busy {middle:.1}% of {} intervals at {} MHz, {width} MHz wide, threshold \
-             {BUSY_PERCENT:.1}%",
+             {limit:.1}%",
             samples.len(),
             newest.frequency
         ),
@@ -466,15 +469,16 @@ fn busy(report: &mut Report, device: &History, track: &Track, radio: &str, sampl
         window("sample", samples.iter().map(|s| s.at_ms)),
     ];
     // Then the rule about others is a Warn, and this one adds only that the channel is full.
-    let severity =
-        if not_self(samples).is_some_and(|n| n.median >= NOT_SELF_PERCENT && !n.upper_bound) {
-            evidence.push(format!(
-                "{AIRTIME} has the main cause: others alone use much of the air time on this radio"
-            ));
-            Severity::Info
-        } else {
-            Severity::Warn
-        };
+    let severity = if not_self(samples)
+        .is_some_and(|n| n.median >= limits.airtime_not_self_pct && !n.upper_bound)
+    {
+        evidence.push(format!(
+            "{AIRTIME} has the main cause: others alone use much of the air time on this radio"
+        ));
+        Severity::Info
+    } else {
+        Severity::Warn
+    };
     evidence.push(
         "possible causes: many clients, slow clients, many SSIDs, neighbor networks".to_string(),
     );
@@ -483,7 +487,7 @@ fn busy(report: &mut Report, device: &History, track: &Track, radio: &str, sampl
         severity,
         format!("{} {radio}: the channel is almost full", device.name),
         evidence,
-        "Later intervals on this channel with a median below 70% disprove this.",
+        &format!("Later intervals on this channel with a median below {limit}% disprove this."),
     );
 }
 
@@ -588,7 +592,7 @@ struct Affected<'a> {
 struct Group {
     rule: &'static str,
     severity: Severity,
-    falsifier: &'static str,
+    falsifier: String,
     summary: String,
     /// The clients with enough data to be judged, when that is a useful number.
     judged: Option<usize>,
@@ -608,7 +612,7 @@ fn per_client(report: &mut Report, group: Group, mut affected: Vec<Affected>) {
                 group.severity,
                 one.summary,
                 one.evidence,
-                group.falsifier,
+                &group.falsifier,
             );
         }
         return;
@@ -657,14 +661,14 @@ fn per_client(report: &mut Report, group: Group, mut affected: Vec<Affected>) {
         group.severity,
         group.summary,
         evidence,
-        group.falsifier.to_string(),
+        group.falsifier,
     );
     report
         .findings
         .extend(finding.map(|f| Finding { key, ..f }));
 }
 
-fn signal(report: &mut Report, device: &History) {
+fn signal(report: &mut Report, device: &History, limit: f64) {
     let name = device.name;
     let mut best = 0;
     let mut judged = 0;
@@ -691,7 +695,7 @@ fn signal(report: &mut Report, device: &History) {
             continue;
         };
         judged += 1;
-        if middle > level(WEAK_DBM) {
+        if middle > limit {
             continue;
         }
         let times: Vec<u64> = hours
@@ -706,7 +710,7 @@ fn signal(report: &mut Report, device: &History) {
             evidence: vec![
                 format!(
                     "median of the hourly medians {middle:.1} dBm, {} samples in {} settled UTC \
-                     hours, threshold {WEAK_DBM} dBm or less",
+                     hours, threshold {limit} dBm or less",
                     hours.iter().map(|h| h.2).sum::<usize>(),
                     hours.len()
                 ),
@@ -720,14 +724,14 @@ fn signal(report: &mut Report, device: &History) {
     let group = Group {
         rule: SIGNAL,
         severity: Severity::Warn,
-        falsifier: "Later hours with a median signal above -72 dBm disprove this.",
+        falsifier: format!("Later hours with a median signal above {limit} dBm disprove this."),
         summary: format!(
             "{name}: the signal of {} clients stays weak",
             affected.len()
         ),
         judged: Some(judged),
         threshold: format!(
-            "threshold: median of the hourly medians {WEAK_DBM} dBm or less, in {SIGNAL_HOURS} \
+            "threshold: median of the hourly medians {limit} dBm or less, in {SIGNAL_HOURS} \
              settled UTC hours or more"
         ),
         times: "hour",
@@ -809,7 +813,7 @@ fn low_rate(report: &mut Report, device: &History) {
     let group = Group {
         rule: LOW_RATE,
         severity: Severity::Info,
-        falsifier: "Later samples with more than 20% above 6000 kbit/s disprove this.",
+        falsifier: "Later samples with more than 20% above 6000 kbit/s disprove this.".to_string(),
         summary: format!("{name}: the rate from {} clients stays low", affected.len()),
         judged: Some(judged),
         threshold: format!(
@@ -829,7 +833,7 @@ fn low_rate(report: &mut Report, device: &History) {
     }
 }
 
-fn client_retry(report: &mut Report, device: &History) {
+fn client_retry(report: &mut Report, device: &History, limit: f64) {
     let name = device.name;
     let points = by_client(device);
     let mut clients: BTreeMap<&Mac, Vec<&ClientDelta>> = BTreeMap::new();
@@ -863,7 +867,7 @@ fn client_retry(report: &mut Report, device: &History) {
             continue;
         };
         judged += 1;
-        if middle < CLIENT_RETRY_PERCENT {
+        if middle < limit {
             continue;
         }
         let seen = points.get(mac).map_or(&[][..], Vec::as_slice);
@@ -876,7 +880,7 @@ fn client_retry(report: &mut Report, device: &History) {
         let mut evidence = vec![
             format!(
                 "median retry index {middle:.1}% of {} intervals with {CLIENT_PACKETS} packets, \
-                 threshold {CLIENT_RETRY_PERCENT:.1}%",
+                 threshold {limit:.1}%",
                 deltas.len()
             ),
             window("sample", deltas.iter().map(|d| d.at_ms)),
@@ -899,14 +903,14 @@ fn client_retry(report: &mut Report, device: &History) {
     let group = Group {
         rule: CLIENT_RETRY,
         severity: Severity::Info,
-        falsifier: "Later intervals with a median index below 20% disprove this.",
+        falsifier: format!("Later intervals with a median index below {limit}% disprove this."),
         summary: format!(
             "{name}: many transmissions to {} clients are retried",
             affected.len()
         ),
         judged: Some(judged),
         threshold: format!(
-            "threshold: median retry index {CLIENT_RETRY_PERCENT:.1}% or more in \
+            "threshold: median retry index {limit:.1}% or more in \
              {CLIENT_INTERVALS} intervals or more with {CLIENT_PACKETS} packets"
         ),
         times: "sample",
@@ -1031,7 +1035,7 @@ fn no_map(track: &Track, newest: &Shot) -> String {
 /// Signals of this AP and of the other one, at one read.
 type Pairs = Vec<(u64, i64, i64)>;
 
-fn alternate(report: &mut Report, devices: &[(usize, History)], tracks: &[Track]) {
+fn alternate(report: &mut Report, devices: &[(usize, History)], tracks: &[Track], limit: f64) {
     let owners = bssids(tracks, |_| true);
     for (index, device) in devices {
         let name = device.name;
@@ -1094,7 +1098,7 @@ fn alternate(report: &mut Report, devices: &[(usize, History)], tracks: &[Track]
             let Some(ssid) = names.get(*read).and_then(|n| n.get(&point.ifname)) else {
                 continue;
             };
-            if own > WEAK_DBM {
+            if level(own) > limit {
                 continue;
             }
             let by_client = indexed
@@ -1122,7 +1126,7 @@ fn alternate(report: &mut Report, devices: &[(usize, History)], tracks: &[Track]
                 best.insert(mac, (difference, other, pairs));
             }
         }
-        alternate_findings(report, name, tracks, best);
+        alternate_findings(report, name, tracks, best, limit);
     }
 }
 
@@ -1132,9 +1136,10 @@ fn alternate_findings(
     name: &str,
     tracks: &[Track],
     best: BTreeMap<&Mac, (f64, usize, Pairs)>,
+    limit: f64,
 ) {
     let threshold = format!(
-        "threshold: {WEAK_DBM} dBm or less here, {BETTER_DB} dB or more better there, \
+        "threshold: {limit} dBm or less here, {BETTER_DB} dB or more better there, \
          {ALTERNATE_READS} reads"
     );
     let old_note = "the hearing map can hold old values, and shows how APs hear the client, not \
@@ -1172,7 +1177,8 @@ fn alternate_findings(
         rule: ALTERNATE,
         severity: Severity::Info,
         falsifier: "Later reads in which the other AP does not hear the client 6 dB better \
-                    disprove this.",
+                    disprove this."
+            .to_string(),
         summary: format!("{name}: other APs hear {} clients better", affected.len()),
         judged: None,
         threshold,
@@ -1182,7 +1188,7 @@ fn alternate_findings(
     per_client(report, group, affected);
 }
 
-pub(super) fn run(report: &mut Report, tracks: &[Track]) {
+pub(super) fn run(report: &mut Report, tracks: &[Track], limits: &Thresholds) {
     if tracks.is_empty() {
         for rule in RULES {
             report.unknown(rule, "no snapshot is recorded".to_string());
@@ -1207,14 +1213,14 @@ pub(super) fn run(report: &mut Report, tracks: &[Track]) {
         if !device.is_ap() {
             continue;
         }
-        ap_retry(report, &device);
-        radio_retry(report, &device);
-        air(report, &device, track);
+        ap_retry(report, &device, limits.ap_retry_pct);
+        radio_retry(report, &device, limits.radio_retry_pct);
+        air(report, &device, track, limits);
         silent(report, &device, track);
-        signal(report, &device);
+        signal(report, &device, limits.client_signal_dbm);
         low_rate(report, &device);
-        client_retry(report, &device);
+        client_retry(report, &device, limits.client_tx_retry_pct);
         devices.push((index, device));
     }
-    alternate(report, &devices, tracks);
+    alternate(report, &devices, tracks, limits.client_signal_dbm);
 }

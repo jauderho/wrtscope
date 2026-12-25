@@ -86,6 +86,26 @@ site = "home"
 # radio_retry_pct = 30      # retries of a radio that you call a problem, 1 to 100. The scale differs between drivers
 # client_signal_dbm = -72  # a client that its AP hears weaker than this is a problem, -95 to -40
 # refuse_weaker_than_dbm = -82 # an AP may refuse clients that it hears weaker than this, -90 to -75. Needs a week of data
+
+# [thresholds]                # limits of `check`, which prints each one that is not the default
+# ap_retry_pct = 10            # retry index of a device, 1 to 100
+# radio_retry_pct = 10         # of a radio, 1 to 100
+# client_tx_retry_pct = 20     # of a client, 1 to 100
+# airtime_not_self_pct = 40    # airtime used by others, 1 to 100
+# radio_busy_pct = 70          # a full channel, 50 to 100
+# client_signal_dbm = -72      # a weak client, -95 to -40
+# neighbor_cci_dbm = -72       # a strong network of others, -95 to -30
+# band_power_delta_db = 6      # 5 GHz power above 2.4 GHz power, 0 to 20
+# roam_ping_pong_count = 4     # reversals of a client in one hour, 2 to 100
+# cpu_baseline_delta_pct = 25  # rise of the CPU load in points, 1 to 100
+# device_temp_warn_c = 85      # 75 to 125
+# mesh_min_snr_db = 20         # a weak wireless uplink, 1 to 60
+
+# [[quiet]]                   # a finding that you know: `check` counts it, and prints it with --all
+# rule = "coverage.client_signal_sustained"
+# match = "02:00:00:00:00:09"  # optional: a part of the first line of the finding
+# why = "the garden sensor is far away"
+# until = "2027-06-30"         # optional: the last day, in UTC
 "#;
 
 const LOGIN_STEPS: &str = r"Add to /etc/config/rpcd (there is no write list):

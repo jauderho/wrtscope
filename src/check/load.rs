@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use super::capacity::{air_line, measured};
-use super::clients::{AIR_INTERVALS, BUSY_PERCENT, NOT_SELF_PERCENT, air_groups};
+use super::clients::{AIR_INTERVALS, air_groups};
 use super::neighbors::own_bssid_unknown;
 use super::{Node, Report, Severity, window};
 use crate::neighbors::{
@@ -18,6 +18,7 @@ use crate::radio::{Air, Band, Radio, reply};
 use crate::record::Snapshot;
 use crate::registry::Source;
 use crate::series::{Airtime, Shot, Track, client_counts, median, percent};
+use crate::thresholds::Thresholds;
 use crate::types::{IfName, Mac, utc};
 
 pub(super) const UNEVEN: &str = "capacity.client_load_uneven";
@@ -102,7 +103,7 @@ fn numbers(at: &str, load: &Load, clients: f64) -> String {
     )
 }
 
-fn uneven(report: &mut Report, nodes: &[Node], tracks: &[Track], recent: &[Snapshot]) {
+fn uneven(report: &mut Report, nodes: &[Node], tracks: &[Track], recent: &[Snapshot], limit: f64) {
     let mut radios: Vec<(usize, &Node, &Radio, Load)> = Vec::new();
     // The tracks have the order of the devices.
     for (index, (node, track)) in nodes.iter().zip(tracks).enumerate() {
@@ -113,7 +114,7 @@ fn uneven(report: &mut Report, nodes: &[Node], tracks: &[Track], recent: &[Snaps
     radios.sort_by(|a, b| (a.1.name(), a.0, &a.2.name).cmp(&(b.1.name(), b.0, &b.2.name)));
     let mut unknown = BTreeSet::new();
     for (index, node, radio, full) in &radios {
-        if full.busy < BUSY_PERCENT {
+        if full.busy < limit {
             continue;
         }
         let at = format!("{} {}", node.name(), radio.name);
@@ -156,7 +157,7 @@ fn uneven(report: &mut Report, nodes: &[Node], tracks: &[Track], recent: &[Snaps
         let mut evidence = vec![numbers(&at, full, mine)];
         evidence.extend(free);
         evidence.push(format!(
-            "thresholds, not calibrated: full is busy {BUSY_PERCENT:.0}% or more with \
+            "thresholds, not calibrated: full is busy {limit}% or more with \
              {MANY_CLIENTS:.0} clients or more, free is busy below {FREE_PERCENT:.0}%, and \
              the full one has {CLIENT_RATIO:.0} times its clients or more"
         ));
@@ -171,8 +172,8 @@ fn uneven(report: &mut Report, nodes: &[Node], tracks: &[Track], recent: &[Snaps
             Severity::Info,
             format!("{at}: this radio is full and another AP has room"),
             evidence,
-            "Later intervals in which this radio is busy below 70% or has a like number of \
-             clients as the other disprove this.",
+            &format!("Later intervals in which this radio is busy below {limit}% or has a like number of \
+             clients as the other disprove this."),
         );
     }
     for reason in unknown {
@@ -218,7 +219,7 @@ fn narrower(radio: &Radio, width: u64) -> Result<Vec<Block>, String> {
         .collect()
 }
 
-fn wide(report: &mut Report, nodes: &[Node], tracks: &[Track], recent: &[Snapshot]) {
+fn wide(report: &mut Report, nodes: &[Node], tracks: &[Track], recent: &[Snapshot], limit: f64) {
     let Some(newest) = recent.last() else {
         return;
     };
@@ -229,8 +230,8 @@ fn wide(report: &mut Report, nodes: &[Node], tracks: &[Track], recent: &[Snapsho
             let Some(width) = radio.operating.width.filter(|w| *w >= 40) else {
                 continue;
             };
-            let Some(air) = measured(Some(track), radio)
-                .filter(|m| !m.upper_bound && m.median >= NOT_SELF_PERCENT)
+            let Some(air) =
+                measured(Some(track), radio).filter(|m| !m.upper_bound && m.median >= limit)
             else {
                 continue;
             };
@@ -333,9 +334,10 @@ pub(super) fn radio_rules(
     nodes: &[Node],
     tracks: &[Track],
     recent: &[Snapshot],
+    limits: &Thresholds,
 ) {
-    uneven(report, nodes, tracks, recent);
-    wide(report, nodes, tracks, recent);
+    uneven(report, nodes, tracks, recent, limits.radio_busy_pct);
+    wide(report, nodes, tracks, recent, limits.airtime_not_self_pct);
 }
 
 /// The free and total size of one part of `system.info`. `None` when the total is 0.

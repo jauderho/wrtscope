@@ -295,6 +295,15 @@ wrtscope doctor --device ap-one
 
 Runs all rules. Exit `1` only when there is a `WARN`.
 
+The config can change limits (`[thresholds]`) and hide findings that the owner knows
+(`[[quiet]]`). Then the report ends with these lines:
+
+| Line | Meaning |
+|---|---|
+| `N findings are quiet` | They are not printed and do not set the exit code. `--all` prints them with the reason of the owner. With `--json` they are in `quiet` |
+| `limit from the config` | The rule used this limit and not the default |
+| `a quiet rule for this ended` | Under a finding: it is shown again, so it is not new |
+
 `--new` shows only what is different from the state 24 hours before the newest snapshot:
 
 ```sh

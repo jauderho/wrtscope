@@ -26,6 +26,7 @@ use crate::record::{DeviceSnapshot, FetchOutcome, Snapshot};
 use crate::registry::{self, Source};
 use crate::series;
 use crate::store::RunRecord;
+use crate::thresholds::Thresholds;
 use crate::types::utc;
 
 pub use compare::{Delta, compare};
@@ -435,6 +436,7 @@ fn snapshot_rules(
     recent: &[Snapshot],
     tracks: &[series::Track],
     logs: &[DeviceLog],
+    limits: &Thresholds,
 ) {
     let newest = recent.last();
     let devices = newest.map_or(&[][..], |s| &s.devices);
@@ -462,10 +464,10 @@ fn snapshot_rules(
             }
         }
     }
-    governance::run(report, &nodes, logs);
-    capacity::run(report, &nodes, tracks, recent);
-    neighbors::run(report, &nodes, tracks, recent);
-    load::radio_rules(report, &nodes, tracks, recent);
+    governance::run(report, &nodes, logs, limits);
+    capacity::run(report, &nodes, tracks, recent, limits.airtime_not_self_pct);
+    neighbors::run(report, &nodes, tracks, recent, limits);
+    load::radio_rules(report, &nodes, tracks, recent, limits);
     coverage::run(report, &nodes);
     health::run(report, &nodes);
     poe::run(report, &nodes);
@@ -473,10 +475,21 @@ fn snapshot_rules(
     applied::run(report, &nodes);
 }
 
+/// Runs all rules with the default limits.
+#[must_use]
+pub fn run(snapshots: &[Snapshot], runs: &[RunRecord], logs: &[DeviceLog]) -> Report {
+    run_with(snapshots, runs, logs, &Thresholds::default())
+}
+
 /// Runs all rules. `snapshots` and `runs` are oldest first. `logs` has the devices of the
 /// newest snapshot whose log was read.
 #[must_use]
-pub fn run(snapshots: &[Snapshot], runs: &[RunRecord], logs: &[DeviceLog]) -> Report {
+pub fn run_with(
+    snapshots: &[Snapshot],
+    runs: &[RunRecord],
+    logs: &[DeviceLog],
+    limits: &Thresholds,
+) -> Report {
     let recent = &snapshots[snapshots.len().saturating_sub(WINDOW)..];
     let collected = &snapshots[snapshots.len().saturating_sub(COLLECTOR_WINDOW)..];
     let runs = &runs[runs.len().saturating_sub(COLLECTOR_WINDOW)..];
@@ -497,11 +510,17 @@ pub fn run(snapshots: &[Snapshot], runs: &[RunRecord], logs: &[DeviceLog]) -> Re
         .last()
         .map_or(0, |s| s.taken_ms.saturating_sub(EVENT_WINDOW_MS));
     let logs = events::recent(logs, since);
-    snapshot_rules(&mut report, recent, &tracks, &logs);
-    clients::run(&mut report, &tracks);
-    machine::run(&mut report, &tracks);
+    snapshot_rules(&mut report, recent, &tracks, &logs, limits);
+    clients::run(&mut report, &tracks, limits);
+    machine::run(&mut report, &tracks, limits);
     load::memory(&mut report, &tracks);
-    events::run(&mut report, recent, &tracks, &logs);
+    events::run(
+        &mut report,
+        recent,
+        &tracks,
+        &logs,
+        limits.roam_ping_pong_count,
+    );
     roam_signal::run(&mut report, recent.last(), &logs);
     report
 }

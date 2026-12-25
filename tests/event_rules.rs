@@ -2,10 +2,13 @@
 
 #[cfg(test)]
 mod t {
+    use std::collections::BTreeMap;
+
     use serde_json::{Map, Value, json};
-    use wrtscope::check::{EVENT_WINDOW_MS, Finding, Report, Severity, run};
+    use wrtscope::check::{EVENT_WINDOW_MS, Finding, Report, Severity, run, run_with};
     use wrtscope::events::{DeviceLog, LogRead, advance};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
+    use wrtscope::thresholds::Thresholds;
     use wrtscope::types::utc;
 
     const DFS: &str = "governance.dfs_radar_recurring";
@@ -1236,5 +1239,36 @@ mod t {
                 "{report:#?}"
             );
         }
+    }
+
+    /// Findings of `rule` with one limit from the config.
+    fn with_limit(
+        site: &[Snapshot],
+        logs: &[DeviceLog],
+        rule: &str,
+        key: &str,
+        value: f64,
+    ) -> Vec<Finding> {
+        let limits = Thresholds::new(&BTreeMap::from([(key.to_string(), value)])).unwrap();
+        let mut findings = run_with(site, &[], logs, &limits).findings;
+        findings.retain(|f| f.rule() == rule);
+        findings
+    }
+
+    #[test]
+    fn the_ping_pong_limit_from_the_config_is_used() {
+        let site = [snapshot(
+            NOW,
+            vec![ap("ap-one", 2437, 20), ap("ap-two", 2462, 20)],
+        )];
+        // Five reversals.
+        let logs = turns(&every(7, MIN));
+        let found = |limit| with_limit(&site, &logs, PING_PONG, "roam_ping_pong_count", limit);
+        let five = found(5.0);
+        assert!(
+            five[0].falsifier().contains("fewer than 5 reversals"),
+            "{five:?}"
+        );
+        assert!(found(6.0).is_empty());
     }
 }

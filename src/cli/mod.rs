@@ -10,6 +10,7 @@ mod events;
 mod explain;
 mod history;
 mod inspect;
+mod policy;
 mod predict;
 mod prune;
 mod series;
@@ -33,7 +34,10 @@ use wrtscope::record::Snapshot;
 use wrtscope::series::trim;
 use wrtscope::store::{SnapshotRef, Store, StoreError};
 use wrtscope::terminal::sanitize;
+use wrtscope::thresholds::{Changed, Thresholds};
 use wrtscope::types::Mac;
+
+use policy::{Hidden, Policy};
 
 const CLEAN: u8 = 0;
 const CONTENT: u8 = 1;
@@ -81,6 +85,9 @@ enum Command {
         /// Show only what is different from the state 24 hours before the newest snapshot
         #[arg(long)]
         new: bool,
+        /// Also print the findings that a quiet rule of the config hides
+        #[arg(long)]
+        all: bool,
         /// Print the result as JSON
         #[arg(long)]
         json: bool,
@@ -427,15 +434,28 @@ fn indeterminate_text<'a>(
     Ok(())
 }
 
-fn report_text(out: &mut String, report: &Report) -> Result<()> {
+fn report_text(out: &mut String, report: &Report, policy: &Policy, all: bool) -> Result<()> {
     for finding in &report.findings {
-        finding_text(out, "", finding)?;
+        if all || !policy.is_quiet(finding) {
+            policy.finding_text(out, "", finding)?;
+        }
     }
     indeterminate_text(out, &report.indeterminate)?;
     if report.findings.is_empty() {
         writeln!(out, "no findings")?;
     }
-    Ok(())
+    policy.summary_text(out, &report.findings, all)
+}
+
+/// `check --json`. The quiet findings are always in it, in their own list.
+#[derive(Serialize)]
+struct CheckOutput<'a> {
+    findings: Vec<&'a Finding>,
+    indeterminate: &'a [Indeterminate],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    quiet: Vec<Hidden<'a>>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    limits: &'a [Changed],
 }
 
 /// The report of some snapshots, and what a comparison needs to know about them.
@@ -454,6 +474,7 @@ fn assess(
     store: Option<&Store>,
     list: &[SnapshotRef],
     until: Option<u64>,
+    limits: &Thresholds,
 ) -> Result<Assessment> {
     let mut snapshots = Vec::new();
     let mut runs = Vec::new();
@@ -487,7 +508,7 @@ fn assess(
             }
         }
     }
-    let mut report = check::run(&snapshots, &runs, &device_logs);
+    let mut report = check::run_with(&snapshots, &runs, &device_logs, limits);
     // A snapshot that was left out must be visible in the result.
     report
         .indeterminate
@@ -508,19 +529,26 @@ fn assess(
     })
 }
 
-fn check_command(ctx: &Ctx, out: &mut String, as_json: bool) -> Result<u8> {
-    let store = ctx.store()?;
+fn check_command(ctx: &Ctx, out: &mut String, all: bool, as_json: bool) -> Result<u8> {
+    let inventory = ctx.inventory()?;
+    let store = Store::open(&inventory.data_dir, &inventory.site)?;
     let list = store.as_ref().map(Store::list).transpose()?;
-    let report = assess(ctx, store.as_ref(), &list.unwrap_or_default(), None)?.report;
+    let list = list.unwrap_or_default();
+    let found = assess(ctx, store.as_ref(), &list, None, &inventory.thresholds)?;
+    let (report, policy) = (&found.report, Policy::new(&inventory, found.newest_ms));
+    let shown = report.findings.iter().filter(|f| !policy.is_quiet(f));
     if as_json {
-        json(out, &report)?;
+        let output = CheckOutput {
+            findings: shown.clone().collect(),
+            indeterminate: &report.indeterminate,
+            quiet: policy.hidden(&report.findings),
+            limits: &policy.limits,
+        };
+        json(out, &output)?;
     } else {
-        report_text(out, &report)?;
+        report_text(out, report, &policy, all)?;
     }
-    let warns = report
-        .findings
-        .iter()
-        .any(|f| f.severity() == Severity::Warn);
+    let warns = shown.into_iter().any(|f| f.severity() == Severity::Warn);
     Ok(if warns { CONTENT } else { CLEAN })
 }
 
@@ -542,8 +570,16 @@ fn dispatch(ctx: &Ctx, command: Command, out: &mut String) -> Result<u8> {
             };
             collect::run(ctx, out, &device, what, dryrun, json)
         }
-        Command::Check { new: false, json } => check_command(ctx, out, json),
-        Command::Check { new: true, json } => check_new::run(ctx, out, json),
+        Command::Check {
+            new: false,
+            all,
+            json,
+        } => check_command(ctx, out, all, json),
+        Command::Check {
+            new: true,
+            all,
+            json,
+        } => check_new::run(ctx, out, all, json),
         Command::Diff {
             since,
             device,

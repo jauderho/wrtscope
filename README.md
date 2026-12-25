@@ -44,6 +44,26 @@ Install the ACL on each device yourself. Collection only reads.
 Exit codes: `0` nothing to report, `1` changes or a warning, `2` could not run. An `INDET`
 line in `check` means that the data cannot decide, not that all is well.
 
+## Adjust the check
+
+In the config, `[thresholds]` changes the limits of the rules, and `[[quiet]]` hides a finding that
+you know:
+
+```toml
+[thresholds]
+client_signal_dbm = -78
+
+[[quiet]]
+rule = "coverage.client_signal_sustained"
+match = "02:00:00:00:00:09"     # optional: a part of the first line of the finding
+why = "the garden sensor is far away"
+until = "2027-06-30"            # optional: the last day, in UTC
+```
+
+`check` always prints how many findings are quiet and each limit that is not the default.
+`check --all` prints the quiet ones too. `INDET` lines and configuration changes are never quiet.
+`wrtscope config init` writes all limits with their ranges as comments.
+
 ## Test a change
 
 Record the prediction first, then make the change yourself:

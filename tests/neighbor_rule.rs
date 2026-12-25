@@ -2,9 +2,12 @@
 
 #[cfg(test)]
 mod t {
+    use std::collections::BTreeMap;
+
     use serde_json::{Value, json};
-    use wrtscope::check::{Finding, Report, Severity, run};
+    use wrtscope::check::{Finding, Report, Severity, run, run_with};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
+    use wrtscope::thresholds::Thresholds;
     use wrtscope::types::Mac;
 
     const RULE: &str = "capacity.neighbor_cci_strong";
@@ -750,5 +753,28 @@ mod t {
         let mut site = one(vec![row(0x51, 5180, -50)]);
         uplink(&mut site, 0, &mac(0x51));
         assert_eq!(found(&check(&site)).len(), 1);
+    }
+
+    /// Findings of `rule` with one limit from the config.
+    fn with_limit(site: &[Snapshot], rule: &str, key: &str, value: f64) -> Vec<Finding> {
+        let limits = Thresholds::new(&BTreeMap::from([(key.to_string(), value)])).unwrap();
+        let mut findings = run_with(site, &[], &[], &limits).findings;
+        findings.retain(|f| f.rule() == rule);
+        findings
+    }
+
+    #[test]
+    fn limits_from_the_config_are_used() {
+        let site = one(vec![row(0x31, 5180, -75)]);
+        let found = with_limit(&site, RULE, "neighbor_cci_dbm", -75.0);
+        assert!(found[0].falsifier().contains("-75 dBm"), "{found:?}");
+        assert!(with_limit(&site, RULE, "neighbor_cci_dbm", -74.0).is_empty());
+
+        let mut site = site_of(1, 13, 30 * PERCENT);
+        scan(&mut site, 0, vec![row(0x31, 5180, -60)]);
+        for (limit, severity) in [(30.0, Severity::Warn), (31.0, Severity::Info)] {
+            let found = with_limit(&site, RULE, "airtime_not_self_pct", limit);
+            assert_eq!(found[0].severity(), severity);
+        }
     }
 }

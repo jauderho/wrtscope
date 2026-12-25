@@ -1,6 +1,6 @@
 //! Rule 15: our own radios that use the same spectrum.
 
-use super::clients::{NOT_SELF_PERCENT, NotSelf, radio_not_self};
+use super::clients::{NotSelf, radio_not_self};
 use super::governance::{air_unknown, band};
 use super::{Node, Report, Severity};
 use crate::neighbors::{Hearing, hearing};
@@ -64,7 +64,13 @@ pub(super) fn air_line(device: &str, radio: &Radio, found: &NotSelf) -> String {
     )
 }
 
-pub(super) fn run(report: &mut Report, nodes: &[Node], tracks: &[Track], recent: &[Snapshot]) {
+pub(super) fn run(
+    report: &mut Report,
+    nodes: &[Node],
+    tracks: &[Track],
+    recent: &[Snapshot],
+    limit: f64,
+) {
     let mut on_air: Vec<(usize, &str, &Radio)> = Vec::new();
     for (index, node) in nodes.iter().enumerate() {
         for radio in node.active() {
@@ -125,9 +131,9 @@ pub(super) fn run(report: &mut Report, nodes: &[Node], tracks: &[Track], recent:
                 (Some(a), Some(b)) => {
                     evidence.push(air_line(device, radio, &a));
                     evidence.push(air_line(other_device, other, &b));
-                    evidence.push(format!("threshold for both: {NOT_SELF_PERCENT:.1}%"));
+                    evidence.push(format!("threshold for both: {limit:.1}%"));
                     // An upper bound can be our own traffic, so it does not prove contention.
-                    let proven = |m: &NotSelf| !m.upper_bound && m.median >= NOT_SELF_PERCENT;
+                    let proven = |m: &NotSelf| !m.upper_bound && m.median >= limit;
                     if proven(&a) && proven(&b) {
                         severity = Severity::Warn;
                     }

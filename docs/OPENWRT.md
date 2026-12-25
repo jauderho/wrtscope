@@ -455,6 +455,30 @@ Keep uniscope's defaults, each with its evidence grade, except these:
 | `airtime_not_self_pct` | Keep 40%, applied to the corrected value in trap 4 |
 | `device_temp_warn_c` | Keep 85 °C for the SoC. Radio sensors use only the baseline rise until data exists |
 
+**Built:** `[thresholds]` in the config changes 12 limits. The names are those of uniscope, plus
+`radio_retry_pct` and `radio_busy_pct`. `wrtscope config init` lists them with their ranges.
+
+- `check` prints each limit that is not the default, and the falsifier of a finding uses it.
+- `check --new` judges both days with the limits of now.
+- `propose` has its own limits under `[improve]`, some with the same name. `[thresholds]` does not
+  change them.
+- Not in the config: `wan_latency_ms`, because rule 36 compares with the usual latency of the link,
+  the rate limits of rule 22, the 6 dB of rule 24, and the numbers of samples.
+
+**Built:** `[[quiet]]` hides findings that the owner knows. It needs a `rule` and a `why`. `match` is a
+part of the first line of the finding, and `until` is the last day. This is different from uniscope:
+
+- It is for findings of `check`, like the accepted context of uniscope. It never hides a configuration
+  change in `diff` or `history`, and never an `INDET`.
+- A quiet finding does not set the exit code. `check` prints the number of them each time, and
+  `--all` and `--json` show them.
+- After `until`, the finding is shown again with a note, so that it does not look new. The time is
+  that of the newest snapshot.
+- A quiet rule also hides a finding that got worse, from Info to Warn. Use `until` or a limit when
+  this matters.
+- When more than 5 clients of a device are affected, there is one finding without a MAC in its first
+  line. A quiet rule for one client does not hide it.
+
 ## Packages that fill the gaps
 
 All of these are in the official 25.12.7 feeds. **None is required.** `doctor` lists which
@@ -637,6 +661,7 @@ Other differences:
 | Command | Difference |
 |---|---|
 | `collect` | Reads the inventory. `--device` limits it. `--neighbors` and `--probe-wan` are opt-in. `--backfill` and `--client-events` go away |
+| `check --all` | New. Also prints the findings that a quiet rule of the config hides |
 | `collect --dryrun` | New. Prints each call that would be made and makes none |
 | `series` | Tables of airtime, client counters, CPU, temperature and port counters for each interval |
 | `events` | New. Lists logins, config writes, roams, radar, lost links and gaps from the recorded logs, and how complete each log is |
@@ -704,7 +729,6 @@ any command except `apply` and `undo`.
 **Built.** Tested with real UCI replies from OpenWrt 25.12.7 in a container and with redacted
 radio replies of real access points, and on one access point (ath9k and ath10k). Still open:
 
-- There is no config file overlay for thresholds, quiet rules or notes.
 - `uci.dawn`, `uci.usteer` and `uci.wifi_schedule` have no fixtures. Rules 8 and 10 are tested
   only on replies written by hand.
 - A change of only the order of firewall sections is a note, with exit code 0.

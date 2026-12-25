@@ -1,6 +1,6 @@
 //! The config file: which devices exist and how to reach them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,7 +8,9 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::action::Refuse;
+use crate::quiet::Quiet;
 use crate::registry::Target;
+use crate::thresholds::Thresholds;
 use crate::transport::{DeviceAccess, TlsPolicy, parse_base_url};
 use crate::types::Site;
 
@@ -68,6 +70,9 @@ pub struct Inventory {
     /// Share of the time, in percent, that a 2.4 GHz radio can be busy before the owner calls it a
     /// problem.
     pub busy_limit: Option<f64>,
+    /// The limits of the rules of `check`. `propose` does not use them.
+    pub thresholds: Thresholds,
+    pub quiet: Vec<Quiet>,
     pub devices: Vec<Device>,
 }
 
@@ -99,6 +104,10 @@ struct RawInventory {
     #[serde(default)]
     improve: RawImprove,
     #[serde(default)]
+    thresholds: BTreeMap<String, f64>,
+    #[serde(default)]
+    quiet: Vec<RawQuiet>,
+    #[serde(default)]
     device: Vec<RawDevice>,
 }
 
@@ -110,6 +119,16 @@ struct RawImprove {
     client_signal_dbm: Option<f64>,
     refuse_weaker_than_dbm: Option<i8>,
     radio_busy_pct: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQuiet {
+    rule: String,
+    #[serde(rename = "match")]
+    text: Option<String>,
+    why: String,
+    until: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -216,6 +235,12 @@ fn parse(text: &str) -> Result<Inventory, String> {
     if busy_limit.is_some_and(|p| !(1.0..=100.0).contains(&p)) {
         return Err("radio_busy_pct must be 1 to 100".to_string());
     }
+    let thresholds = Thresholds::new(&raw.thresholds)?;
+    let mut quiet = Vec::with_capacity(raw.quiet.len());
+    for (index, q) in raw.quiet.into_iter().enumerate() {
+        let rule = Quiet::new(q.rule, q.text, q.why, q.until);
+        quiet.push(rule.map_err(|e| format!("quiet {}: {e}", index + 1))?);
+    }
     if raw.device.is_empty() {
         return Err("no [[device]] is listed".to_string());
     }
@@ -250,6 +275,8 @@ fn parse(text: &str) -> Result<Inventory, String> {
         signal_limit,
         refuse_limit,
         busy_limit,
+        thresholds,
+        quiet,
         devices,
     })
 }

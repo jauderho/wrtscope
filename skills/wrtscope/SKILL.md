@@ -61,6 +61,10 @@ WARN <rule id>: <what was seen>
 | `INDET` | The rule could not decide. The reason follows | Say what is missing. Never call it healthy |
 | `no findings` | No rule fired. INDET lines can still be there | Report both |
 
+When `check` says that findings are quiet, tell the person how many, and use `--all` before you
+say that all is well. Do not add a quiet rule or change a limit to get a clean report. The person
+decides that.
+
 A missing finding is not proof of health. A rule can be quiet because the problem is not in
 its inputs. See `wrtscope explain <RULE>` for what each rule looks at.
 

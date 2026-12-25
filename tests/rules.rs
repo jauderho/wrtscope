@@ -2,13 +2,16 @@
 
 #[cfg(test)]
 mod t {
+    use std::collections::BTreeMap;
+
     use serde_json::{Map, Value, json};
-    use wrtscope::check::{Finding, Report, Severity, run};
+    use wrtscope::check::{Finding, Report, Severity, run, run_with};
     use wrtscope::collect::collect_device;
     use wrtscope::fingerprint::Fingerprinter;
     use wrtscope::inventory::{Device, Role};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
     use wrtscope::registry::{self, Source};
+    use wrtscope::thresholds::Thresholds;
     use wrtscope::transport::{Fetched, Fetcher, TlsPolicy};
 
     const AUTO: &str = "governance.channel_auto";
@@ -1247,5 +1250,32 @@ mod t {
             let text = reasons(&report, rule);
             assert_eq!(rule == COVERAGE, !text.is_empty(), "{rule}: {text}");
         }
+    }
+
+    /// Findings of `rule` with one limit from the config.
+    fn with_limit(site: &[Snapshot], rule: &str, key: &str, value: f64) -> Vec<Finding> {
+        let limits = Thresholds::new(&BTreeMap::from([(key.to_string(), value)])).unwrap();
+        let mut findings = run_with(site, &[], &[], &limits).findings;
+        findings.retain(|f| f.rule() == rule);
+        findings
+    }
+
+    #[test]
+    fn the_band_power_limit_from_the_config_is_used() {
+        let site = [Snapshot {
+            schema: SCHEMA,
+            collector: "c".to_string(),
+            site: "home".to_string(),
+            taken_ms: 0,
+            // 14 dBm at 2.4 GHz and 17 dBm at 5 GHz.
+            devices: vec![
+                Ap::new("ap-one")
+                    .set(INFO5, "", "txpower", json!(17))
+                    .snapshot(),
+            ],
+        }];
+        let found = |limit| with_limit(&site, IMBALANCE, "band_power_delta_db", limit);
+        assert!(found(4.0)[0].falsifier().contains("at least 4 dB"));
+        assert!(found(3.0).is_empty());
     }
 }

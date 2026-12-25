@@ -2,9 +2,12 @@
 
 #[cfg(test)]
 mod t {
+    use std::collections::BTreeMap;
+
     use serde_json::{Map, Value, json};
-    use wrtscope::check::{Finding, Report, Severity, run};
+    use wrtscope::check::{Finding, Report, Severity, run, run_with};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
+    use wrtscope::thresholds::Thresholds;
     use wrtscope::types::Mac;
 
     const AP_RETRY: &str = "capacity.ap_retry_share";
@@ -1508,5 +1511,68 @@ mod t {
                 }
             }
         }
+    }
+
+    /// Findings of `rule` with one limit from the config.
+    fn with_limit(site: &[Snapshot], rule: &str, key: &str, value: f64) -> Vec<Finding> {
+        let limits = Thresholds::new(&BTreeMap::from([(key.to_string(), value)])).unwrap();
+        let mut findings = run_with(site, &[], &[], &limits).findings;
+        findings.retain(|f| f.rule() == rule);
+        findings
+    }
+
+    #[test]
+    fn limits_from_the_config_are_used() {
+        let one =
+            |count, change: &dyn Fn(u64, &mut Read)| snapshots(&[ap("ap-one", count, change)]);
+        let retries = one(13, &retrying(900, 100));
+        let others = one(7, &air(450_000, Some(45_000)));
+        let signal = one(13, &weak(-75));
+        // The value of each site, a limit that it reaches, and one that it does not.
+        for (site, rule, key, on, off) in [
+            (&retries, AP_RETRY, "ap_retry_pct", 9.5, 10.5),
+            (&retries, RADIO_RETRY, "radio_retry_pct", 9.5, 10.5),
+            (&retries, CLIENT_RETRY, "client_tx_retry_pct", 9.5, 10.5),
+            (&others, AIRTIME, "airtime_not_self_pct", 39.5, 40.5),
+            (&others, BUSY, "radio_busy_pct", 50.0, 50.5),
+            (&signal, SIGNAL, "client_signal_dbm", -74.5, -75.5),
+        ] {
+            let [finding] = &with_limit(site, rule, key, on)[..] else {
+                panic!("{rule} does not use {key}");
+            };
+            let number = on.to_string();
+            assert!(finding.falsifier().contains(&number), "{finding:?}");
+            assert!(
+                finding.evidence().iter().any(|e| e.contains(&number)),
+                "{finding:?}"
+            );
+            assert!(with_limit(site, rule, key, off).is_empty(), "{rule} {key}");
+        }
+
+        // Rule 24 has the same weak end as the rule for one client.
+        let idle = ap("ap-two", 3, |_, r| {
+            r.client = false;
+            r.hearing = Some(json!({}));
+        });
+        let heard = ap("ap-one", 3, |_, r| {
+            r.signal = -75;
+            r.hearing = Some(map(&[(1, -60)]));
+        });
+        let site = snapshots(&[heard, idle]);
+        let key = "client_signal_dbm";
+        assert_eq!(with_limit(&site, ALTERNATE, key, -75.0).len(), 1);
+        assert!(with_limit(&site, ALTERNATE, key, -76.0).is_empty());
+
+        // Our own overlap, and the cause of a full channel, use the limit for others.
+        let shared = air(450_000, Some(45_000));
+        let site = snapshots(&[ap("ap-one", 7, &shared), ap("ap-two", 7, &shared)]);
+        let key = "airtime_not_self_pct";
+        let severity =
+            |site: &[Snapshot], rule, value| with_limit(site, rule, key, value)[0].severity();
+        assert_eq!(severity(&site, SITE, 40.0), Severity::Warn);
+        assert_eq!(severity(&site, SITE, 41.0), Severity::Info);
+        let full = one(7, &load(630_000, 225_000, Some(45_000)));
+        assert_eq!(severity(&full, BUSY, 40.0), Severity::Info);
+        assert_eq!(severity(&full, BUSY, 41.0), Severity::Warn);
     }
 }

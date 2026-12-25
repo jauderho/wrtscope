@@ -10,6 +10,7 @@ use crate::ports::switch_ports;
 use crate::radio::{self, Missing, reply};
 use crate::registry::{NetPort, Source};
 use crate::series::{self, Interval, Shot, Track};
+use crate::thresholds::Thresholds;
 use crate::types::{IfName, Mac, utc};
 
 pub(super) const SPEED: &str = "ap_health.port_speed_renegotiated";
@@ -33,10 +34,6 @@ const LINK_CHANGES: u64 = 4;
 const RECENT: usize = 3;
 /// `RECENT` samples and at least 9 earlier ones, so that the baseline is three times as long.
 const BASELINE_SAMPLES: usize = 12;
-/// A rise of the CPU load by this many points is more than the normal change of an AP.
-const CPU_RISE: f64 = 25.0;
-/// Common processors of APs are specified up to about this temperature.
-const CPU_HOT: f64 = 85.0;
 /// Close to that limit, so worth a look.
 const CPU_WARM: f64 = 75.0;
 /// A rise by this much is more than the daily change of a room.
@@ -47,12 +44,10 @@ const REPEATED_REBOOTS: usize = 2;
 const LISTED_REBOOTS: usize = 5;
 /// 90 minutes of reads, so that one moment of fading does not decide.
 const MESH_SAMPLES: usize = 6;
-/// Below this SNR a link cannot use the faster rates.
-const MIN_SNR_DB: f64 = 20.0;
 /// Rounding of the differences of two decimals must not move a boundary.
 const EPSILON: f64 = 1e-9;
 
-pub(super) fn run(report: &mut Report, tracks: &[Track]) {
+pub(super) fn run(report: &mut Report, tracks: &[Track], limits: &Thresholds) {
     if tracks.is_empty() {
         for rule in RULES {
             report.unknown(rule, "no snapshot is recorded".to_string());
@@ -67,10 +62,10 @@ pub(super) fn run(report: &mut Report, tracks: &[Track]) {
         }
         port_speed(report, track);
         port_errors(report, track);
-        cpu(report, track);
-        temperature(report, track);
+        cpu(report, track, limits.cpu_baseline_delta_pct);
+        temperature(report, track, limits.device_temp_warn_c);
         reboot(report, track);
-        mesh(report, track);
+        mesh(report, track, limits.mesh_min_snr_db);
     }
 }
 
@@ -329,7 +324,7 @@ fn reaches(value: f64, limit: f64) -> bool {
     value >= limit - EPSILON
 }
 
-fn cpu(report: &mut Report, track: &Track) {
+fn cpu(report: &mut Report, track: &Track, limit: f64) {
     let name = track.name;
     let intervals: Vec<Interval> = track.intervals().collect();
     let mut used = Vec::new();
@@ -350,7 +345,7 @@ fn cpu(report: &mut Report, track: &Track) {
         );
         return;
     };
-    if !reaches(recent - earlier, CPU_RISE) {
+    if !reaches(recent - earlier, limit) {
         return;
     }
     report.find(
@@ -365,7 +360,7 @@ fn cpu(report: &mut Report, track: &Track) {
             ),
             format!("{} intervals", samples.len()),
             span(&used),
-            format!("threshold: a rise of {CPU_RISE:.0} points"),
+            format!("threshold: a rise of {limit} points"),
             "more traffic, a new service or a stuck process can each raise the load".to_string(),
             "a rise that lasts longer than half the window becomes the baseline and hides itself"
                 .to_string(),
@@ -379,7 +374,7 @@ struct Sensor {
     reads: Vec<(u64, f64)>,
 }
 
-fn temperature(report: &mut Report, track: &Track) {
+fn temperature(report: &mut Report, track: &Track, hot: f64) {
     let name = track.name;
     let mut sensors: BTreeMap<String, Sensor> = BTreeMap::new();
     for shot in &track.shots {
@@ -410,12 +405,12 @@ fn temperature(report: &mut Report, track: &Track) {
         let mut evidence = Vec::new();
         let mut severity = Severity::Info;
         if !sensor.radio && reaches(newest, CPU_WARM) {
-            if reaches(newest, CPU_HOT) {
+            if reaches(newest, hot) {
                 severity = Severity::Warn;
             }
             evidence.push(format!(
                 "newest read: {newest:.1} C at {}; thresholds: {CPU_WARM:.0} C to look, \
-                 {CPU_HOT:.0} C to warn",
+                 {hot} C to warn",
                 utc(at)
             ));
         }
@@ -537,7 +532,7 @@ fn peers(shot: &Shot, ifname: &IfName) -> BTreeMap<Mac, Option<i32>> {
         .collect()
 }
 
-fn mesh(report: &mut Report, track: &Track) {
+fn mesh(report: &mut Report, track: &Track, limit: f64) {
     let name = track.name;
     let Some(newest) = track.shots.last() else {
         return;
@@ -593,7 +588,7 @@ fn mesh(report: &mut Report, track: &Track) {
             let Some(median) = series::median(seen.iter().map(|(_, v)| *v)) else {
                 continue;
             };
-            if median >= MIN_SNR_DB {
+            if median >= limit {
                 continue;
             }
             let times: Vec<u64> = seen.iter().map(|(at, _)| *at).collect();
@@ -606,14 +601,14 @@ fn mesh(report: &mut Report, track: &Track) {
                     format!("{} reads with signal and noise", seen.len()),
                     reads(&times),
                     format!(
-                        "threshold: a median below {MIN_SNR_DB:.0} dB over {MESH_SAMPLES} reads \
+                        "threshold: a median below {limit} dB over {MESH_SAMPLES} reads \
                          or more"
                     ),
                     "distance, walls, the antennas, a low transmit power or noise from others can \
                      each cause this"
                         .to_string(),
                 ],
-                "A median SNR of 20 dB or more over later reads disproves a lasting weak link.",
+                &format!("A median SNR of {limit} dB or more over later reads disproves a lasting weak link."),
             );
         }
     }

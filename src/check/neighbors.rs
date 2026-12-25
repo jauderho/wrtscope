@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::capacity::{air_line, measured};
-use super::clients::NOT_SELF_PERCENT;
+use super::clients::level;
 use super::governance::air_unknown;
 use super::{Node, Report, Severity};
 use crate::neighbors::{
@@ -12,12 +12,11 @@ use crate::neighbors::{
 use crate::radio::{Air, Radio};
 use crate::record::Snapshot;
 use crate::series::Track;
+use crate::thresholds::Thresholds;
 use crate::types::{IfName, Mac, utc};
 
 pub(super) const STRONG: &str = "capacity.neighbor_cci_strong";
 
-/// From this level a network of others counts as strong. Also the weak end of a good link.
-const STRONG_DBM: i64 = -72;
 /// Transmitters that the evidence names.
 const NAMED: usize = 3;
 
@@ -61,6 +60,7 @@ struct Site<'a> {
     own_unknown: bool,
     tracks: &'a [Track<'a>],
     scanned_ms: u64,
+    limits: &'a Thresholds,
 }
 
 fn judge(
@@ -70,9 +70,13 @@ fn judge(
     radio: &Radio,
     heard: Vec<(Mac, Neighbor)>,
 ) {
+    let (strong_dbm, others) = (
+        site.limits.neighbor_cci_dbm,
+        site.limits.airtime_not_self_pct,
+    );
     let mut strong = transmitters(heard.into_iter().filter(|(mac, _)| !site.own.contains(mac)));
     strong.retain(|t| {
-        t.signal >= STRONG_DBM && radio.operating.spans.iter().any(|s| meets(*s, t.span))
+        level(t.signal) >= strong_dbm && radio.operating.spans.iter().any(|s| meets(*s, t.span))
     });
     strong.sort_by(|a, b| (b.signal, &a.bssid).cmp(&(a.signal, &b.bssid)));
     let Some(loudest) = strong.first().map(|t| t.signal) else {
@@ -81,7 +85,7 @@ fn judge(
     let networks: usize = strong.iter().map(|t| t.networks).sum();
     let mut evidence = vec![format!(
         "{} transmitters of others with {networks} networks on these frequencies, the strongest \
-         at {loudest} dBm, threshold {STRONG_DBM} dBm or more",
+         at {loudest} dBm, threshold {strong_dbm} dBm or more",
         strong.len()
     )];
     evidence.extend(strong.iter().take(NAMED).map(|t| {
@@ -105,9 +109,9 @@ fn judge(
     match measured(track, radio) {
         Some(found) => {
             evidence.push(air_line(device, radio, &found));
-            evidence.push(format!("threshold for a warning: {NOT_SELF_PERCENT:.1}%"));
+            evidence.push(format!("threshold for a warning: {others:.1}%"));
             // An upper bound can be our own traffic.
-            if !found.upper_bound && found.median >= NOT_SELF_PERCENT {
+            if !found.upper_bound && found.median >= others {
                 severity = Severity::Warn;
             }
         }
@@ -128,11 +132,17 @@ fn judge(
             radio.name
         ),
         evidence,
-        "A new scan with no network at -72 dBm or more on these frequencies disproves this.",
+        &format!("A new scan with no network at {strong_dbm} dBm or more on these frequencies disproves this."),
     );
 }
 
-pub(super) fn run(report: &mut Report, nodes: &[Node], tracks: &[Track], recent: &[Snapshot]) {
+pub(super) fn run(
+    report: &mut Report,
+    nodes: &[Node],
+    tracks: &[Track],
+    recent: &[Snapshot],
+    limits: &Thresholds,
+) {
     let Some(newest) = recent.last() else {
         return;
     };
@@ -141,6 +151,7 @@ pub(super) fn run(report: &mut Report, nodes: &[Node], tracks: &[Track], recent:
         own_unknown: own_bssid_unknown(nodes),
         tracks,
         scanned_ms: 0,
+        limits,
     };
     for node in nodes {
         let device = node.name();
