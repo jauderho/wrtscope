@@ -370,6 +370,9 @@ mod t {
             let (outcome, body) = if self.cut() {
                 let reason = "no route".to_string();
                 (FetchOutcome::Failed { reason }, None)
+            } else if self.has(Fault::Expired) && self.applied_at.get().is_some() {
+                // rpcd refuses reads too (Measured).
+                (FetchOutcome::Denied, None)
             } else {
                 (FetchOutcome::Ok, Some(self.body(&name)))
             };
@@ -607,7 +610,18 @@ mod t {
         }
         let (end, file, _) = after(&[Fault::Expired]);
         assert_eq!(file, "36", "the timer needs no session");
-        assert!(!matches!(end, End::Kept | End::NotStarted(_)), "{end:?}");
+        let ended = "the login ended, as after a restart";
+        assert!(
+            matches!(&end, End::Open(why) if why.contains(ended)),
+            "{end:?}"
+        );
+        // A restart of the device or of rpcd ends the login and the timer.
+        let (end, file, _) = after(&[Fault::Expired, Fault::Restart]);
+        assert_eq!(file, "149");
+        assert!(
+            matches!(&end, End::Open(why) if why.contains(ended) && why.contains("no rollback")),
+            "{end:?}"
+        );
     }
 
     #[test]

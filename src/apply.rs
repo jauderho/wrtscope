@@ -120,12 +120,14 @@ pub fn timer_s(sections: &[Section], radio: &RadioName, to: &Setting) -> u32 {
     }
 }
 
+const REFUSED: &str = "refused by the ACL";
+
 fn read(device: &impl Fetcher, source: &Source) -> Result<Value, String> {
     let fetched = device.fetch(source);
     match (fetched.record.outcome, fetched.body) {
         (FetchOutcome::Ok, Some(body)) => Ok(body),
         (FetchOutcome::Absent, _) => Err(format!("{} is absent", source.name())),
-        (FetchOutcome::Denied, _) => Err(format!("{}: refused by the ACL", source.name())),
+        (FetchOutcome::Denied, _) => Err(format!("{}: {REFUSED}", source.name())),
         (FetchOutcome::Failed { reason }, _) => Err(format!("{}: {reason}", source.name())),
         (FetchOutcome::Ok, None) => Err(format!("{}: no reply", source.name())),
     }
@@ -390,6 +392,12 @@ impl<W: Writer, C: Clock> Run<'_, W, C> {
                 }
                 Ok(found) if found == self.new => "the device kept the new config".to_string(),
                 Ok(_) => "the config is neither the old nor the new one".to_string(),
+                // The same call was permitted before.
+                Err(e) if e.ends_with(REFUSED) => {
+                    "the login ended, as after a restart of the device or of rpcd. After a restart \
+                     there is no rollback, and the new config can stay"
+                        .to_string()
+                }
                 Err(e) => format!("the config cannot be read: {e}"),
             };
             if self.clock.seconds() >= end {

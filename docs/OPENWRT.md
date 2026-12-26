@@ -844,10 +844,26 @@ clients, and no 802.11b rates.** The other actions of the catalog are plans. The
 that follows the config, also with an undo and with a radio that does not come up. For the width and
 the power, a radio that ignores the new value was tested too. For the channel: `apply` is
 killed in the window, someone applies without rollback, and the config was edited, also by a
-change that waits for its own confirmation. A network cut and a restart of rpcd were tested on a
-fake device only, and a power cut not at all. The width was also tested on 23.05.5, where netifd itself
+change that waits for its own confirmation. The width was also tested on 23.05.5, where netifd itself
 reloads the made-up radio: a change, an undo, a radio that does not come up, and one that ignores
-the new value. Still open:
+the new value.
+
+**Failures in the window** were tested with the real rpcd, uhttpd and netifd of 23.05.5 and 25.12.7 in
+containers (Measured). The change was `legacy_rates`, with a timer of 90 seconds:
+
+| Failure | What the device does | What `apply` says |
+|---|---|---|
+| Network away for 45 s | Keeps the new config | Kept, after the checks passed |
+| Network away until after the timer | Restores the old config itself | Rolled back |
+| Network does not come back | Restores the old config itself | Open. `changes --resolve` then finds the old config |
+| rpcd restarts or is killed | Keeps the new config, because the timer is gone | Open. `changes --resolve` then finds the new config |
+| Power cut | The same | The same |
+| Power cut, and the radio does not come up | Keeps the new config, off air | Open. `changes --resolve` says to undo, and the undo works |
+
+A killed container does not lose data that is not yet written to flash, so a real power cut can still
+do more harm.
+
+Still open:
 
 - **One real radio was changed:** the width of an mt7915 radio at 5 GHz (OpenWrt 23.05.5),
   from 80 to 40 MHz, and the undo 7 minutes later. It was off air for about 2 seconds each time, and
