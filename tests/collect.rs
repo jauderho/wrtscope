@@ -112,6 +112,107 @@ mod t {
         assert_eq!(out.role, "ap");
     }
 
+    /// Counts the calls that are sent.
+    struct Counted(Fake, std::sync::Mutex<Vec<String>>);
+
+    impl Fetcher for &Counted {
+        fn fetch(&self, source: &Source) -> Fetched {
+            self.1.lock().expect("lock").push(source.name());
+            self.0.fetch(source)
+        }
+    }
+
+    fn sent(fake: Fake) -> (DeviceSnapshot, Vec<String>) {
+        let counted = Counted(fake, std::sync::Mutex::default());
+        let out = collect_device(&device("ap"), || Ok(&counted), &secrets(), false);
+        (out, counted.1.into_inner().expect("lock"))
+    }
+
+    #[test]
+    fn what_a_reply_rules_out_is_not_asked() {
+        let plan: Vec<String> = registry::device_plan().iter().map(Source::name).collect();
+        let base = || {
+            Fake::default()
+                .ok(
+                    &Source::UciConfigs,
+                    json!({"configs": ["network", "wireless"]}),
+                )
+                .ok(&Source::DeviceStatus, json!({"eth0": {}, "lan1": {}}))
+        };
+        let (out, calls) = sent(base());
+        let names: Vec<&str> = out.records.iter().map(|r| r.source.as_str()).collect();
+        assert_eq!(names, plan);
+        for record in &out.records {
+            let asked = calls.contains(&record.source);
+            assert_eq!(asked, record.sent_ms.is_some(), "{record:?}");
+            assert!(
+                asked || record.outcome == FetchOutcome::Absent,
+                "{record:?}"
+            );
+        }
+        let asked = |part: &str| calls.iter().filter(|c| c.contains(part)).count();
+        let uci = |calls: &[String]| calls.iter().filter(|c| c.starts_with("uci.")).count();
+        assert_eq!(asked("/sys/class/net/"), 4, "{calls:?}");
+        assert_eq!(uci(&calls), 3, "{calls:?}");
+        assert_eq!((asked("_input"), asked("/name")), (4, 0));
+        assert_eq!((asked("/temp"), asked("/type")), (8, 0));
+        assert_eq!((asked("dawn."), asked("usteer.")), (1, 1));
+
+        // A sensor and a daemon that are there.
+        let sensor = plan.iter().position(|s| s.ends_with("hwmon1/temp1_input"));
+        let sensor = &registry::device_plan()[sensor.expect("sensor")];
+        let (_, calls) = sent(
+            base()
+                .ok(sensor, json!({"data": "41000"}))
+                .ok(&Source::UsteerClients, json!({}))
+                .outcome(&Source::DawnHearingMap, FetchOutcome::Denied),
+        );
+        for name in ["hwmon1/name", "usteer.remote_info", "dawn.get_network"] {
+            assert!(calls.iter().any(|c| c.ends_with(name)), "{name}: {calls:?}");
+        }
+
+        // A reply that is missing or has another form rules out nothing.
+        let ports = plan.iter().filter(|s| s.contains("/net/")).count();
+        let packages = uci(&plan);
+        for (configs, status) in [
+            (json!({}), json!({})),
+            (json!({"configs": []}), json!([])),
+            (json!({"configs": ["network", 1]}), json!(null)),
+        ] {
+            let (_, calls) = sent(
+                Fake::default()
+                    .ok(&Source::UciConfigs, configs)
+                    .ok(&Source::DeviceStatus, status),
+            );
+            let asked = |part: &str| calls.iter().filter(|c| c.contains(part)).count();
+            assert_eq!((asked("/net/"), uci(&calls)), (ports, packages));
+        }
+    }
+
+    #[test]
+    fn calls_that_are_not_sent_do_not_hide_a_dead_device() {
+        /// Answers the first replies, then nothing any more.
+        struct Dies(std::sync::Mutex<usize>);
+        impl Fetcher for &Dies {
+            fn fetch(&self, source: &Source) -> Fetched {
+                let fake = Fake::default().ok(&Source::DeviceStatus, json!({"lan4": {}}));
+                let mut dead = self.0.lock().expect("lock");
+                if *dead > 0 || source.name().ends_with("/proc/stat") {
+                    *dead += 1;
+                    let reason = "timed out".to_string();
+                    return fake
+                        .outcome(source, FetchOutcome::Failed { reason })
+                        .fetch(source);
+                }
+                fake.fetch(source)
+            }
+        }
+        // Four sensors are asked for, then only one of seven ports.
+        let dies = Dies(std::sync::Mutex::new(0));
+        collect_device(&device("ap"), || Ok(&dies), &secrets(), false);
+        assert_eq!(*dies.0.lock().expect("lock"), 5);
+    }
+
     fn log_reply() -> Fake {
         let row = |id: u64, msg: &str| json!({"id": id, "priority": 30, "source": 1, "time": SENT_MS - 1000, "msg": msg});
         Fake::default()
@@ -341,11 +442,16 @@ mod t {
                 .fold(Fake::default(), |f, s| f.outcome(s, timeout()));
             let out = collect(fake);
             assert_eq!(out.records.len(), plan.len());
-            out.records.iter().filter(|r| r.sent_ms.is_some()).count()
+            let failed = |r: &&FetchRecord| matches!(r.outcome, FetchOutcome::Failed { .. });
+            (
+                out.records.iter().filter(|r| r.sent_ms.is_some()).count(),
+                out.records.iter().filter(failed).count(),
+            )
         };
-        assert_eq!(sent(&plan[3..]), 3 + 5);
-        // Four failures in a row are not enough.
-        assert_eq!(sent(&plan[3..7]), plan.len());
+        assert_eq!(sent(&plan[3..]), (3 + 5, plan.len() - 3));
+        // Four failures in a row are not enough. The kinds of 8 absent sensors and the second
+        // reply of 2 absent daemons are not asked for.
+        assert_eq!(sent(&plan[3..7]), (plan.len() - 10, 4));
     }
 
     /// A `Fake` that keeps the order of what was asked.

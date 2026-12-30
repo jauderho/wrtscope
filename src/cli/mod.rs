@@ -79,7 +79,7 @@ enum Command {
         /// Collect only this device (repeatable)
         #[arg(long, value_name = "NAME")]
         device: Vec<String>,
-        /// Print each call that would be made, and make none
+        /// Print each call that can be made, and make none. A run leaves out what the device does not have
         #[arg(long)]
         dryrun: bool,
         /// Print the result as JSON

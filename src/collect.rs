@@ -12,7 +12,7 @@ use crate::fingerprint::Fingerprinter;
 use crate::inventory::Device;
 use crate::radio::{Missing, radios, reply};
 use crate::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
-use crate::registry::{self, Source};
+use crate::registry::{self, ProcFile, Source};
 use crate::transport::{ConnectError, Fetcher};
 use crate::types::{IfName, Mac, Site};
 
@@ -114,6 +114,37 @@ fn neighbors(body: &Value) -> Value {
     }
 }
 
+/// An earlier reply of this read says that the device does not have it. A call would only be work
+/// for the device: a third of all calls on a small access point.
+fn ruled_out(out: &DeviceSnapshot, source: &Source) -> bool {
+    let absent = |earlier: Source| matches!(reply(out, &earlier), Err(Missing::Absent));
+    match source {
+        Source::Uci(package) => {
+            let list = reply(out, &Source::UciConfigs)
+                .ok()
+                .and_then(|v| v.get("configs")?.as_array());
+            list.is_some_and(|names| {
+                !names.is_empty()
+                    && names.iter().all(Value::is_string)
+                    && !names.iter().any(|name| name == package.config())
+            })
+        }
+        Source::File(ProcFile::CarrierChanges(port) | ProcFile::BridgeState(port)) => {
+            let ports = reply(out, &Source::DeviceStatus)
+                .ok()
+                .and_then(Value::as_object);
+            ports.is_some_and(|all| !all.is_empty() && !all.contains_key(port.as_str()))
+        }
+        // The kind of a sensor says nothing without its temperature.
+        Source::File(ProcFile::ThermalType(i)) => absent(Source::File(ProcFile::ThermalTemp(*i))),
+        Source::File(ProcFile::HwmonName(i)) => absent(Source::File(ProcFile::HwmonTemp(*i))),
+        // The same daemon gives both.
+        Source::DawnNetwork => absent(Source::DawnHearingMap),
+        Source::UsteerRemoteInfo => absent(Source::UsteerClients),
+        _ => false,
+    }
+}
+
 /// The only place where a reply body enters a snapshot, so no secret gets past `protect`
 /// and no scan reply gets past `neighbors`.
 fn fetch_into(
@@ -122,8 +153,20 @@ fn fetch_into(
     source: &Source,
     secrets: &Fingerprinter,
 ) {
+    if ruled_out(out, source) {
+        out.records.push(FetchRecord {
+            source: source.name(),
+            outcome: FetchOutcome::Absent,
+            sent_ms: None,
+            elapsed_ms: 0,
+        });
+        return;
+    }
     let failed = |r: &&FetchRecord| matches!(r.outcome, FetchOutcome::Failed { .. });
-    if out.records.iter().rev().take_while(failed).count() >= MAX_FAILURES_IN_A_ROW {
+    // One that was not sent says nothing about whether the device answers.
+    let not_sent = |r: &&FetchRecord| r.outcome == FetchOutcome::Absent && r.sent_ms.is_none();
+    let sent = out.records.iter().rev().filter(|r| !not_sent(r));
+    if sent.take_while(failed).count() >= MAX_FAILURES_IN_A_ROW {
         out.records.push(FetchRecord {
             source: source.name(),
             outcome: FetchOutcome::Failed {

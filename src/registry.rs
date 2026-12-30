@@ -38,7 +38,7 @@ impl UciPackage {
         Self::WifiSchedule,
     ];
 
-    fn config(self) -> &'static str {
+    pub(crate) fn config(self) -> &'static str {
         match self {
             Self::Wireless => "wireless",
             Self::Network => "network",

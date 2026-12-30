@@ -749,6 +749,11 @@ Where many small steps are done as one, and where not (Measured):
 
 - `collect` logs in to a device one time for the snapshot and the log. With `--neighbors` it is two
   times, because the scans can take longer than a session is valid.
+- `collect` does not ask for what an earlier reply of the same read rules out: a port that is not in
+  `network.device.status`, a package that is not in `uci configs`, the kind of a sensor without a
+  temperature, and the second reply of a daemon that is not there. These count as absent. It is 12
+  to 22 of 68 calls on real access points. A slow one took 2.8 to 2.9 s for the calls and not
+  3.1 to 3.3 s. On faster ones the time did not change.
 - The calls go out one by one. `uhttpd` 25.12.7 accepts a list of calls in one request, but in a
   container 60 calls in a list took 63 to 100 ms and not 16 to 29 ms, and two to three times the processor
   time of `uhttpd`. A list is only faster on a link with a high delay.
