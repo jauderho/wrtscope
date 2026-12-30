@@ -2,11 +2,11 @@
 //! `<root>/sites/<site>/snapshots/<UTC stamp>-<sha256 prefix>.json.zst` and
 //! `<root>/sites/<site>/collector_runs.jsonl`, `<root>/sites/<site>/ledger.jsonl`,
 //! `<root>/sites/<site>/changes.jsonl` and
-//! `<root>/sites/<site>/events/<device MAC>/<UTC day>.jsonl`.
+//! `<root>/sites/<site>/events/<device MAC>/<UTC day>.jsonl`, with `.zst` when the day is over.
 
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -38,6 +38,13 @@ const END_MS: u64 = 253_402_300_800_000;
 const DAY_MS: u64 = 86_400_000;
 /// The first part of an event file that is read from its end. Most batches are shorter.
 const TAIL_BYTES: u64 = 16 * 1024;
+/// A log compresses to a tenth. Higher levels take much longer for little.
+const DAY_LEVEL: i32 = 9;
+/// 128 KB, as a power of two. A reader needs as much memory. The lines of a log are alike, so a
+/// larger one gives nothing.
+const DAY_WINDOW: u32 = 17;
+/// The part of an event file that is in memory, if no line is longer.
+const EVENT_BUFFER: usize = 64 * 1024;
 /// The text of all snapshots that are read at the same time.
 const TEXT_BUDGET: u64 = 512 * 1024 * 1024;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -218,16 +225,8 @@ impl Store {
 
         let _lock = self.lock(true)?;
         let path = &reference.path;
-        let mut random = [0u8; 8];
-        getrandom::fill(&mut random)
-            .map_err(|e| at("name", &snapshots)(io::Error::other(e.to_string())))?;
-        let temp = TempFile(snapshots.join(format!(".{:016x}.tmp", u64::from_le_bytes(random))));
         let packed = zstd::encode_all(json.as_slice(), 0).map_err(at("compress", path))?;
-        let mut file = private_file()
-            .write(true)
-            .create_new(true)
-            .open(&temp.0)
-            .map_err(at("create", &temp.0))?;
+        let (temp, mut file) = temp_file(&snapshots)?;
         file.write_all(&packed)
             .and_then(|()| file.sync_all())
             .map_err(at("write", &temp.0))?;
@@ -342,7 +341,8 @@ impl Store {
         let _lock = self.lock(true)?;
         let dir = self.event_dir(device);
         let mut newest = None;
-        for path in event_files(&dir)?.iter().rev() {
+        let files = event_files(&dir)?;
+        for path in files.iter().rev() {
             newest = newest_batch(path)?;
             if newest.is_some() {
                 break;
@@ -363,7 +363,15 @@ impl Store {
             }
         }
         let (year, month, day) = utc_date(batch.read_ms);
-        append_line(&dir, &format!("{year:04}{month:02}{day:02}.jsonl"), &batch)?;
+        let today = format!("{year:04}{month:02}{day:02}.jsonl");
+        append_line(&dir, &today, &batch)?;
+        for path in files {
+            if !is_packed(&path) && path.file_name().is_some_and(|name| *name < *today) {
+                // The batch is stored. A day that stays as text is complete, and the next run
+                // tries again.
+                let _ = pack(&dir, &path);
+            }
+        }
         Ok(Some(batch))
     }
 
@@ -484,17 +492,22 @@ impl Store {
         read_lines(&self.dir.join("collector_runs.jsonl"))
     }
 
-    /// Exclusive lock on `<site>/.lock`, held until the file is dropped.
-    fn lock(&self, create: bool) -> Result<Option<File>, StoreError> {
+    /// Lock on `<site>/.lock`, held until the file is dropped. A writer is alone. Readers share it.
+    fn lock(&self, write: bool) -> Result<Option<File>, StoreError> {
         let path = self.dir.join(".lock");
-        let file = match private_file().write(true).create(create).open(&path) {
+        let file = match private_file().write(true).create(write).open(&path) {
             Ok(file) => file,
-            Err(e) if !create && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if !write && e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(at("open", &path)(e)),
         };
         let deadline = Instant::now() + LOCK_WAIT;
         loop {
-            match file.try_lock() {
+            let locked = if write {
+                file.try_lock()
+            } else {
+                file.try_lock_shared()
+            };
+            match locked {
                 Ok(()) => return Ok(Some(file)),
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     std::thread::sleep(LOCK_RETRY);
@@ -504,6 +517,19 @@ impl Store {
             }
         }
     }
+}
+
+/// A new file in `dir` with a name that nothing else reads.
+fn temp_file(dir: &Path) -> Result<(TempFile, File), StoreError> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|e| at("name", dir)(io::Error::other(e.to_string())))?;
+    let temp = TempFile(dir.join(format!(".{:016x}.tmp", u64::from_le_bytes(random))));
+    let file = private_file()
+        .write(true)
+        .create_new(true)
+        .open(&temp.0)
+        .map_err(at("create", &temp.0))?;
+    Ok((temp, file))
 }
 
 /// Adds one line to `<dir>/<name>` and syncs it. The caller holds the lock.
@@ -585,6 +611,40 @@ fn day_of(path: &Path) -> Option<u64> {
     utc_midnight(part(0, 4)?, part(4, 6)?, part(6, 8)?)
 }
 
+fn is_packed(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "zst")
+}
+
+/// Replaces the event file of a day that is over with a compressed one.
+fn pack(dir: &Path, path: &Path) -> Result<(), StoreError> {
+    let mut target = path.as_os_str().to_owned();
+    target.push(".zst");
+    let mut text = File::open(path).map_err(at("open", path))?;
+    let (temp, file) = temp_file(dir)?;
+    let copy = || {
+        let mut out = zstd::Encoder::new(file, DAY_LEVEL)?;
+        out.include_checksum(true)?;
+        out.window_log(DAY_WINDOW)?;
+        io::copy(&mut text, &mut out)?;
+        out.finish()?.sync_all()
+    };
+    copy().map_err(at("compress", path))?;
+    fs::rename(&temp.0, &target).map_err(at("rename", &temp.0))?;
+    sync_dir(dir)?;
+    fs::remove_file(path).map_err(at("delete", path))
+}
+
+/// The lines of an event file. Reads only parts of it into memory.
+fn event_reader(path: &Path) -> Result<Box<dyn BufRead>, StoreError> {
+    let file = File::open(path).map_err(at("open", path))?;
+    Ok(if is_packed(path) {
+        let text = zstd::Decoder::new(file).map_err(at("read", path))?;
+        Box::new(BufReader::with_capacity(EVENT_BUFFER, text))
+    } else {
+        Box::new(BufReader::with_capacity(EVENT_BUFFER, file))
+    })
+}
+
 /// The event files in `dir`, oldest first. Files with other names are ignored.
 fn event_files(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
     let entries = match fs::read_dir(dir) {
@@ -596,7 +656,9 @@ fn event_files(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
     for entry in entries {
         let entry = entry.map_err(at("list", dir))?;
         let name = entry.file_name();
-        let is_day = name.to_str().and_then(|n| n.strip_suffix(".jsonl"));
+        let is_day = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".zst").unwrap_or(n).strip_suffix(".jsonl"));
         if is_day.is_some_and(|d| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()))
             && entry.file_type().map_err(at("list", dir))?.is_file()
         {
@@ -604,6 +666,8 @@ fn event_files(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
         }
     }
     found.sort();
+    // `pack` was stopped before its last step. The text file sorts first and stays.
+    found.dedup_by(|packed, text| packed.file_stem() == text.file_name());
     Ok(found)
 }
 
@@ -690,10 +754,27 @@ fn read_events(
     path: &Path,
     keep: impl Fn(&str) -> bool,
 ) -> Result<(Vec<Batch>, usize), StoreError> {
-    let bytes = fs::read(path).map_err(at("read", path))?;
-    let mut batches = Vec::new();
-    let mut unreadable = 0;
-    for line in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+    let mut text = event_reader(path)?;
+    let (mut batches, mut unreadable) = (Vec::new(), 0);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let end = match text.read_until(b'\n', &mut line) {
+            Ok(length) => length == 0,
+            // The lines before the damaged part are good.
+            Err(_) if is_packed(path) => {
+                unreadable += 1;
+                true
+            }
+            Err(e) => return Err(at("read", path)(e)),
+        };
+        if end {
+            break;
+        }
+        let line = line.strip_suffix(b"\n").unwrap_or(&line);
+        if line.is_empty() {
+            continue;
+        }
         match parse_batch(path, line, &keep)? {
             Some(batch) => batches.push(batch),
             None => unreadable += 1,
@@ -705,8 +786,18 @@ fn read_events(
 /// The newest batch of a file. Reads from the end, because a day can be some megabytes long and
 /// this runs every two minutes.
 fn newest_batch(path: &Path) -> Result<Option<Batch>, StoreError> {
-    let mut file = File::open(path).map_err(at("open", path))?;
-    let mut start = file.metadata().map_err(at("inspect", path))?.len();
+    if is_packed(path) {
+        let mut text = Vec::new();
+        event_reader(path)?
+            .read_to_end(&mut text)
+            .map_err(|e| damaged(path, format!("cannot decompress: {e}")))?;
+        return newest_in(path, io::Cursor::new(text));
+    }
+    newest_in(path, File::open(path).map_err(at("open", path))?)
+}
+
+fn newest_in(path: &Path, mut file: impl Read + Seek) -> Result<Option<Batch>, StoreError> {
+    let mut start = file.seek(SeekFrom::End(0)).map_err(at("inspect", path))?;
     let mut size = TAIL_BYTES;
     // The first part of a line whose start is not read yet.
     let mut open: Vec<u8> = Vec::new();

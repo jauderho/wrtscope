@@ -129,7 +129,8 @@ update, `--force` replaces the files of this skill, and `--dryrun` shows what wo
 Data is kept per site in `~/.local/share/wrtscope/sites/<site>/` by default:
 
 - `snapshots/*.json.zst`: compressed snapshots
-- `events/<device MAC>/<day>.jsonl`: new entries of the system log
+- `events/<device MAC>/<day>.jsonl`: new entries of the system log. When the day is over, the file
+  is compressed and ends in `.zst`
 - `collector_runs.jsonl`: one line for each collection run
 - `ledger.jsonl`: predictions. Lines are added and never changed
 - `changes.jsonl`: changes that wrtscope made, and how each one ended

@@ -74,7 +74,7 @@ These properties are the product. wrtscope changes the first and keeps the rest:
                          |  secrets fingerprinted before disk
                          v
  THE LOG   sites/<site>/snapshots/*.json.zst
-                       /events/<device MAC>/<UTC day>.jsonl
+                       /events/<device MAC>/<UTC day>.jsonl, .zst when the day is over
                        /collector_runs.jsonl  /ledger.jsonl
                          |  pure functions
                          v
@@ -482,7 +482,7 @@ about dense sites.
 | Silent radio, 0.05% | Kept. The least of the healthy intervals was 0.35%, and the two below the limit were a failure of the radio |
 | Port errors | Devices with an mt7622 had a constant Warn for `eth0`. It is the link from the processor to the switch chip and has no cable. It had errors in 0.001% to 0.003% of the packets, and the switch port with the cable had none. Now this link gives only an Info, from 0.01% |
 | Link changes, 4 | Still Assumed. One finding: 16 changes of one port, all in one gap of the record, and none in the other intervals. The evidence names that interval |
-| Receive overflow, 0.01% | New and Assumed. A device with ath79 counts it in `rx_fifo_errors` and not in `rx_errors`: 2885 for 24 million packets. 1553 of them were in the last hour, while a client got much data |
+| Receive overflow, 0.01% | New and Assumed. A device with ath79 counts it in `rx_fifo_errors` and not in `rx_errors`: 2885 for 24 million packets. 1553 of them were in the last hour, while a client got much data. They come in short bursts, also when the processor is 58% idle or more. One count can be about 70 lost packets. `netdev_max_backlog`, `netdev_budget` and the socket buffers in `/proc` change nothing: 496 and 500 overflows for 40 000 packets each |
 | Busy, 70% | Still Assumed. No interval was above 51% |
 | Memory trend, uneven load, wide channel, rule 26 | Still Assumed. No finding, and no case that should give one |
 
@@ -744,6 +744,18 @@ Workspace, copied core modules, registry, transport, secret fingerprints, snapsh
 → verify: a device unplugged during a run still gives a valid snapshot. No known secret from
 the fixtures appears anywhere in the store. The read-only guard catches a planted write in
 any command except `apply` and `undo`.
+
+Where many small steps are done as one, and where not (Measured):
+
+- `collect` logs in to a device one time for the snapshot and the log. With `--neighbors` it is two
+  times, because the scans can take longer than a session is valid.
+- The calls go out one by one. `uhttpd` 25.12.7 accepts a list of calls in one request, but in a
+  container 60 calls in a list took 63 to 100 ms and not 16 to 29 ms, and two to three times the processor
+  time of `uhttpd`. A list is only faster on a link with a high delay.
+- The event file of a day is compressed when the day is over: 11 times smaller. The read of a week is
+  not slower.
+- A snapshot stays one file. One file for each day would be 2.7 times smaller, but each snapshot has
+  its own hash and can be deleted on its own.
 
 ### Phase 2: configuration
 

@@ -573,7 +573,7 @@ mod t {
         assert_eq!(store.events(&mac, T0).unwrap().0.len(), 1);
         let events = dir.path().join("sites/home/events/0200000000aa");
         let file = events.join("20260101.jsonl");
-        assert!(events.join("20251231.jsonl").is_file() && file.is_file());
+        assert!(events.join("20251231.jsonl.zst").is_file() && file.is_file());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -593,6 +593,80 @@ mod t {
         std::fs::write(&file, "{\"schema\":2,\"other\":true}\n").unwrap();
         let error = store.events(&mac, 0).unwrap_err().to_string();
         assert!(error.contains("schema 2"), "{error}");
+        assert!(store.append_events(&mac, |_| None).is_err());
+    }
+
+    #[test]
+    fn a_day_that_is_over_is_compressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), &Site::parse("home").unwrap()).unwrap();
+        let mac = Mac::parse("02:00:00:00:00:aa").unwrap();
+        let events = dir.path().join("sites/home/events/0200000000aa");
+        let names = || {
+            let list = std::fs::read_dir(&events).unwrap();
+            let mut names: Vec<String> = list
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let add = |range: std::ops::Range<u64>, at: u64| {
+            store
+                .append_events(&mac, |b| advance(b, "ap", "c", read(rows(range, at), at)))
+                .unwrap()
+        };
+        add(10..20, T0 - 2 * MIN);
+        add(20..25, T0 - MIN);
+        let plain = events.join("20251231.jsonl");
+        let packed = events.join("20251231.jsonl.zst");
+        let text = std::fs::read(&plain).unwrap();
+        let before = store.events(&mac, 0).unwrap();
+        assert_eq!(names(), ["20251231.jsonl"]);
+
+        let third = add(25..30, T0 + MIN).unwrap();
+        assert_eq!((third.gap, third.covers_from_ms), (None, T0 - MIN));
+        assert_eq!(names(), ["20251231.jsonl.zst", "20260101.jsonl"]);
+        assert_eq!(
+            zstd::decode_all(std::fs::File::open(&packed).unwrap()).unwrap(),
+            text
+        );
+        let (all, bad) = store.events(&mac, 0).unwrap();
+        assert_eq!((&all[..2], all.len(), bad), (&before.0[..], 3, 0));
+        // From a time in the compressed day, and from the next one.
+        assert_eq!(store.events(&mac, T0 - MIN).unwrap().0.len(), 3);
+        assert_eq!(store.events(&mac, T0).unwrap().0.len(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&packed).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Stopped before the text was deleted: it counts one time, and the next run ends the work.
+        std::fs::write(&plain, &text).unwrap();
+        assert_eq!(store.events(&mac, 0).unwrap(), (all.clone(), 0));
+        assert_eq!(
+            store.prunable(u64::MAX, &[]).unwrap(),
+            std::slice::from_ref(&plain)
+        );
+        add(30..31, T0 + 2 * MIN);
+        assert_eq!(names(), ["20251231.jsonl.zst", "20260101.jsonl"]);
+        assert_eq!(
+            store.prunable(u64::MAX, &[]).unwrap(),
+            std::slice::from_ref(&packed)
+        );
+
+        // The newest batch can be in a compressed file.
+        std::fs::remove_file(events.join("20260101.jsonl")).unwrap();
+        let next = add(25..30, T0 + MIN).unwrap();
+        assert_eq!((next.gap, next.covers_from_ms), (None, T0 - MIN));
+
+        // A damaged file is counted, and does not give a wrong start for the next read.
+        let mut bytes = std::fs::read(&packed).unwrap();
+        bytes.truncate(bytes.len() - 5);
+        std::fs::write(&packed, bytes).unwrap();
+        assert!(store.events(&mac, 0).unwrap().1 > 0);
+        std::fs::remove_file(events.join("20260101.jsonl")).unwrap();
         assert!(store.append_events(&mac, |_| None).is_err());
     }
 

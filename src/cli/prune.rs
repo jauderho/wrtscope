@@ -66,7 +66,7 @@ struct Output {
     note: &'static str,
 }
 
-/// `YYYYMMDD.jsonl` as `YYYY-MM-DD`.
+/// `YYYYMMDD.jsonl`, or with `.zst`, as `YYYY-MM-DD`.
 fn day(path: &std::path::Path) -> String {
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     let part = |from: usize, to: usize| name.get(from..to).unwrap_or_default();
