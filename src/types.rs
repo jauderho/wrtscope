@@ -17,9 +17,12 @@ pub fn now_unix_millis() -> Option<u64> {
 pub struct InvalidName(pub String);
 
 /// Canonical MAC address: lower case, colon separated.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct Mac(String);
+pub struct Mac([u8; MAC_LEN]);
+
+/// `aa:bb:cc:dd:ee:ff`. Many thousands are made and compared, so the text is not on the heap.
+const MAC_LEN: usize = 17;
 
 /// Site name. Used as a directory name, so only a safe path segment is accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,13 +47,24 @@ macro_rules! text_type {
         }
     };
 }
-text_type!(Mac);
 text_type!(Site);
 text_type!(IfName);
 
+impl std::fmt::Display for Mac {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for Mac {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Mac").field(&self.as_str()).finish()
+    }
+}
+
 impl From<Mac> for String {
     fn from(m: Mac) -> Self {
-        m.0
+        m.to_string()
     }
 }
 
@@ -71,17 +85,21 @@ impl Mac {
             17 if (b[2] == b':' || b[2] == b'-') && (5..17).step_by(3).all(|i| b[i] == b[2]) => 3,
             _ => return Err(bad()),
         };
-        let mut out = String::with_capacity(17);
-        for pair in b.chunks(step) {
+        let mut out = [b':'; MAC_LEN];
+        for (pair, to) in b.chunks(step).zip(out.chunks_mut(3)) {
             if !pair[..2].iter().all(u8::is_ascii_hexdigit) {
                 return Err(bad());
             }
-            if !out.is_empty() {
-                out.push(':');
-            }
-            out.extend(pair[..2].iter().map(|c| char::from(c.to_ascii_lowercase())));
+            to[..2].copy_from_slice(&pair[..2]);
         }
+        out.make_ascii_lowercase();
         Ok(Mac(out))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        // Always ASCII.
+        std::str::from_utf8(&self.0).unwrap_or_default()
     }
 }
 

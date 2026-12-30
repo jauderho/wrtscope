@@ -352,23 +352,34 @@ impl Source {
     /// `file:/proc/stat`, `iwinfo.survey:phy0-ap0`, `hostapd.get_status:phy0-ap0`.
     #[must_use]
     pub fn name(&self) -> String {
+        let of_interface = |method: &str, i: &IfName| format!("{method}:{i}");
+        // Used for each look at a reply, so this does not build the call.
         match self {
             Self::Uci(p) => format!("uci.{}", p.config()),
             Self::File(f) => format!("file:{}", f.path()),
             Self::Ping(target) => format!("{PING_SOURCE}{target}"),
-            Self::IwinfoInfo(i)
-            | Self::IwinfoAssoc(i)
-            | Self::IwinfoSurvey(i)
-            | Self::IwinfoTxPower(i)
-            | Self::IwinfoFreqlist(i)
-            | Self::IwinfoScan(i) => format!("iwinfo.{}:{i}", self.call().method),
-            Self::HostapdStatus(i) | Self::HostapdClients(i) => {
-                format!("hostapd.{}:{i}", self.call().method)
-            }
-            _ => {
-                let call = self.call();
-                format!("{}.{}", call.object, call.method)
-            }
+            Self::IwinfoInfo(i) => of_interface("iwinfo.info", i),
+            Self::IwinfoAssoc(i) => of_interface("iwinfo.assoclist", i),
+            Self::IwinfoSurvey(i) => of_interface("iwinfo.survey", i),
+            Self::IwinfoTxPower(i) => of_interface("iwinfo.txpowerlist", i),
+            Self::IwinfoFreqlist(i) => of_interface("iwinfo.freqlist", i),
+            Self::IwinfoScan(i) => of_interface("iwinfo.scan", i),
+            Self::HostapdStatus(i) => of_interface("hostapd.get_status", i),
+            Self::HostapdClients(i) => of_interface("hostapd.get_clients", i),
+            Self::SystemBoard => "system.board".into(),
+            Self::SystemInfo => "system.info".into(),
+            Self::UciConfigs => "uci.configs".into(),
+            Self::WirelessStatus => "network.wireless.status".into(),
+            Self::DeviceStatus => "network.device.status".into(),
+            Self::InterfaceDump => "network.interface.dump".into(),
+            Self::SwitchPorts => "luci.getSwconfigPortState".into(),
+            Self::DawnHearingMap => "dawn.get_hearing_map".into(),
+            Self::DawnNetwork => "dawn.get_network".into(),
+            Self::UsteerClients => "usteer.get_clients".into(),
+            Self::UsteerRemoteInfo => "usteer.remote_info".into(),
+            Self::Mwan3Status => "mwan3.status".into(),
+            Self::PoeInfo => "poe.info".into(),
+            Self::Log => "log.read".into(),
         }
     }
 }
