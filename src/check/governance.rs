@@ -571,6 +571,17 @@ fn idle(daemon: Daemon, sections: &[Section]) -> bool {
         && !sections.iter().any(refuses)
 }
 
+/// No steering daemon runs, or it only collects data. False when this is not known.
+pub(super) fn no_steering(device: &DeviceSnapshot) -> bool {
+    DAEMONS
+        .into_iter()
+        .all(|daemon| match steering(device, daemon) {
+            Ok(None) => true,
+            Ok(Some(sections)) => idle(daemon, &sections),
+            Err(_) => false,
+        })
+}
+
 /// Evidence that usteer moves clients, and the options that cannot be read.
 fn usteer_evidence(sections: &[Section]) -> (Vec<String>, Vec<String>) {
     let (mut evidence, mut bad) = (Vec::new(), Vec::new());

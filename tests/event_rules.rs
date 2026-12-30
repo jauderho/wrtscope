@@ -503,6 +503,51 @@ mod t {
     }
 
     #[test]
+    fn a_kick_is_named_only_if_a_daemon_can_do_it() {
+        let site = |change: &dyn Fn(&mut DeviceSnapshot)| {
+            let mut devices = vec![ap("ap-one", 2437, 20), ap("ap-two", 2462, 20)];
+            for device in &mut devices {
+                for source in ["uci.dawn", "uci.usteer"] {
+                    outcome(device, source, FetchOutcome::Absent);
+                }
+            }
+            change(&mut devices[1]);
+            let report = check(devices, &turns(&every(6, QUARTER)));
+            let [finding] = of(&report, PING_PONG)[..] else {
+                panic!("{report:#?}");
+            };
+            let text = text(finding);
+            let (kick, none) = (
+                text.contains("a kick by a steering daemon look the same"),
+                text.contains("a kick is not likely"),
+            );
+            assert_ne!(kick, none, "{text}");
+            none
+        };
+        let set = |device: &mut DeviceSnapshot, source: &str, body: Value| {
+            outcome(device, source, FetchOutcome::Ok);
+            device.responses.insert(source.to_string(), body);
+        };
+        let dawn = |device: &mut DeviceSnapshot, kicking: &str| {
+            let metric = json!({".type": "metric", ".name": "global", ".anonymous": false,
+                "kicking": kicking});
+            set(device, "uci.dawn", json!({"values": {"global": metric}}));
+            set(device, "dawn.get_network", json!({}));
+        };
+        assert!(site(&|_| {}));
+        assert!(site(&|d| dawn(d, "0")));
+        // One of the two devices is enough for a kick.
+        assert!(!site(&|d| dawn(d, "3")));
+        assert!(!site(&|d| {
+            let main = json!({".type": "usteer", ".name": "main", ".anonymous": false});
+            set(d, "uci.usteer", json!({"values": {"main": main}}));
+            set(d, "usteer.get_clients", json!({}));
+        }));
+        // Not known.
+        assert!(!site(&|d| outcome(d, "uci.dawn", FetchOutcome::Denied)));
+    }
+
+    #[test]
     fn a_tour_of_three_aps_is_not_ping_pong() {
         let side = |name: &str, first: u64| {
             let entries: Vec<(u64, &str)> = (first..12)

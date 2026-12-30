@@ -287,7 +287,7 @@ fn ping_pong(report: &mut Report, nodes: &[Node], logs: &[DeviceLog], now: u64, 
     if logs.len() >= 2 {
         let gap = logs.iter().any(|l| gaps(l) > 0);
         for (mac, client) in roams(logs) {
-            ping_pong_of(report, (&mac, &client), logs, gap, limit, &mut named);
+            ping_pong_of(report, (&mac, &client), nodes, logs, gap, limit, &mut named);
         }
     }
     for node in aps {
@@ -304,6 +304,7 @@ fn number(count: usize) -> f64 {
 fn ping_pong_of<'a>(
     report: &mut Report,
     (mac, client): (&Mac, &Roams),
+    nodes: &[Node],
     logs: &'a [DeviceLog],
     gap: bool,
     limit: f64,
@@ -338,10 +339,29 @@ fn ping_pong_of<'a>(
                 "{} roams of this client between these devices in total",
                 between().count()
             ),
-            "the signal at a roam is not known, so a weak edge, too much overlap and a kick by \
-             a steering daemon look the same"
-                .to_string(),
         ];
+        let quiet = |log: &DeviceLog| {
+            let node = nodes.iter().find(|n| n.name() == log.name);
+            node.is_some_and(|n| governance::no_steering(n.device))
+        };
+        if quiet(a) && quiet(b) {
+            evidence.push(
+                "no steering daemon moves clients on these devices in the newest snapshot, so a \
+                 kick is not likely"
+                    .to_string(),
+            );
+            evidence.push(
+                "the signal at a roam is not known, so a weak edge and too much overlap look the \
+                 same"
+                    .to_string(),
+            );
+        } else {
+            evidence.push(
+                "the signal at a roam is not known, so a weak edge, too much overlap and a kick \
+                 by a steering daemon look the same"
+                    .to_string(),
+            );
+        }
         if gap {
             evidence.push("a log has a gap, so this is a note and not a warning".to_string());
         }

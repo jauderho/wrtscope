@@ -521,7 +521,8 @@ Words used below:
 - Warn: the same with complete logs.
 - INDET: no finding and a log is complete for less than 90% of the last 24 hours, or
   connections that cannot be put in order could make 4.
-- Causes: weak edge between cells, too much overlap, a steering daemon that kicks.
+- Causes: weak edge between cells, too much overlap, a steering daemon that kicks. The finding
+  says when no daemon moves clients on both APs now. An earlier config is not checked.
 - Next: `wrtscope events --since 1d`, `wrtscope series clients`, `wrtscope inspect radios`.
 - A person can: change power or steering thresholds, one change at a time.
 - Wrong if: complete logs show fewer than 4 reversals in each hour.
