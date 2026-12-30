@@ -798,7 +798,8 @@ delta.
 Over HTTPS with the read-only login it was tested in a container. Limits:
 
 - Of the log lines that are read, only client connections and SSH logins were seen on real
-  devices. The LuCI login line is Sourced. Lines for radar and the `mwan3` states are
+  devices. The LuCI login line was seen in containers of 23.05.5, 24.10.8 and 25.12.7 (Measured). Up
+  to 24.10 it has `[info]` in front. Lines for radar and the `mwan3` states are
   Sourced, and no device that has them was sampled. The line for a lost interface was seen in
   a container.
 - The order of events on two devices is known only to two seconds. Two connections closer
@@ -862,7 +863,7 @@ change that waits for its own confirmation. The width was also tested on 23.05.5
 reloads the made-up radio: a change, an undo, a radio that does not come up, and one that ignores
 the new value.
 
-**Failures in the window** were tested with the real rpcd, uhttpd and netifd of 23.05.5 and 25.12.7 in
+**Failures in the window** were tested with the real rpcd, uhttpd and netifd of 23.05.5, 24.10.8 and 25.12.7 in
 containers (Measured). The change was `legacy_rates`, with a timer of 90 seconds:
 
 | Failure | What the device does | What `apply` says |
@@ -1089,7 +1090,9 @@ Measured on a made-up site with 12 APs, 1800 clients and 100 snapshots: `check` 
 
 1. **Oldest supported release.** Recommended: 25.12, with 24.10 and 23.05 as best effort.
    The base sources used here also answer on 23.05.5 (Measured), but that release no longer
-   gets fixes.
+   gets fixes. On 24.10.8, `doctor`, `collect`, `diff`, `check` and the turn-off of 802.11b rates
+   with its undo work over HTTPS in a container, and the read-only login cannot write (Measured). No
+   real device with 24.10 was read.
 2. **Test device for Phase 0.** Steps 3 to 5 change a device. Recommended: a spare device or
    a virtual machine, never a production access point.
 3. **Unattended changes.** Recommended: not at first. Once an action has a record of good

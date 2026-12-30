@@ -337,7 +337,10 @@ pub fn parse(msg: &str) -> Option<Event> {
             from: "console".to_string(),
             how: "console",
         }),
+        // LuCI up to 24.10 writes the level itself, and uhttpd passes the line on.
         _ => text
+            .strip_prefix("[info] ")
+            .unwrap_or(text)
             .strip_prefix("luci: accepted login on ")
             .map(|rest| login(rest, "LuCI").unwrap_or(Event::Unreadable)),
     }

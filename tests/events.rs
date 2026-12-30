@@ -286,6 +286,19 @@ mod t {
                 "uhttpd[9]: luci: accepted login on / for root from 192.0.2.7\n",
                 Some(login("root", "192.0.2.7", "LuCI")),
             ),
+            // The line of LuCI on 23.05.5 and 24.10.8. 25.12.7 has the program `dispatcher.uc`, as above.
+            (
+                "uhttpd[1149]: [info] luci: accepted login on /admin/system/system for root from 192.0.2.7",
+                Some(login("root", "192.0.2.7", "LuCI")),
+            ),
+            (
+                "uhttpd[1149]: [info] luci: failed login on / for root from 192.0.2.7",
+                None,
+            ),
+            (
+                "uhttpd[1149]: [warn] luci: accepted login on / for root from 192.0.2.7",
+                None,
+            ),
             (
                 "login[88]: root login on 'ttyS0'",
                 Some(login("root", "console", "console")),
