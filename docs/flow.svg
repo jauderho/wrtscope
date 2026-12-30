@@ -1,0 +1,175 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 430" width="860" height="430" role="img" aria-label="wrtscope reads OpenWrt devices with a read-only login and records snapshots and logs. 45 rules check the record. Findings can lead to one change that you approve, the device can undo it by itself, and grade tests the result.">
+  <style>
+    :root {
+      --bg: #f4f7f9; --card: #ffffff; --ink: #10222e; --muted: #546773; --line: #c3d0d8;
+      --blue: #0b6795; --blue-bg: #e2f1f9; --blue-line: #8fc4df; --blue-dot: #0c8dcb;
+      --green: #16703f; --green-bg: #e3f5ea; --green-line: #8fcfa9; --green-dot: #1ea75c;
+      --amber: #8a5200; --amber-bg: #fdf1d8; --amber-line: #e0b866; --amber-dot: #dd8f0c;
+      --slate: #4d5b8c; --slate-bg: #eaedf8; --slate-line: #b1bbdf; --slate-dot: #6c7fc6;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1a21; --card: #17262f; --ink: #e8f0f4; --muted: #9fb1bc; --line: #3a4e5a;
+        --blue: #7cc8ee; --blue-bg: #12303f; --blue-line: #2f6f8f; --blue-dot: #3cb4ec;
+        --green: #7ad6a0; --green-bg: #14321f; --green-line: #357a51; --green-dot: #3fcc7f;
+        --amber: #f2be62; --amber-bg: #3a2a0d; --amber-line: #8a6420; --amber-dot: #f5a623;
+        --slate: #b4c0f0; --slate-bg: #222a45; --slate-line: #515f94; --slate-dot: #8c9fe8;
+      }
+    }
+    svg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .frame { fill: var(--bg); stroke: var(--line); stroke-width: 1.5; }
+    .bar { fill: var(--card); }
+    .rule { stroke: var(--line); }
+    .card { fill: var(--card); stroke: var(--line); stroke-width: 1.3; }
+    .blue { fill: var(--blue-bg); stroke: var(--blue-line); stroke-width: 1.3; }
+    .green { fill: var(--green-bg); stroke: var(--green-line); stroke-width: 1.3; }
+    .amber { fill: var(--amber-bg); stroke: var(--amber-line); stroke-width: 1.3; }
+    .slate { fill: var(--slate-bg); stroke: var(--slate-line); stroke-width: 1.3; }
+    .group { fill: none; stroke: var(--line); stroke-width: 1.3; }
+    .panel { fill: none; stroke: var(--line); stroke-width: 1.3; stroke-dasharray: 5 4; }
+
+    .tag, .small, .count { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .tag { font-size: 10px; font-weight: 700; letter-spacing: 0.04em; fill: var(--muted); }
+    .small { font-size: 10px; fill: var(--muted); }
+    .count { font-size: 10.5px; font-weight: 600; fill: var(--muted); text-anchor: end; }
+    .name { font-size: 12.5px; font-weight: 640; fill: var(--ink); }
+    .t-blue { fill: var(--blue); } .t-green { fill: var(--green); }
+    .t-amber { fill: var(--amber); } .t-slate { fill: var(--slate); }
+
+    .track { fill: none; stroke: var(--line); stroke-width: 1.5; }
+    .head { fill: var(--line); }
+    .tick { fill: none; stroke: var(--green); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+    /* Each path has the length 100, so one dot is a very short dash with round ends. */
+    .dot { fill: none; stroke-width: 6; stroke-linecap: round; stroke-dasharray: 0.01 99.99; animation: move 2.4s linear infinite; }
+    .d-blue { stroke: var(--blue-dot); } .d-green { stroke: var(--green-dot); }
+    .d-amber { stroke: var(--amber-dot); } .d-slate { stroke: var(--slate-dot); }
+    .w1 { animation-delay: -0.4s; } .w2 { animation-delay: -0.8s; } .w3 { animation-delay: -1.2s; }
+    .w4 { animation-delay: -1.6s; } .w5 { animation-delay: -2s; }
+    .slow { animation-duration: 4s; }
+    @keyframes move { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
+
+    /* Four steps of 4 seconds. The outline shows the part that the text is about. */
+    .step { opacity: 0; animation: step 16s infinite; }
+    .s2 { animation-delay: 4s; } .s3 { animation-delay: 8s; } .s4 { animation-delay: 12s; }
+    @keyframes step { 0% { opacity: 0; } 2%, 23% { opacity: 1; } 25%, 100% { opacity: 0; } }
+    .focus { fill: none; stroke: var(--blue-dot); stroke-width: 2.2; }
+    .say { font-size: 13.5px; font-weight: 540; fill: var(--ink); }
+    .still { display: none; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .dot, .step { display: none; }
+      .still { display: inline; }
+    }
+  </style>
+
+  <defs>
+    <path id="a1" pathLength="100" d="M 160 74 C 188 74, 184 80, 212 80" />
+    <path id="a2" pathLength="100" d="M 160 126 C 188 126, 184 94, 212 94" />
+    <path id="a3" pathLength="100" d="M 160 134 C 188 134, 184 172, 212 172" />
+    <path id="a4" pathLength="100" d="M 160 186 C 188 186, 184 186, 212 186" />
+    <path id="b1" pathLength="100" d="M 362 84 C 396 84, 390 49, 424 49 H 600 C 632 49, 632 56, 664 56" />
+    <path id="b2" pathLength="100" d="M 362 88 C 396 88, 390 83, 424 83 H 612" />
+    <path id="b3" pathLength="100" d="M 362 92 C 396 92, 390 117, 424 117 H 600 C 632 117, 632 68, 664 68" />
+    <path id="b4" pathLength="100" d="M 362 174 C 396 174, 390 151, 424 151 H 600 C 632 151, 632 130, 664 130" />
+    <path id="b5" pathLength="100" d="M 362 179 C 396 179, 390 185, 424 185 H 612" />
+    <path id="b6" pathLength="100" d="M 362 184 C 396 184, 390 219, 424 219 H 664" />
+    <path id="c1" pathLength="100" d="M 840 62 Q 851 62 851 74 V 299 Q 851 311 839 311 H 834" />
+    <path id="c2" pathLength="100" d="M 690 311 H 668" />
+    <path id="c3" pathLength="100" d="M 534 311 H 512" />
+    <path id="c4" pathLength="100" d="M 441 340 V 354 Q 441 366 429 366 H 102 Q 90 366 90 354 V 218" />
+    <path id="c5" pathLength="100" d="M 279 220 V 282" />
+  </defs>
+
+  <rect class="frame" x="1" y="1" width="858" height="428" rx="12" />
+  <rect class="group" x="12" y="44" width="156" height="174" rx="12" />
+  <rect class="group" x="204" y="44" width="166" height="176" rx="12" />
+  <rect class="panel" x="196" y="256" width="648" height="96" rx="10" />
+
+  <g class="track">
+    <use href="#a1" /><use href="#a2" /><use href="#a3" /><use href="#a4" />
+    <use href="#b1" /><use href="#b2" /><use href="#b3" /><use href="#b4" /><use href="#b5" /><use href="#b6" />
+    <use href="#c1" /><use href="#c2" /><use href="#c3" /><use href="#c4" /><use href="#c5" />
+    <path d="M 370 311 H 348" />
+  </g>
+
+  <use href="#a1" class="dot d-blue" /><use href="#a2" class="dot d-blue w3" />
+  <use href="#a3" class="dot d-green w1" /><use href="#a4" class="dot d-green w4" />
+  <use href="#b1" class="dot d-amber slow" /><use href="#b2" class="dot d-green slow w3" />
+  <use href="#b3" class="dot d-amber slow w5" /><use href="#b4" class="dot d-slate slow w2" />
+  <use href="#b5" class="dot d-green slow w4" /><use href="#b6" class="dot d-blue slow w1" />
+  <use href="#c1" class="dot d-amber slow" /><use href="#c4" class="dot d-amber slow w3" />
+  <use href="#c5" class="dot d-blue w2" />
+
+  <polygon class="head" points="668,311 676,307 676,315" />
+  <polygon class="head" points="512,311 520,307 520,315" />
+  <polygon class="head" points="348,311 356,307 356,315" />
+  <polygon class="head" points="834,311 842,307 842,315" />
+  <polygon class="head" points="90,218 86,226 94,226" />
+  <polygon class="head" points="279,282 275,274 283,274" />
+
+  <text class="tag" x="20" y="36">YOUR DEVICES</text>
+  <rect class="card" x="20" y="52" width="140" height="44" rx="8" />
+  <text class="name" x="32" y="71">Access point</text><text class="small" x="32" y="86">radios · clients</text>
+  <rect class="card" x="20" y="108" width="140" height="44" rx="8" />
+  <text class="name" x="32" y="127">Access point</text><text class="small" x="32" y="142">ports · health</text>
+  <rect class="card" x="20" y="164" width="140" height="44" rx="8" />
+  <text class="name" x="32" y="183">Router</text><text class="small" x="32" y="198">internet link</text>
+
+  <text class="tag" x="212" y="36">LOCAL RECORD</text>
+  <rect class="blue" x="212" y="56" width="150" height="62" rx="8" />
+  <text class="tag t-blue" x="224" y="75">SNAPSHOTS</text>
+  <text class="name" x="224" y="92">Config and counters</text><text class="small" x="224" y="107">every 15 minutes</text>
+  <rect class="green" x="212" y="150" width="150" height="62" rx="8" />
+  <text class="tag t-green" x="224" y="169">LOGS</text>
+  <text class="name" x="224" y="186">Roams, radar, logins</text><text class="small" x="224" y="201">every 2 minutes</text>
+
+  <text class="tag" x="424" y="26">45 RULES</text>
+  <rect class="card" x="424" y="36" width="176" height="26" rx="13" /><text class="name" x="438" y="53.5">Configuration</text><text class="count" x="587" y="53">17</text>
+  <rect class="card" x="424" y="70" width="176" height="26" rx="13" /><text class="name" x="438" y="87.5">Airtime and load</text><text class="count" x="587" y="87">9</text>
+  <rect class="card" x="424" y="104" width="176" height="26" rx="13" /><text class="name" x="438" y="121.5">Coverage and rates</text><text class="count" x="587" y="121">4</text>
+  <rect class="card" x="424" y="138" width="176" height="26" rx="13" /><text class="name" x="438" y="155.5">Roaming</text><text class="count" x="587" y="155">4</text>
+  <rect class="card" x="424" y="172" width="176" height="26" rx="13" /><text class="name" x="438" y="189.5">Devices and links</text><text class="count" x="587" y="189">11</text>
+  <rect class="card" x="424" y="206" width="176" height="26" rx="13" /><text class="name" x="438" y="223.5">Config changes</text><text class="count" x="587" y="223">diff</text>
+
+  <circle class="green" cx="621" cy="83" r="9.5" /><path class="tick" d="M 617 83 L 620 86 L 625.5 80" />
+  <circle class="green" cx="621" cy="185" r="9.5" /><path class="tick" d="M 617 185 L 620 188 L 625.5 182" />
+
+  <rect class="amber" x="664" y="36" width="176" height="52" rx="8" />
+  <text class="tag t-amber" x="676" y="57">WARN · INFO</text><text class="small" x="676" y="74">evidence + falsifier</text>
+  <rect class="slate" x="664" y="104" width="176" height="52" rx="8" />
+  <text class="tag t-slate" x="676" y="125">INDET</text><text class="small" x="676" y="142">the data cannot decide</text>
+  <rect class="blue" x="664" y="193" width="176" height="52" rx="8" />
+  <text class="tag t-blue" x="676" y="214">WHAT CHANGED, WHEN</text><text class="small" x="676" y="231">⚠ NO LOGIN SEEN</text>
+
+  <text class="tag" x="296" y="273">OPTIONAL · OFF UNTIL YOU PERMIT IT</text>
+  <rect class="amber" x="690" y="282" width="144" height="58" rx="8" />
+  <text class="tag t-amber" x="702" y="301">PROPOSE</text><text class="name" x="702" y="317">One change</text><text class="small" x="702" y="332">or why there is none</text>
+  <rect class="card" x="534" y="282" width="134" height="58" rx="8" />
+  <text class="tag" x="546" y="301">YOU APPROVE</text><text class="name" x="546" y="317">Type its id</text><text class="small" x="546" y="332">now or for later</text>
+  <rect class="amber" x="370" y="282" width="142" height="58" rx="8" />
+  <text class="tag t-amber" x="382" y="301">APPLY</text><text class="name" x="382" y="317">Health check</text><text class="small" x="382" y="332">fails: rolled back</text>
+  <rect class="green" x="210" y="282" width="138" height="58" rx="8" />
+  <text class="tag t-green" x="222" y="301">GRADE</text><text class="name" x="222" y="317">Did it help?</text><text class="small" x="222" y="332">against a prediction</text>
+
+  <path class="bar" d="M 1.8 382 H 858.2 V 417 A 11 11 0 0 1 847.2 428.2 H 12.8 A 11 11 0 0 1 1.8 417 Z" />
+  <line class="rule" x1="1" y1="382" x2="859" y2="382" />
+
+  <g class="step s1">
+    <rect class="focus" x="6" y="20" width="370" height="206" rx="12" />
+    <text class="say" x="24" y="411">collect reads each device with a read-only login, and stores snapshots and new log lines.</text>
+  </g>
+  <g class="step s2">
+    <rect class="focus" x="414" y="10" width="224" height="230" rx="12" />
+    <text class="say" x="24" y="411">check runs 45 rules on the stored data. What is healthy ends quietly at ✓.</text>
+  </g>
+  <g class="step s3">
+    <rect class="focus" x="655" y="27" width="191" height="226" rx="12" />
+    <text class="say" x="24" y="411">A finding says what would disprove it. INDET says that the data cannot decide.</text>
+  </g>
+  <g class="step s4">
+    <rect class="focus" x="196" y="256" width="648" height="96" rx="10" />
+    <text class="say" x="24" y="411">You approve one change. The device undoes it if the check fails, and grade tests the result.</text>
+  </g>
+  <text class="say still" x="24" y="411">Read and record, check, and with your approval make one change and test it.</text>
+</svg>

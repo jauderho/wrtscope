@@ -620,6 +620,37 @@ mod t {
         }
     }
 
+    // The drawing in the README has the number of the rules of each family.
+    #[test]
+    fn the_drawing_counts_the_rules() {
+        let file = |name| {
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(name)).expect(name)
+        };
+        let (svg, readme) = (file("docs/flow.svg"), file("README.md"));
+        let rules = read("references/rules.md");
+        let count = |families: &[&str]| {
+            rules
+                .lines()
+                .filter_map(|l| l.strip_prefix("## ")?.split_once('.'))
+                .filter(|(family, _)| families.is_empty() || families.contains(family))
+                .count()
+        };
+        for (name, families) in [
+            ("Configuration", &["governance"][..]),
+            ("Airtime and load", &["capacity"]),
+            ("Coverage and rates", &["coverage", "throughput"]),
+            ("Roaming", &["roaming"]),
+            ("Devices and links", &["ap_health", "wan"]),
+        ] {
+            let row = svg.lines().find(|l| l.contains(&format!(">{name}<")));
+            let number = format!(">{}<", count(families));
+            assert!(row.expect(name).contains(&number), "{name}: {number}");
+        }
+        let all = format!("{} rules", count(&[]));
+        assert_eq!(svg.to_lowercase().matches(&all).count(), 3, "{all}");
+        assert!(readme.contains(&all), "{all}");
+    }
+
     // --- explain ---
 
     #[test]

@@ -3,6 +3,10 @@
 wrtscope records the state of OpenWrt devices over time, so you can see what changed
 and when. It reads each device through the ubus API and stores what it reads.
 
+<p>
+  <img src="docs/flow.svg" width="860" alt="How wrtscope works: it reads your devices with a read-only login and records snapshots and logs. 45 rules check the record, and give findings, INDET lines and the changes of the configuration. If you permit it, wrtscope proposes one change, you approve it, the device undoes it when the health check fails, and grade tests the result.">
+</p>
+
 **Status: early.** wrtscope records devices, shows configuration changes, and checks the
 configuration, the measurements and the device logs over time. You can record what you expect
 from a change, and wrtscope tests it afterwards. The thresholds are not calibrated yet. There
