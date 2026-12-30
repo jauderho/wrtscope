@@ -67,6 +67,20 @@ fn natural_key(kind: &str) -> &'static [&'static str] {
     }
 }
 
+impl Section {
+    /// A new value of `option` gives this section another key. Then a comparison shows a removed
+    /// and an added section, and no change of the option.
+    #[must_use]
+    pub fn is_named_by(&self, option: &str) -> bool {
+        let names = natural_key(&self.kind);
+        self.key.starts_with('@')
+            && names.contains(&option)
+            && names
+                .iter()
+                .all(|n| *n == option || self.options.contains_key(*n))
+    }
+}
+
 /// Sections of a `uci.get` reply, in file order. `None` when the reply has another shape.
 #[must_use]
 pub fn sections(reply: &Value) -> Option<Vec<Section>> {

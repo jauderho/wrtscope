@@ -170,6 +170,25 @@ pub fn addresses(device: &DeviceSnapshot) -> Vec<String> {
     out
 }
 
+/// `address` is an option whose change can never be matched, because the option is a part of the
+/// name of its section.
+#[must_use]
+pub fn names_its_section(device: &DeviceSnapshot, address: &str) -> bool {
+    packages().any(|(package, source)| {
+        let Some(rest) = address.strip_prefix(&format!("{package}.")) else {
+            return false;
+        };
+        let Side::Sections(sections) = read(device, &source) else {
+            return false;
+        };
+        sections.iter().any(|section| {
+            rest.strip_prefix(section.key.as_str())
+                .and_then(|r| r.strip_prefix('.'))
+                .is_some_and(|option| section.is_named_by(option))
+        })
+    })
+}
+
 /// For each new device, the index of the same device in `old`.
 fn pairs(old: &[DeviceSnapshot], new: &[DeviceSnapshot]) -> Vec<Option<usize>> {
     let mut used = BTreeSet::new();

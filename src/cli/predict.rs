@@ -8,7 +8,7 @@ use std::mem;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use wrtscope::apply::current;
-use wrtscope::diff::{WHOLE_PACKAGE, addresses};
+use wrtscope::diff::{WHOLE_PACKAGE, addresses, names_its_section};
 use wrtscope::ledger::{
     self, Baseline, Claim, ClaimState, Entry, Graded, LEDGER_SCHEMA, Prediction, Verdict,
 };
@@ -203,6 +203,12 @@ fn claim(newest: &Snapshot, text: &str) -> Result<Claim> {
         .is_some_and(|(section, option)| !option.is_empty() && is_section(&known, section));
     if !fits {
         bail!("{address:?} is not an option of a section of {name} in the newest snapshot");
+    }
+    if names_its_section(device, address) {
+        bail!(
+            "{address:?} is a part of the name of its section, so its change shows as a removed \
+             and an added section and `grade` cannot match it: predict without this --change"
+        );
     }
     Ok(Claim {
         device: name.to_string(),

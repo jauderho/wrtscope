@@ -361,6 +361,10 @@ mod t {
             (change("ap-one:wireless.(package).channel"), "not an option"),
             (change("ap-one:network.lan.proto"), "not an option"),
             (
+                change("ap-one:wireless.@wifi-iface[radio0, lan, net.a].ssid"),
+                "a part of the name of its section",
+            ),
+            (
                 vec!["--below", "20", "--control-of", "p-000000000000"],
                 "control-of",
             ),
