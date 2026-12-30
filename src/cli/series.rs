@@ -41,7 +41,7 @@ impl Table {
             Self::Clients => &["RADIO", "MAC", "PACKETS", "RETRIES", "FAILED"],
             Self::Cpu => &["CPU%"],
             Self::Temperature => &["SENSOR", "CELSIUS"],
-            Self::Ports => &["PORT", "ERRORS", "LINK-CHANGES"],
+            Self::Ports => &["PORT", "ERRORS", "LINK-CHANGES", "OVERFLOWS"],
         }
     }
 
@@ -138,8 +138,15 @@ fn interval_rows(table: Table, interval: &Interval) -> Vec<Cells> {
             }
             return deltas
                 .into_iter()
-                .filter(|p| p.errors != Some(0) || p.carrier_changes != Some(0))
-                .map(|p| vec![Some(p.port), count(p.errors), count(p.carrier_changes)])
+                .filter(|p| [p.errors, p.carrier_changes, p.overflows] != [Some(0); 3])
+                .map(|p| {
+                    vec![
+                        Some(p.port),
+                        count(p.errors),
+                        count(p.carrier_changes),
+                        count(p.overflows),
+                    ]
+                })
                 .collect();
         }
         // Temperatures are samples of one read, not differences.
@@ -338,7 +345,8 @@ pub(super) fn run(
     // Stable: the rows of one read stay in their order.
     rows.sort_by_key(|row| row.at_ms);
     if matches!(table, Table::Ports) {
-        notes.push("only rows with errors or link changes above 0, or unknown, are shown".into());
+        notes.push("OVERFLOWS: times that the receive buffer was full".into());
+        notes.push("only rows with a number above 0, or unknown, are shown".into());
     }
 
     let columns: Vec<&str> = ["TIME", "DEVICE"]

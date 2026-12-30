@@ -87,9 +87,9 @@ mod t {
             (
                 "network.device.status",
                 json!({"lan1": {"link-supported": ["1000baseT-F"],
-                    "statistics": {"rx_errors": n * 2, "tx_errors": 0}},
+                    "statistics": {"rx_errors": n * 2, "tx_errors": 0, "rx_fifo_errors": 0}},
                     "lan2": {"link-supported": ["1000baseT-F"],
-                    "statistics": {"rx_errors": 0, "tx_errors": 0}}}),
+                    "statistics": {"rx_errors": 0, "tx_errors": 0, "rx_fifo_errors": n / 3 * 7}}}),
             ),
             (
                 "file:/sys/class/net/lan1/carrier_changes",
@@ -225,9 +225,10 @@ mod t {
         assert_eq!(
             rows(&out),
             [
-                [t[0], "ap-one", "lan1", "2", "0"],
-                [t[1], "ap-one", "lan1", "2", "0"],
-                [t[2], "ap-one", "restart", "-", "-"]
+                [t[0], "ap-one", "lan1", "2", "0", "0"],
+                [t[1], "ap-one", "lan1", "2", "0", "0"],
+                [t[1], "ap-one", "lan2", "0", "0", "7"],
+                [t[2], "ap-one", "restart", "-", "-", "-"]
             ]
         );
         assert!(out.trim_end().ends_with("or unknown, are shown"), "{out}");
@@ -286,7 +287,7 @@ mod t {
         let out = home.ok(&["ports"]);
         assert_eq!(
             rows(&out),
-            [["1970-01-01T00:30:00Z", "ap-one", "-", "-", "-"]]
+            [["1970-01-01T00:30:00Z", "ap-one", "-", "-", "-", "-"]]
         );
         assert!(out.contains("switch ports are not available"), "{out}");
     }
