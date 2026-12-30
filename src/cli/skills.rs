@@ -35,14 +35,14 @@ const DIRS: [&str; 2] = ["wrtscope", "wrtscope/references"];
 
 #[derive(Subcommand)]
 pub(super) enum SkillsCommand {
-    /// Write the skill to DIR/wrtscope/
+    /// Add the skill to DIR/wrtscope/. Existing files are kept
     Install {
         /// The skills directory of the agent, such as ~/.claude/skills
         dir: PathBuf,
         /// Show what would be written, and write nothing
         #[arg(long)]
         dryrun: bool,
-        /// Replace files that differ
+        /// Replace the files of this skill that differ
         #[arg(long)]
         force: bool,
     },
@@ -89,7 +89,7 @@ fn install(out: &mut String, root: &Path, dryrun: bool, force: bool) -> Result<u
             Some(old) if old == text.as_bytes() => "unchanged",
             Some(_) if !force => {
                 code = CONTENT;
-                "differs"
+                "kept, differs"
             }
             _ => {
                 if !dryrun {

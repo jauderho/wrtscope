@@ -739,10 +739,10 @@ mod t {
 
         std::fs::write(dir.join(TARGETS[1]), "mine").expect("write");
         std::fs::remove_file(dir.join(TARGETS[2])).expect("remove");
-        let states = ["unchanged", "differs", "would write", "unchanged"];
+        let states = ["unchanged", "kept, differs", "would write", "unchanged"];
         install(dir, &["--dryrun"], 1, states);
         assert!(!dir.join(TARGETS[2]).exists());
-        let states = ["unchanged", "differs", "written", "unchanged"];
+        let states = ["unchanged", "kept, differs", "written", "unchanged"];
         install(dir, &[], 1, states);
         assert_eq!(installed(dir, 1), "mine");
 
@@ -752,6 +752,41 @@ mod t {
         let states = ["unchanged", "written", "unchanged", "unchanged"];
         install(dir, &["--force"], 0, states);
         assert_eq!(installed(dir, 1), read(FILES[1]));
+    }
+
+    /// `out` can be a link itself, as `~/.claude/skills` often is.
+    #[test]
+    fn install_only_adds() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = dir.path();
+        let mine = [
+            ("real/other/SKILL.md", "another skill"),
+            ("real/notes.md", "a file next to the skills"),
+            ("real/wrtscope/mine.md", "my file in this skill"),
+            ("real/wrtscope/references/mine.md", "my reference"),
+            ("real/wrtscope/SKILL.md", "my version"),
+        ];
+        for (name, text) in mine {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, text).expect("write");
+        }
+        symlink(dir.join("real"), dir.join("out")).expect("link");
+        let check = |changed: usize| {
+            for (name, text) in &mine[..mine.len() - changed] {
+                let found = std::fs::read_to_string(dir.join(name)).expect(name);
+                assert_eq!(found, *text, "{name}");
+            }
+            assert!(dir.join("out").is_symlink());
+        };
+        let states = ["kept, differs", "written", "written", "written"];
+        install(dir, &[], 1, states);
+        check(0);
+        // `--force` replaces only the files of this skill.
+        let states = ["written", "unchanged", "unchanged", "unchanged"];
+        install(dir, &["--force"], 0, states);
+        check(1);
+        assert_eq!(installed(dir, 0), read(FILES[0]));
     }
 
     #[test]

@@ -542,8 +542,9 @@ TIME                  DEVICE  RADIO   MHZ   BUSY%  TX%  OWN-RX%  NOT-SELF%
 
 ## skills install
 
-Writes this skill to `DIR/wrtscope/`. It does not replace a file that differs, unless you
-give `--force`. It refuses symbolic links below `DIR`. Exit `1` when a file differs.
+Adds this skill to `DIR/wrtscope/`. It touches no other skill and no other file. A file of this
+skill that differs is kept and shown as `kept, differs`, and the exit code is `1`. Only `--force`
+replaces it. It refuses symbolic links below `DIR`.
 
 ```console
 $ wrtscope skills install skills --dryrun

@@ -119,7 +119,9 @@ permits that one ping command and no other. PoE power (`realtek-poe`) and the si
 ## Use it with an agent
 
 `wrtscope skills install ~/.claude/skills` writes a skill that tells an agent how to diagnose
-a network with wrtscope. The skill is in [skills/wrtscope](skills/wrtscope/SKILL.md).
+a network with wrtscope. The skill is in [skills/wrtscope](skills/wrtscope/SKILL.md). The command
+only adds files: your other skills are not touched, and a file that you changed is kept. After an
+update, `--force` replaces the files of this skill, and `--dryrun` shows what would be written.
 
 ## What is stored, and where
 
