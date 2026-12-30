@@ -512,6 +512,8 @@ mod t {
         Other(u32, f64),
         Outcome(FetchOutcome),
         Text(&'static str),
+        /// What the command wrote to stderr after its first line.
+        Error(&'static str),
         Off,
     }
 
@@ -542,6 +544,11 @@ mod t {
             ),
             Read1::Outcome(outcome) => (Some(outcome.clone()), None),
             Read1::Text(text) => (Some(FetchOutcome::Ok), Some(reply(text))),
+            Read1::Error(text) => {
+                let first = format!("PING {IP} ({IP}): 56 data bytes\n");
+                let body = json!({"code": 1, "stdout": first, "stderr": text});
+                (Some(FetchOutcome::Ok), Some(body))
+            }
             Read1::Off => (None, None),
         };
         let mut planned = Vec::new();
@@ -715,6 +722,18 @@ mod t {
                 "timed out",
             ),
             (Read1::Text("garbage"), "the reply is not readable"),
+            (
+                Read1::Error("ping: permission denied\n"),
+                "the reply is not readable",
+            ),
+            (
+                Read1::Error("ping: sendto: Network unreachable\n"),
+                "the router had no route to the target",
+            ),
+            (
+                Read1::Error("ping: connect: Network is unreachable\n"),
+                "the router had no route to the target",
+            ),
         ] {
             let report = check(&[read]);
             assert!(findings(&report).is_empty(), "{report:#?}");

@@ -494,7 +494,14 @@ fn mwan3(device: &DeviceSnapshot) -> Result<Option<&Value>, String> {
 fn read_ping(device: &DeviceSnapshot, source: &Source) -> Result<Ping, String> {
     let name = source.name();
     match reply(device, source) {
-        Ok(body) => ping::parse(body).ok_or_else(|| format!("{name}: the reply is not readable")),
+        Ok(body) => ping::parse(body).ok_or_else(|| {
+            let why = if ping::no_route(body) {
+                "the router had no route to the target"
+            } else {
+                "the reply is not readable"
+            };
+            format!("{name}: {why}")
+        }),
         Err(Missing::Absent) => Err(format!(
             "{name} is absent: it needs rpcd-mod-file and /bin/ping"
         )),

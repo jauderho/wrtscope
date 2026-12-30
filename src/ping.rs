@@ -13,6 +13,13 @@ pub struct Ping {
     pub avg_ms: Option<f64>,
 }
 
+/// The ping sent nothing, because the router had no route: busybox or iputils.
+#[must_use]
+pub fn no_route(body: &Value) -> bool {
+    let text = body.get("stderr").and_then(Value::as_str);
+    text.is_some_and(|t| t.contains("Network unreachable") || t.contains("Network is unreachable"))
+}
+
 /// The reply of `file exec`. `None` when the statistics cannot be read.
 #[must_use]
 pub fn parse(body: &Value) -> Option<Ping> {

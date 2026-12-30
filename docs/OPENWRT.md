@@ -812,7 +812,9 @@ Over HTTPS with the read-only login it was tested in a container. Limits:
 - Rules 12, 25 and 36 use the log of the last seven days. When one of them finds nothing and
   the log is complete for less than 90% of the last 24 hours, the result is `INDET`.
 - Rule 36 judges only a device with the role `router`. Its WAN interfaces are those that had a
-  default route in a recorded snapshot. No router was sampled. A restart of the router can
+  default route in a recorded snapshot. Tested in containers of three releases (Measured): a cable
+  that is pulled one time and two times, `ifdown`, a DHCP lease that ends and comes back, a slow
+  target, lost packets and no reply. No real router was sampled. A restart of the router can
   show as one interruption, which is an Info.
 
 Log sync, gaps, roam building, change labels, and rules 12, 25 and 36.
@@ -1001,7 +1003,7 @@ is missing, each is `INDET` with a reason that names what to run, set or install
 | 16 | `collect --neighbors`, and an ACL from `config acl --neighbors` | Built data, and scans on real APs (ath79 and MT7622): 1.4 s on 2.4 GHz, 4 to 6 s on 5 GHz. One ath10k radio stopped sending (trap 9). The check after a scan came later and was tested on built data only |
 | 26 | Nothing. It reads lines that DAWN or `usteer` cause in the log | Recorded logs of real APs with DAWN. The format of `usteer` lines was seen in a container |
 | 28 | Nothing. It reads the `poe` object when `realtek-poe` is installed | A made-up `poe` object in a container. Replies are Sourced |
-| 36 | `ping = "<IPv4>"` for the router, and an ACL from `config acl --ping <IPv4>` | OpenWrt 25.12.7 in a container. No real router |
+| 36 | `ping = "<IPv4>"` for the router, and an ACL from `config acl --ping <IPv4>` | Containers of 23.05.5, 24.10.8 and 25.12.7 as routers, each with a second container as provider. No real router |
 
 Limits:
 
@@ -1015,7 +1017,8 @@ Limits:
   how the AP hears the client. They are never mixed.
 - `pse` in the port status gives port faults but no power budget.
 - The ping is five packets for each snapshot, from the router to one IPv4 address. The target can
-  drop or delay pings, so a finding is about that path only. `mwan3` systems ping through the
+  drop or delay pings, so a finding is about that path only. When the router has no route, the ping
+  sends nothing, so this is `INDET` and not loss. `mwan3` systems ping through the
   default route only.
 - A read-only login with the ping can execute that one command. `doctor` and `collect` report any
   other command as a write.
