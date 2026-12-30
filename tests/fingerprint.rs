@@ -273,3 +273,67 @@ fn bad_key_files_are_refused() {
     assert!(!dir.path().join("nowhere").exists());
     assert!(Fingerprinter::load_or_create(dir.path()).is_err());
 }
+
+#[test]
+fn secrets_without_a_secret_name() {
+    let token = format!("eyJhbGciOiJ9.eyJzdWIiOiJ{MARK}.c2ln_-{MARK}");
+    let key = |label: &str| {
+        format!("-----BEGIN {label}PRIVATE KEY-----\n{MARK}\n-----END {label}PRIVATE KEY-----")
+    };
+    let user = format!("{MARK}{}", "x".repeat(20));
+    let h = |text: &str| fp().fingerprint(text);
+    for (text, want) in [
+        (key(""), h(&key(""))),
+        (
+            format!("a {} b", key("OPENSSH ")),
+            format!("a {} b", h(&key("OPENSSH "))),
+        ),
+        (
+            format!("x -----BEGIN RSA PRIVATE KEY-----\n{MARK}"),
+            format!(
+                "x {}",
+                h(&format!("-----BEGIN RSA PRIVATE KEY-----\n{MARK}"))
+            ),
+        ),
+        (
+            format!("Bearer {token}, ok"),
+            format!("Bearer {}, ok", h(&token)),
+        ),
+        (
+            format!("https://{user}@host/x"),
+            format!("https://{}@host/x", h(&user)),
+        ),
+        (
+            format!("[Interface]\nPrivateKey = {MARK}\nPort = 1"),
+            format!("[Interface]\nPrivateKey ={}\nPort = 1", h(MARK)),
+        ),
+    ] {
+        let mut doc = json!([text]);
+        assert_eq!(fp().protect(&mut doc), 1, "{want}");
+        assert_eq!(doc[0], want);
+    }
+    let mut two = json!(format!("{} {token} {}", key(""), key("EC ")));
+    assert_eq!(fp().protect(&mut two), 3);
+    assert!(!two.to_string().contains(MARK), "{two}");
+}
+
+#[test]
+fn text_that_only_looks_like_a_secret() {
+    let mut doc = json!([
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+        "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----",
+        "-----BEGIN ",
+        "-----BEGIN PRIVATE KEY",
+        "eyJ",
+        "eyJhbGciOiJ9.eyJzdWIiOiJ9",
+        "eyJhbGciOiJ9.eyJzdWIiOiJ9.",
+        "eyJhbGciOiJ9.abc.def",
+        "keyJhbGciOiJ9.eyJzdWIiOiJ9.c2ln",
+        "https://user.name@host",
+        "PublicKey = AAAA",
+        "é-----BEGIN é-----é eyJé"
+    ]);
+    let before = doc.clone();
+    assert_eq!(fp().protect(&mut doc), 0);
+    assert_eq!(doc, before);
+}

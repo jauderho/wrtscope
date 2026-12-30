@@ -49,6 +49,8 @@ const EXACT: &[&str] = &[
     "pincode",
     "apikey",
     "api_key",
+    "authkey",
+    "accesskey",
 ];
 const CONTAINS: &[&str] = &[
     "password",
@@ -56,11 +58,16 @@ const CONTAINS: &[&str] = &[
     "passphrase",
     "secret",
     "private_key",
+    // As in `PrivateKey=` of a WireGuard file.
+    "privatekey",
     "preshared",
     "shared_key",
+    "sharedkey",
     "token",
 ];
 const SUFFIXES: &[&str] = &["_psk", "_key", "_pwd", "_pin", "_pass"];
+/// A user name in a web address with this length or more is a token.
+const URL_TOKEN_LEN: usize = 20;
 const PUBLIC: &[&str] = &["public_key", "pubkey", "host_key"];
 
 #[derive(Debug, Error)]
@@ -133,7 +140,12 @@ impl Fingerprinter {
                 })
                 .sum(),
             Value::Array(items) => items.iter_mut().map(|v| self.protect(v)).sum(),
-            Value::String(text) => self.protect_urls(text) + self.protect_options(text),
+            Value::String(text) => {
+                self.protect_urls(text)
+                    + self.protect_options(text)
+                    + self.protect_private_keys(text)
+                    + self.protect_web_tokens(text)
+            }
             Value::Null | Value::Bool(_) | Value::Number(_) => 0,
         }
     }
@@ -154,7 +166,8 @@ impl Fingerprinter {
         1
     }
 
-    /// Replaces the password in each `scheme://user:password@host` inside `text`.
+    /// Replaces the password in each `scheme://user:password@host` inside `text`, and the whole
+    /// user name when it is long and has no password.
     fn protect_urls(&self, text: &mut String) -> usize {
         let mut count = 0;
         let mut from = 0;
@@ -183,10 +196,11 @@ impl Fingerprinter {
             let Some(at) = at else {
                 continue;
             };
-            let Some(colon) = rest[..at].find(':') else {
-                continue;
+            let password = match rest[..at].find(':') {
+                Some(colon) => start + colon + 1..start + at,
+                None if at >= URL_TOKEN_LEN => start..start + at,
+                None => continue,
             };
-            let password = start + colon + 1..start + at;
             if password.is_empty() {
                 continue;
             }
@@ -225,6 +239,63 @@ impl Fingerprinter {
             text.replace_range(from..end, &replacement);
             from += replacement.len();
             count += 1;
+        }
+        count
+    }
+
+    /// Replaces each private key in PEM form. One without an end goes to the end of the text.
+    fn protect_private_keys(&self, text: &mut String) -> usize {
+        const BEGIN: &str = "-----BEGIN ";
+        const END: &str = "-----END ";
+        let mut count = 0;
+        let mut from = 0;
+        while let Some(found) = text[from..].find(BEGIN) {
+            let start = from + found;
+            let label = start + BEGIN.len();
+            from = label;
+            let Some(dashes) = text[label..].find("-----") else {
+                break;
+            };
+            if !text[label..label + dashes].ends_with("PRIVATE KEY") {
+                continue;
+            }
+            let end = text[label..]
+                .find(END)
+                .and_then(|i| {
+                    let name = label + i + END.len();
+                    Some(name + text[name..].find("-----")? + 5)
+                })
+                .unwrap_or(text.len());
+            let replacement = self.fingerprint(&text[start..end]);
+            text.replace_range(start..end, &replacement);
+            from = start + replacement.len();
+            count += 1;
+        }
+        count
+    }
+
+    /// Replaces each JSON web token: three parts in base64url, and the first two are JSON.
+    fn protect_web_tokens(&self, text: &mut String) -> usize {
+        let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        let mut count = 0;
+        let mut from = 0;
+        while let Some(found) = text[from..].find("eyJ") {
+            let start = from + found;
+            let end = text[start..]
+                .find(|c: char| !part(c) && c != '.')
+                .map_or(text.len(), |i| start + i);
+            from = start + 3;
+            let mut parts = text[start..end].split('.');
+            let is_token = !text[..start].ends_with(part)
+                && parts.next().is_some()
+                && parts.next().is_some_and(|p| p.starts_with("eyJ"))
+                && parts.next().is_some_and(|p| !p.is_empty());
+            if is_token {
+                let replacement = self.fingerprint(&text[start..end]);
+                text.replace_range(start..end, &replacement);
+                from = start + replacement.len();
+                count += 1;
+            }
         }
         count
     }
@@ -337,6 +408,10 @@ mod tests {
             "sim_pin",
             "smtp_pass",
             "wep_key0",
+            "PrivateKey",
+            "PresharedKey",
+            "sharedKey",
+            "authKey",
         ]) {
             assert!(keep_list(n).is_some(), "{n}");
         }
@@ -348,6 +423,7 @@ mod tests {
             "ssid",
             "encryption",
             "keyfile",
+            "PublicKey",
             "ft_psk_generate_local",
             "passive",
             "compass",
