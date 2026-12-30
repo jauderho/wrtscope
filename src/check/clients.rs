@@ -39,7 +39,6 @@ const RULES: [&str; 9] = [
 const HOUR_PACKETS: u64 = 200;
 /// One bad hour or two can be one event.
 const AP_HOURS: usize = 3;
-/// Above the retry level of an ordinary cell. Not yet calibrated, so Info.
 /// The same reason as for an hour, for one interval of one radio.
 const RADIO_PACKETS: u64 = 100;
 /// 90 minutes of traffic, so that one burst does not decide.
@@ -763,7 +762,10 @@ fn low_rate(report: &mut Report, device: &History) {
                      at the lowest rate";
     let causes = "possible causes: weak signal, interference, an old client";
     for (mac, mut points) in by_client(device) {
-        points.retain(|p| p.rx_rate_kbps.is_some());
+        // Such a client still sends control and power-save frames at old rates, and the last frame
+        // is often one of these. Only its frames with an MCS say how fast it sends data.
+        let modern = points.iter().any(|p| p.modern);
+        points.retain(|p| if modern { p.rx_mcs } else { p.rx_rate_kbps }.is_some());
         let total = points.len();
         best = best.max(total);
         if total < RATE_SAMPLES {
@@ -771,7 +773,10 @@ fn low_rate(report: &mut Report, device: &History) {
         }
         let low = points
             .iter()
-            .filter(|p| p.rx_rate_kbps.is_some_and(|r| r <= LOW_KBPS))
+            .filter(|p| match p.rx_mcs {
+                Some(mcs) => mcs == 0,
+                None => p.rx_rate_kbps.is_some_and(|r| r <= LOW_KBPS),
+            })
             .count();
         if low.saturating_mul(100) < total.saturating_mul(LOW_SHARE_PERCENT) {
             judged += 1;
@@ -786,14 +791,19 @@ fn low_rate(report: &mut Report, device: &History) {
             continue;
         }
         let share = format!("{low} of {total} samples");
+        let lowest = if modern {
+            "MCS 0".to_string()
+        } else {
+            format!("{LOW_KBPS} kbit/s or less")
+        };
         affected.push(Affected {
             mac,
             badness: float(low as u64) / float(total as u64),
-            value: format!("{share} at {LOW_KBPS} kbit/s or less"),
+            value: format!("{share} at {lowest}"),
             times: points.iter().map(|p| p.at_ms).collect(),
             summary: format!("{name} {mac}: the rate from this client stays low"),
             evidence: vec![
-                format!("{share} are at {LOW_KBPS} kbit/s or less, threshold {LOW_SHARE_PERCENT}%"),
+                format!("{share} are at {lowest}, threshold {LOW_SHARE_PERCENT}%"),
                 format!("median inactive time {:.1} s", idle / 1000.0),
                 window("sample", points.iter().map(|p| p.at_ms)),
                 idle_note.to_string(),
@@ -812,12 +822,14 @@ fn low_rate(report: &mut Report, device: &History) {
     let group = Group {
         rule: LOW_RATE,
         severity: Severity::Info,
-        falsifier: "Later samples with more than 20% above 6000 kbit/s disprove this.".to_string(),
+        falsifier: "Later samples with more than 20% above 6000 kbit/s, or above MCS 0 for a \
+                    client of 802.11n or later, disprove this."
+            .to_string(),
         summary: format!("{name}: the rate from {} clients stays low", affected.len()),
         judged: Some(judged),
         threshold: format!(
             "threshold: {LOW_SHARE_PERCENT}% of {RATE_SAMPLES} samples or more at {LOW_KBPS} \
-             kbit/s or less, median inactive time below {:.0} s",
+             kbit/s or less, or at MCS 0, median inactive time below {:.0} s",
             IDLE_MS / 1000.0
         ),
         times: "sample",

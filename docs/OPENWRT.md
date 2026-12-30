@@ -399,7 +399,7 @@ Rule ids stay the same, so uniscope's explainers and habits carry over.
 |---|---|---|---|---|
 | 20 | `coverage.classification` | Adapt | UCI is all config, so report what is **not** watched: config packages on the device that are outside the allow-list | 2 |
 | 21 | `coverage.client_signal_sustained` | Adapt | Median of `signal_avg` samples in collector-built hourly buckets. Same -72 dBm line. Needs more than one sample per hour | 3 |
-| 22 | `throughput.client_rate_concentrated_low` | Port | `assoclist` rx rate. Same 6 Mbps and 80% lines | 3 |
+| 22 | `throughput.client_rate_concentrated_low` | Port | `assoclist` rx rate. Same 80% line. 6 Mbps counts only for clients from before 802.11n, and MCS 0 for the others | 3 |
 | 23 | `throughput.client_tx_retry_sustained` | Adapt | Retry deltas per client. New threshold. The fixed-AP sub-check has no equivalent. Power-save state is not exposed, so report `inactive` time instead | 3 |
 
 ### Roaming (3)
@@ -451,7 +451,7 @@ Keep uniscope's defaults, each with its evidence grade, except these:
 
 | Key | Change |
 |---|---|
-| `ap_retry_pct`, `client_tx_retry_pct` | Units and meaning differ by driver (trap 3). Ship as Assumed, and hold rules 17, 18 and 23 at Info until calibrated |
+| `ap_retry_pct`, `radio_retry_pct`, `client_tx_retry_pct` | 20%, see the calibration below. Units and meaning differ by driver (trap 3), so rules 17, 18 and 23 stay at Info |
 | `airtime_not_self_pct` | Keep 40%, applied to the corrected value in trap 4 |
 | `device_temp_warn_c` | Keep 85 °C for the SoC. Radio sensors use only the baseline rise until data exists |
 
@@ -464,6 +464,20 @@ Keep uniscope's defaults, each with its evidence grade, except these:
   change them.
 - Not in the config: `wan_latency_ms`, because rule 36 compares with the usual latency of the link,
   the rate limits of rule 22, the 6 dB of rule 24, and the numbers of samples.
+
+**Calibration (Measured):** a few access points of one small site, about 390
+intervals of 15 minutes for each radio. `check` ran on 13 windows of 100 snapshots. This is one
+home with few clients, so it says nothing about dense sites.
+
+| Limit | Result |
+|---|---|
+| Radio and AP retry index | 10% was wrong: normal mt7622 and mt7915 radios had medians of 6% to 16%, so the finding came and went. Now 20%. One radio was above it, at 64%, with one far client. The ath10k radio stayed below 2%, so 20% is late for that driver |
+| Client retry index, 20% | Kept. Most clients had 0% to 18%. Above were clients at -77 dBm or less (21% to 23%), one at 64%, and one with 28% to 48% at a good signal |
+| The index itself | It follows the signal: on mt7915 the median was 2% above -60 dBm and 21% at -80 dBm or less. So it measures retries there too, although `retries` and `failed` are almost equal |
+| Rule 22, 6 Mbps | The input was wrong. On mt7915, 74% to 100% of the last frames of clients had an old rate of 6 or 24 Mbps, also at -30 dBm. These are control frames. The data frames of the clients that were reported had MCS 3 to 7. Now only frames with an MCS count for such clients |
+| Silent radio, 0.05% | Kept. The least of the healthy intervals was 0.35%, and the two below the limit were a failure of the radio |
+| Busy, 70% | Still Assumed. No interval was above 44% |
+| Memory trend, uneven load, wide channel, rule 26 | Still Assumed. No finding, and no case that should give one |
 
 **Built:** `[[quiet]]` hides findings that the owner knows. It needs a `rule` and a `why`. `match` is a
 part of the first line of the finding, and `until` is the last day. This is different from uniscope:
@@ -743,7 +757,7 @@ anonymous sections gives zero changes where a natural key exists.
 
 ### Phase 3: measurement
 
-**Built, not calibrated.** The thresholds are uniscope's or assumed. `check` judges the
+**Built.** The thresholds are uniscope's or assumed, except those in the calibration above. `check` judges the
 newest 100 snapshots, which is 25 hours at one each 15 minutes. Limits:
 
 - Rule 30 counts link changes only on ports with a fixed name (`eth0`, `eth1`, `wan`, `lan1` to

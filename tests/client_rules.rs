@@ -322,30 +322,30 @@ mod t {
 
     #[test]
     fn ap_retry_share() {
-        // 101 of 1001 is just above 10%. Reads 0 to 11 fill three hours, read 12 ends them.
-        let report = one_ap(13, retrying(900, 101));
+        // 201 of 1001 is just above 20%. Reads 0 to 11 fill three hours, read 12 ends them.
+        let report = one_ap(13, retrying(800, 201));
         fires(
             &report,
             AP_RETRY,
             Severity::Info,
             &[
                 "ap-one: ",
-                "10.1% of 3 settled",
+                "20.1% of 3 settled",
                 "1970-01-01T00:00:00Z to 1970-01-01T02:00:00Z",
                 "MSDUs",
                 "shares its inputs with capacity.radio_tx_retry_sustained",
             ],
         );
-        quiet(&one_ap(13, retrying(900, 100)), AP_RETRY);
+        quiet(&one_ap(13, retrying(800, 200)), AP_RETRY);
         unknown(
-            &one_ap(12, retrying(900, 101)),
+            &one_ap(12, retrying(800, 201)),
             AP_RETRY,
             "ap-one: 2 settled hours with 200 packets, 3 are needed",
         );
         // Hour 0 has three differences and stays below 200. The others have four.
-        let report = one_ap(17, retrying(50, 10));
+        let report = one_ap(17, retrying(50, 15));
         fires(&report, AP_RETRY, Severity::Info, &["of 3 settled"]);
-        unknown(&one_ap(17, retrying(49, 10)), AP_RETRY, "0 settled hours");
+        unknown(&one_ap(17, retrying(49, 15)), AP_RETRY, "0 settled hours");
         // The median decides, not the worst hour.
         let report = one_ap(13, |n, r| r.retries = if n < 4 { 900 } else { 10 });
         quiet(&report, AP_RETRY);
@@ -354,8 +354,8 @@ mod t {
     #[test]
     fn radio_tx_retry() {
         let report = one_ap(7, |n, r| {
-            r.packets = 900;
-            r.retries = if n == 1 { 300 } else { 100 };
+            r.packets = 800;
+            r.retries = if n == 1 { 800 } else { 200 };
         });
         fires(
             &report,
@@ -363,12 +363,12 @@ mod t {
             Severity::Info,
             &[
                 "ap-one radio0: ",
-                "10.0% (min 10.0%, max 25.0%) of 6 intervals",
+                "20.0% (min 20.0%, max 50.0%) of 6 intervals",
             ],
         );
-        quiet(&one_ap(7, retrying(900, 99)), RADIO_RETRY);
+        quiet(&one_ap(7, retrying(800, 199)), RADIO_RETRY);
         unknown(
-            &one_ap(6, retrying(900, 100)),
+            &one_ap(6, retrying(800, 200)),
             RADIO_RETRY,
             "ap-one radio0: 5 usable intervals, 6 are needed",
         );
@@ -411,8 +411,8 @@ mod t {
     #[test]
     fn resets_reboots_and_outages() {
         let base = |_: u64, r: &mut Read| {
-            r.packets = 900;
-            r.retries = 100;
+            r.packets = 800;
+            r.retries = 200;
         };
         // One restart takes one interval away, two leave too few.
         let restarts = |at: &'static [u64]| {
@@ -792,6 +792,54 @@ mod t {
             &run(&all, &[], &[]),
             LOW_RATE,
             "inactive time is not reported",
+        );
+    }
+
+    #[test]
+    fn old_rates_of_a_modern_client_are_control_frames() {
+        // Reads before `old` have the frame `rx`. The others have an old rate.
+        let with = |old: usize, rx: &Value, tx: &Value, hostapd: &Value| {
+            let mut all = snapshots(&[ap("ap-one", 20, slow(6000, 10))]);
+            for (n, snapshot) in all.iter_mut().enumerate() {
+                let replies = &mut snapshot.devices[0].responses;
+                let row = &mut replies[ASSOC]["results"][0];
+                if n < old {
+                    row["rx"] = rx.clone();
+                }
+                for (key, value) in tx.as_object().unwrap() {
+                    row["tx"][key] = value.clone();
+                }
+                for (key, value) in hostapd.as_object().unwrap() {
+                    replies[CLIENTS]["clients"][CLIENT][key] = value.clone();
+                }
+            }
+            run(&all, &[], &[])
+        };
+        let none = json!({});
+        let he = |mcs: u64| json!({"rate": 36_000, "he": true, "mcs": mcs});
+        let ht = |mcs: u64| json!({"rate": 6500, "ht": true, "mcs": mcs});
+        // 12 of 20 samples are old, but the frames with an MCS are good.
+        quiet(&with(8, &he(5), &none, &none), LOW_RATE);
+        quiet(&with(20, &he(8), &none, &none), LOW_RATE);
+        for (rx, part) in [(he(0), "MCS 0"), (ht(0), "MCS 0"), (ht(8), "MCS 0")] {
+            let report = with(8, &rx, &none, &none);
+            fires(&report, LOW_RATE, Severity::Info, &["8 of 8", part]);
+            let falsifier = of(&report, LOW_RATE)[0].falsifier();
+            assert!(falsifier.contains(part), "{falsifier}");
+        }
+        quiet(&with(8, &ht(1), &none, &none), LOW_RATE);
+        unknown(&with(7, &he(0), &none, &none), LOW_RATE, "7 rate samples");
+        // Each side can show that the client is modern. Then only old frames say nothing.
+        let flag = json!({"he": true});
+        unknown(&with(0, &none, &flag, &none), LOW_RATE, "0 rate samples");
+        unknown(&with(0, &none, &none, &flag), LOW_RATE, "0 rate samples");
+        let no = json!({"he": false});
+        let report = with(0, &none, &no, &no);
+        fires(
+            &report,
+            LOW_RATE,
+            Severity::Info,
+            &["20 of 20", "6000 kbit/s"],
         );
     }
 

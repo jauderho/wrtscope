@@ -205,6 +205,10 @@ pub struct ClientPoint {
     pub signal_dbm: Option<i64>,
     /// Last rate from the client, in kbit/s.
     pub rx_rate_kbps: Option<u64>,
+    /// MCS of that rate for one stream. `None` when it is a rate from before 802.11n.
+    pub rx_mcs: Option<u64>,
+    /// This read shows that the client uses 802.11n or later.
+    pub modern: bool,
     pub inactive_ms: Option<u64>,
 }
 
@@ -286,8 +290,13 @@ pub fn client_points(shot: &Shot) -> Vec<ClientPoint> {
     for (radio, names) in ap_interfaces(shot.device) {
         for ifname in names {
             let at_ms = sent_ms(shot.device, &Source::IwinfoAssoc(ifname.clone()));
+            let hostapd = hostapd_clients(shot.device, &ifname);
             for (mac, row) in clients(shot.device, &ifname) {
                 let level = |name: &str| row.get(name)?.as_i64().filter(|n| *n < 0);
+                let modern = [row.get("rx"), row.get("tx"), hostapd.get(&mac).copied()]
+                    .into_iter()
+                    .flatten()
+                    .any(is_modern);
                 out.push(ClientPoint {
                     mac,
                     radio: radio.name.clone(),
@@ -298,6 +307,8 @@ pub fn client_points(shot: &Shot) -> Vec<ClientPoint> {
                         .get("rx")
                         .and_then(|rx| rx.get("rate")?.as_u64())
                         .filter(|rate| *rate > 0),
+                    rx_mcs: row.get("rx").and_then(stream_mcs),
+                    modern,
                     inactive_ms: row.get("inactive").and_then(Value::as_u64),
                 });
             }
@@ -306,36 +317,52 @@ pub fn client_points(shot: &Shot) -> Vec<ClientPoint> {
     out
 }
 
+fn is_true(row: &Value, name: &str) -> bool {
+    row.get(name).and_then(Value::as_bool) == Some(true)
+}
+
+/// The rate or the client is of 802.11n or later.
+fn is_modern(row: &Value) -> bool {
+    ["ht", "vht", "he", "eht"].iter().any(|n| is_true(row, n))
+}
+
+/// The MCS of a rate for one stream. 802.11n counts on through the streams: 8 is MCS 0 of two.
+fn stream_mcs(rate: &Value) -> Option<u64> {
+    let mcs = rate.get("mcs").filter(|_| is_modern(rate))?.as_u64()?;
+    Some(if is_true(rate, "ht") { mcs % 8 } else { mcs })
+}
+
+/// Rows of `hostapd.get_clients` by MAC.
+fn hostapd_clients<'a>(device: &'a DeviceSnapshot, ifname: &IfName) -> BTreeMap<Mac, &'a Value> {
+    reply(device, &Source::HostapdClients(ifname.clone()))
+        .ok()
+        .and_then(|b| b.get("clients")?.as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(mac, row)| Some((Mac::parse(mac).ok()?, row)))
+        .collect()
+}
+
 /// Rates of 802.11b end here, in kbit/s.
 const OLD_RATE_KBPS: u64 = 11_000;
 
 /// Each client by radio, and whether this read proves that it does not need 802.11b rates: it uses
 /// 802.11n or later, or a rate that 802.11b does not have.
 pub(crate) fn modern_clients(device: &DeviceSnapshot) -> Vec<(String, Mac, bool)> {
-    let new = |row: &Value| {
-        let is = |name| row.get(name).and_then(Value::as_bool) == Some(true);
-        ["ht", "vht", "he", "eht"].into_iter().any(is)
-    };
     let mut out = Vec::new();
     for (radio, names) in ap_interfaces(device) {
         for ifname in names {
-            let body = reply(device, &Source::HostapdClients(ifname.clone())).ok();
-            let hostapd: BTreeMap<Mac, &Value> = body
-                .and_then(|b| b.get("clients")?.as_object())
-                .into_iter()
-                .flatten()
-                .filter_map(|(mac, row)| Some((Mac::parse(mac).ok()?, row)))
-                .collect();
+            let hostapd = hostapd_clients(device, &ifname);
             for (mac, row) in clients(device, &ifname) {
                 let fast = |side: &Value| {
                     let rate = side.get("rate").and_then(Value::as_u64);
                     rate.is_some_and(|r| r > OLD_RATE_KBPS)
                 };
-                let modern = hostapd.get(&mac).copied().is_some_and(new)
+                let modern = hostapd.get(&mac).copied().is_some_and(is_modern)
                     || [row.get("rx"), row.get("tx")]
                         .into_iter()
                         .flatten()
-                        .any(|side| new(side) || fast(side));
+                        .any(|side| is_modern(side) || fast(side));
                 out.push((radio.name.clone(), mac, modern));
             }
         }

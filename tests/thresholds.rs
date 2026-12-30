@@ -47,7 +47,7 @@ mod t {
         assert_eq!(none.thresholds, Thresholds::default());
         assert!(none.thresholds.changed().is_empty() && none.quiet.is_empty());
         let some =
-            load("[thresholds]\nclient_signal_dbm = -78\nap_retry_pct = 10").expect("config");
+            load("[thresholds]\nclient_signal_dbm = -78\nap_retry_pct = 20").expect("config");
         let want = Thresholds {
             client_signal_dbm: -78.0,
             ..Thresholds::default()

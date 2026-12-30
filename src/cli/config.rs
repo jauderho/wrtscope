@@ -88,8 +88,8 @@ site = "home"
 # refuse_weaker_than_dbm = -82 # an AP may refuse clients that it hears weaker than this, -90 to -75. Needs a week of data
 
 # [thresholds]                # limits of `check`, which prints each one that is not the default
-# ap_retry_pct = 10            # retry index of a device, 1 to 100
-# radio_retry_pct = 10         # of a radio, 1 to 100
+# ap_retry_pct = 20            # retry index of a device, 1 to 100
+# radio_retry_pct = 20         # of a radio, 1 to 100
 # client_tx_retry_pct = 20     # of a client, 1 to 100
 # airtime_not_self_pct = 40    # airtime used by others, 1 to 100
 # radio_busy_pct = 70          # a full channel, 50 to 100

@@ -11,9 +11,10 @@ use crate::check::BUSY_PERCENT;
 /// The defaults are those of uniscope, or Assumed. See `docs/OPENWRT.md`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Thresholds {
+    /// Normal radios of one site had medians up to 16% in 100 reads.
     pub ap_retry_pct: f64,
     pub radio_retry_pct: f64,
-    /// Twice the radio level: one client is noisier than a radio.
+    /// Clients of that home had medians up to 18%, except very weak ones and two with a problem.
     pub client_tx_retry_pct: f64,
     /// Other users hold this much of the air: our own clients notice it.
     pub airtime_not_self_pct: f64,
@@ -36,8 +37,8 @@ pub struct Thresholds {
 impl Default for Thresholds {
     fn default() -> Self {
         Self {
-            ap_retry_pct: 10.0,
-            radio_retry_pct: 10.0,
+            ap_retry_pct: 20.0,
+            radio_retry_pct: 20.0,
             client_tx_retry_pct: 20.0,
             airtime_not_self_pct: 40.0,
             radio_busy_pct: BUSY_PERCENT,

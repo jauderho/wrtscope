@@ -305,26 +305,26 @@ Words used below:
 
 - Looks at: retry counter differences of all clients of one device, in UTC hours before the
   newest hour that have 200 packets or more. Index = retries / (packets + retries).
-- Info: the median index of 3 or more such hours is above 10%.
-- Warn: never, until the threshold is calibrated.
+- Info: the median index of 3 or more such hours is above 20%.
+- Warn: never. The limit comes from one site, and the index is not a share of frames.
 - INDET: fewer than 3 such hours, or the radios are not known.
 - Causes: interference, weak or far clients, hidden stations, or how the driver counts.
 - Next: `wrtscope series clients`, `wrtscope series airtime`, `wrtscope inspect clients`.
 - A person can: find whether one client causes it. Do not tune the site from this alone. It
   shares its input with `capacity.radio_tx_retry_sustained`.
-- Wrong if: later hours have a median index of 10% or less.
+- Wrong if: later hours have a median index of 20% or less.
 
 ## capacity.radio_tx_retry_sustained
 
 - Looks at: the same retry index for each radio, in intervals of the window with 100 packets
   or more.
-- Info: the median of 6 or more intervals is 10% or more.
-- Warn: never, until the threshold is calibrated.
+- Info: the median of 6 or more intervals is 20% or more.
+- Warn: never. The limit comes from one site, and the index is not a share of frames.
 - INDET: fewer than 6 usable intervals, or the radios are not known.
 - Causes: interference, weak or far clients, hidden stations, or how the driver counts.
 - Next: `wrtscope series clients`, `wrtscope series airtime`, `wrtscope diff --since 1d`.
 - A person can: compare with another radio, and look for one weak client.
-- Wrong if: later intervals have a median index below 10%.
+- Wrong if: later intervals have a median index below 20%.
 
 ## capacity.airtime_not_self_sustained
 
@@ -381,23 +381,25 @@ Words used below:
 
 ## throughput.client_rate_concentrated_low
 
-- Looks at: the last receive rate from each client in each read of the window.
-- Info: 8 samples or more, 80% of them at 6000 kbit/s or less, and a median inactive time
-  below 10 s.
+- Looks at: the last receive rate from each client in each read of the window. A client of
+  802.11n or later sends control frames at old rates, so only its frames with an MCS count.
+- Info: 8 samples or more, 80% of them at MCS 0, and a median inactive time below 10 s. For an
+  older client, 6000 kbit/s or less instead of MCS 0.
 - Warn: never.
 - INDET: the best client has fewer than 8 samples, or the inactive time is not reported.
 - Causes: weak signal, interference, an old client. An idle client often sends at the lowest
   rate.
 - Next: `wrtscope inspect clients`, `wrtscope series clients`.
 - A person can: compare with the signal of the client before any change.
-- Wrong if: later samples have more than 20% above 6000 kbit/s.
+- Wrong if: later samples have more than 20% above 6000 kbit/s, or above MCS 0 for a client of
+  802.11n or later.
 - More than 5 clients of one device give one finding, which names the 5 worst.
 
 ## throughput.client_tx_retry_sustained
 
 - Looks at: the retry index to each client, in intervals with 50 packets or more.
 - Info: the median of 8 or more intervals is 20% or more.
-- Warn: never, until the threshold is calibrated.
+- Warn: never. The limit comes from one site, and the index is not a share of frames.
 - INDET: no client has 8 usable intervals.
 - Causes: weak signal, interference, power save of the client, or how the driver counts.
 - Next: `wrtscope series clients`, `wrtscope inspect clients`.
