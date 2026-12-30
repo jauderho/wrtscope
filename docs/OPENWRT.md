@@ -2,7 +2,8 @@
 
 Plan for a CLI that records an OpenWrt network, diagnoses it, and then **improves it with
 changes that the evidence supports**. The first two parts are modelled on [uniscope](https://github.com/igrigorik/uniscope) v1.0.0
-(`bf5a9ff`, MIT), which never writes to the network. The third part is new.
+(`bf5a9ff`, MIT), which never writes to the network. The third part is new. Later versions are
+compared [below](#later-versions-of-uniscope), up to v1.1.0 (`f54be02`).
 
 Status: **Phases [1](#phase-1-record) (record), [2](#phase-2-configuration) (configuration),
 [3](#phase-3-measurement) (measurement), [4](#phase-4-events) (events),
@@ -179,7 +180,9 @@ Wi-Fi keys, SAE and RADIUS secrets, PPPoE passwords, WireGuard private and presh
 keys, and DAWN's `shared_key` and `iv`. The same projection applies to
 `network.wireless status`, which repeats the wireless config. An option whose name matches a
 secret pattern is fingerprinted even if unknown. This includes `name=value` lines inside a
-value, such as `wpa_passphrase=` in `hostapd_options`, and passwords in URLs.
+value, such as `wpa_passphrase=` in `hostapd_options`, and passwords in URLs. Three forms are
+found without a name: private keys in PEM form, JSON web tokens, and a user name of 20 or more
+characters without a password in a URL, which is a token.
 
 Limits:
 
@@ -691,7 +694,7 @@ Other differences:
 | `undo <id>` | New. Restores the values from before a change |
 | `changes` | New. Lists the changes and how each ended. `--resolve` reads the device to settle an open one. `--clear` permits changes again after a rollback |
 | `doctor --device` | Checks reachability and TLS. **Fails if the read-only login can write**, by asking `session.access` about write permissions. Lists what the write login may change, if there is one |
-| `inspect wlans`, `ports`, `radios` | Add a device column |
+| `inspect wlans`, `ports`, `radios` | Add a device column. `inspect all` gives all five tables |
 
 Schedule: `--snapshot` every 15 minutes and `--events` every 2. Without a flag, `collect`
 does both, first the snapshot and then the log. This is faster than
@@ -1101,6 +1104,26 @@ Measured on a made-up site with 12 APs, 1800 clients and 100 snapshots: `check` 
    a virtual machine, never a production access point.
 3. **Unattended changes.** Recommended: not at first. Once an action has a record of good
    grades, consider allowing it alone, on chosen devices, in a set time window.
+
+## Later versions of uniscope
+
+Each change between v1.0.0 and v1.1.0 (`f54be02`), and what it means here:
+
+| uniscope change | wrtscope |
+|---|---|
+| Secrets are removed before storage, also by their form | Names were covered from the start. The forms are new, see [Decision 4](#decision-4-secrets-never-reach-the-log). There is no `migrate`: a search of all recorded data found none of the new forms |
+| Long logs are read as a stream | `check` reads 100 snapshots, and `history` two at a time. `series`, `metrics` and `predict` now keep only the data that they use: about 240 MB in place of 600 MB for 430 snapshots (Measured) |
+| A claim about a row without an identity is refused | `predict --change` now refuses an option that is a part of the name of an anonymous section, such as the SSID. Its change shows as a removed and an added section, so `grade` could never see it |
+| `inspect all`, `doctor --json` | Added |
+| A hint when the login is refused | The message now also names a missing `config login` in `/etc/config/rpcd` |
+| The age of a neighbor comes from `last_seen` | Not needed. A row here comes from a scan at a known time, and not from a table with old rows |
+| `grade` gives the number of values for `INDET` | Already so |
+| A quiet end when the reader closes the output | Already so |
+| Odd file names are not pruned | Already so: only names that wrtscope writes |
+| `inspect events` | `events` does this |
+| Own fields to remove, `[capture] scrub` | Not taken. The sources are a fixed list, so no unknown config is read |
+| Example configs for OpenTelemetry collectors | Not taken. OpenWrt has exporters, see [the packages](#packages-that-fill-the-gaps) |
+| Release notes from a file | Not taken yet. The release is a draft that a person edits |
 
 ## Public repository rule
 

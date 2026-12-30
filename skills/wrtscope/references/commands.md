@@ -328,7 +328,8 @@ ap-one https://192.0.2.2/
 
 Checks the config, the key, the store, each login and the log buffer. It fails when the login
 can write. It connects to the devices and uses the clock, so no output is shown here. Each
-line starts with `ok`, `warn` or `FAIL`. Exit `1` for a `warn` or `FAIL` line.
+line starts with `ok`, `warn` or `FAIL`. Exit `1` for a `warn` or `FAIL` line. `--json` gives
+`ok` and the list `checks`.
 
 ```sh
 wrtscope doctor --device ap-one
@@ -515,7 +516,8 @@ ap-two: log complete for 100% of the time since 2025-12-31T23:00:00Z, 0 gaps
 
 ## inspect
 
-Tables from the newest snapshot: `radios`, `wlans`, `clients`, `ports`, `devices`.
+Tables from the newest snapshot: `radios`, `wlans`, `clients`, `ports`, `devices`. `all` gives
+these five in one call.
 
 ```console
 $ wrtscope inspect radios
@@ -572,7 +574,9 @@ device.temperature  ap-one//sys/class/thermal/thermal_zone0/temp (cpu-thermal)  
 ## predict
 
 Records a prediction before a change. It needs a snapshot of at most 30 minutes. `--dryrun`
-shows it and records nothing. Exit `2` when the prediction is refused.
+shows it and records nothing. Exit `2` when the prediction is refused. `--change` cannot name an
+option that is a part of the name of its section, such as the `ssid` in
+`@wifi-iface[radio0, lan, example]`.
 
 ```sh
 wrtscope predict --hypothesis "channel 149 lowers others' airtime" \
