@@ -251,6 +251,9 @@ enum Command {
         /// Check only this device
         #[arg(long, value_name = "NAME")]
         device: Option<String>,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Show and create configuration
     Config {
@@ -649,7 +652,7 @@ fn dispatch(ctx: &Ctx, command: Command, out: &mut String) -> Result<u8> {
             json,
         } => change::changes_command(ctx, out, resolve.as_deref(), clear.as_deref(), json),
         Command::Prune { keep, apply, json } => prune::run(ctx, out, &keep, apply, json),
-        Command::Doctor { device } => doctor::run(ctx, out, device.as_deref()),
+        Command::Doctor { device, json } => doctor::run(ctx, out, device.as_deref(), json),
         Command::Config { command } => config::run(ctx, out, &command),
     }
 }

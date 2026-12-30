@@ -270,6 +270,23 @@ mod t {
         assert_eq!(doctor.code, 1, "{}", doctor.err);
         assert!(doctor.out.contains("FAIL ap-office"), "{}", doctor.out);
         assert!(!doctor.out.contains(SECRET));
+        let as_json = home.run(&["doctor", "--json"], &env);
+        assert_eq!(as_json.code, 1, "{}", as_json.err);
+        let value: serde_json::Value = serde_json::from_str(&as_json.out).expect("JSON");
+        assert_eq!(value["ok"], false);
+        let lines: String = value["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .filter_map(|c| {
+                Some(format!(
+                    "{} {}\n",
+                    c["level"].as_str()?,
+                    c["text"].as_str()?
+                ))
+            })
+            .collect();
+        assert_eq!(lines, doctor.out);
     }
 
     #[test]

@@ -416,6 +416,20 @@ mod t {
             let value = home.json(0, &["inspect", table]);
             assert!(!value["rows"].as_array().expect("rows").is_empty());
         }
+        // `all` is the other tables, each with the same content.
+        let all = home.expect(0, &["inspect", "all"]).out;
+        let value = home.json(0, &["inspect", "all"]);
+        for table in ["radios", "ports", "clients", "wlans", "devices"] {
+            let one = home.expect(0, &["inspect", table]).out;
+            let (time, body) = one.split_once('\n').expect("lines");
+            assert!(all.starts_with(time), "{all}");
+            assert!(all.contains(&format!("\n\n{table}:\n{body}")), "{all}");
+            let mut one = home.json(0, &["inspect", table]);
+            let time = one.as_object_mut().expect("object").remove("snapshot");
+            assert_eq!(time.as_ref(), Some(&value["snapshot"]));
+            assert_eq!(one, value[table]);
+        }
+        assert_eq!(value.as_object().expect("object").len(), 6);
         let ports = home.expect(0, &["inspect", "ports", "--device", "ap-ath"]);
         assert!(ports.out.contains("switch:"), "{}", ports.out);
         assert!(!ports.out.contains("ap-mt76"), "{}", ports.out);

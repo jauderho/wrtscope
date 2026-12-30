@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use anyhow::Result;
+use serde::Serialize;
 use wrtscope::check::EVENT_WINDOW_MS;
 use wrtscope::fingerprint::Fingerprinter;
 use wrtscope::inventory::{Device, Inventory};
@@ -15,7 +16,7 @@ use wrtscope::transport::{Session, TlsPolicy};
 use wrtscope::types::{Mac, now_unix_millis};
 
 use super::collect::{key_path, select};
-use super::{CLEAN, CONTENT, Ctx, env, identities};
+use super::{CLEAN, CONTENT, Ctx, env, identities, json};
 
 /// Group and other write bits.
 const OTHERS_WRITE: u32 = 0o022;
@@ -47,15 +48,29 @@ impl Logs {
     }
 }
 
+#[derive(Serialize)]
+struct Line {
+    level: String,
+    text: String,
+}
+
 struct Lines<'a> {
     out: &'a mut String,
     bad: bool,
+    /// The lines for `--json`, which are written at the end.
+    kept: Option<Vec<Line>>,
 }
 
 impl Lines<'_> {
     fn add(&mut self, level: &str, text: &str) -> Result<()> {
         self.bad |= level != "ok";
-        writeln!(self.out, "{level} {}", sanitize(text))?;
+        match &mut self.kept {
+            Some(kept) => kept.push(Line {
+                level: level.to_string(),
+                text: text.to_string(),
+            }),
+            None => writeln!(self.out, "{level} {}", sanitize(text))?,
+        }
         Ok(())
     }
 
@@ -190,9 +205,13 @@ impl Lines<'_> {
     }
 }
 
-pub(super) fn run(ctx: &Ctx, out: &mut String, name: Option<&str>) -> Result<u8> {
+pub(super) fn run(ctx: &Ctx, out: &mut String, name: Option<&str>, as_json: bool) -> Result<u8> {
     let path = ctx.config_path()?;
-    let mut lines = Lines { out, bad: false };
+    let mut lines = Lines {
+        out,
+        bad: false,
+        kept: as_json.then(Vec::new),
+    };
     match ctx.inventory() {
         Err(e) => lines.add("FAIL", &format!("config: {e}"))?,
         Ok(inventory) => {
@@ -211,6 +230,12 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, name: Option<&str>) -> Result<u8>
                 }
             }
         }
+    }
+    if let Some(kept) = &lines.kept {
+        json(
+            lines.out,
+            &serde_json::json!({"ok": !lines.bad, "checks": kept}),
+        )?;
     }
     Ok(if lines.bad { CONTENT } else { CLEAN })
 }

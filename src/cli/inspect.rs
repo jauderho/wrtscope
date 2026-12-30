@@ -23,9 +23,30 @@ pub(super) enum Table {
     Clients,
     Wlans,
     Devices,
+    /// Each of the other tables
+    All,
 }
 
 impl Table {
+    const EACH: [Self; 5] = [
+        Self::Devices,
+        Self::Radios,
+        Self::Wlans,
+        Self::Clients,
+        Self::Ports,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Radios => "radios",
+            Self::Ports => "ports",
+            Self::Clients => "clients",
+            Self::Wlans => "wlans",
+            Self::Devices => "devices",
+            Self::All => "all",
+        }
+    }
+
     /// The columns after DEVICE.
     fn columns(self) -> &'static [&'static str] {
         match self {
@@ -42,6 +63,7 @@ impl Table {
                 "CLIENTS",
             ],
             Self::Devices => &["ROLE", "BOARD", "VERSION", "UPTIME", "SKEW-MS"],
+            Self::All => &[],
         }
     }
 }
@@ -328,6 +350,7 @@ fn read_device(table: Table, device: &DeviceSnapshot) -> Read {
         Table::Clients => client_rows(device, &mut read),
         Table::Wlans => wlan_rows(device, &mut read),
         Table::Devices => device_row(device, &mut read),
+        Table::All => {}
     }
     if let Some(error) = &device.connect_error {
         // Every source repeats this reason.
@@ -358,6 +381,73 @@ pub(super) fn write_table(out: &mut String, rows: &[Vec<String>]) -> Result<()> 
     Ok(())
 }
 
+/// One table of all devices.
+struct Filled {
+    columns: Vec<&'static str>,
+    rows: Vec<Row>,
+    /// Device, and why some of its data is missing.
+    unread: Vec<(String, String)>,
+}
+
+impl Filled {
+    fn new(table: Table, devices: &[&DeviceSnapshot]) -> Self {
+        let mut out = Self {
+            columns: std::iter::once("DEVICE")
+                .chain(table.columns().iter().copied())
+                .collect(),
+            rows: Vec::new(),
+            unread: Vec::new(),
+        };
+        for device in devices {
+            let read = read_device(table, device);
+            out.rows.extend(read.rows);
+            if !read.problems.is_empty() {
+                out.unread
+                    .push((device.name.clone(), read.problems.join("; ")));
+            }
+        }
+        out
+    }
+
+    fn json(self) -> Map<String, Value> {
+        let rows: Vec<Map<String, Value>> = self
+            .rows
+            .into_iter()
+            .map(|row| {
+                self.columns
+                    .iter()
+                    .zip(row)
+                    .map(|(name, cell)| (name.to_ascii_lowercase(), Value::from(cell)))
+                    .collect()
+            })
+            .collect();
+        let unread: Vec<Value> = self
+            .unread
+            .into_iter()
+            .map(|(device, reason)| serde_json::json!({"device": device, "reason": reason}))
+            .collect();
+        Map::from_iter([
+            ("rows".to_string(), Value::from(rows)),
+            ("unread".to_string(), Value::from(unread)),
+        ])
+    }
+
+    fn write(self, out: &mut String) -> Result<()> {
+        let header = self.columns.iter().map(|c| (*c).to_string()).collect();
+        let mut lines: Vec<Vec<String>> = vec![header];
+        lines.extend(self.rows.into_iter().map(|row| {
+            row.into_iter()
+                .map(|cell| cell.map_or("-".to_string(), |c| sanitize(&scrub(&c))))
+                .collect()
+        }));
+        write_table(out, &lines)?;
+        for (device, reason) in self.unread {
+            writeln!(out, "{}", sanitize(&scrub(&format!("{device}: {reason}"))))?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn run(
     ctx: &Ctx,
     out: &mut String,
@@ -382,51 +472,31 @@ pub(super) fn run(
         bail!("no device {name:?} is in the newest snapshot");
     }
 
-    let columns: Vec<&str> = std::iter::once("DEVICE")
-        .chain(table.columns().iter().copied())
-        .collect();
-    let mut rows = Vec::new();
-    let mut unread = Vec::new();
-    for device in devices {
-        let read = read_device(table, device);
-        rows.extend(read.rows);
-        if !read.problems.is_empty() {
-            unread.push((device.name.clone(), read.problems.join("; ")));
-        }
-    }
-
     let time = utc(snapshot.taken_ms);
+    let all = matches!(table, Table::All);
+    let tables = if all {
+        &Table::EACH[..]
+    } else {
+        std::slice::from_ref(&table)
+    };
     if as_json {
-        let rows: Vec<Map<String, Value>> = rows
-            .into_iter()
-            .map(|row| {
-                columns
-                    .iter()
-                    .zip(row)
-                    .map(|(name, cell)| (name.to_ascii_lowercase(), Value::from(cell)))
-                    .collect()
-            })
-            .collect();
-        let unread: Vec<Value> = unread
-            .into_iter()
-            .map(|(device, reason)| serde_json::json!({"device": device, "reason": reason}))
-            .collect();
-        json(
-            out,
-            &serde_json::json!({"snapshot": time, "rows": rows, "unread": unread}),
-        )?;
+        let mut value = Map::from_iter([("snapshot".to_string(), Value::from(time))]);
+        for table in tables {
+            let body = Filled::new(*table, &devices).json();
+            if all {
+                value.insert(table.name().to_string(), Value::Object(body));
+            } else {
+                value.extend(body);
+            }
+        }
+        json(out, &value)?;
     } else {
         writeln!(out, "snapshot: {time}")?;
-        let header = columns.iter().map(|c| (*c).to_string()).collect();
-        let mut lines: Vec<Vec<String>> = vec![header];
-        lines.extend(rows.into_iter().map(|row| {
-            row.into_iter()
-                .map(|cell| cell.map_or("-".to_string(), |c| sanitize(&scrub(&c))))
-                .collect()
-        }));
-        write_table(out, &lines)?;
-        for (device, reason) in unread {
-            writeln!(out, "{}", sanitize(&scrub(&format!("{device}: {reason}"))))?;
+        for table in tables {
+            if all {
+                writeln!(out, "\n{}:", table.name())?;
+            }
+            Filled::new(*table, &devices).write(out)?;
         }
     }
     Ok(CLEAN)
