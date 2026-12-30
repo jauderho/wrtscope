@@ -377,7 +377,7 @@ Rule ids stay the same, so uniscope's explainers and habits carry over.
 | 7 | `governance.min_rssi_active` | Adapt | UCI `rssi_reject_assoc_rssi` and `rssi_ignore_probe_request`. These refuse entry and do not kick, so rewrite the explanation | 2 |
 | 8 | `governance.wlan_roaming_assistant_active` | Adapt | DAWN's `kicking` mode (3, both methods, when it is not set: Sourced) and RSSI settings, or `usteer` thresholds such as `min_snr`. This is where kicks happen on OpenWrt. Silent when neither is installed | 2 |
 | 9 | `governance.wlan_protocol_hygiene` | Adapt | All five checks: SSIDs per radio, 802.11b rates (`legacy_rates`, `cell_density`, rate lists), `dtim_period` of 1, 802.11r without 802.11k, `ieee80211w` of 2 on WPA2-only | 2 |
-| 10 | `governance.optimizer_state` | Adapt | No central optimizer exists. Report what may change radios unattended: `wifischedule` entries, `auto` channels, and an active steering daemon. Silent when there is none | 2 |
+| 10 | `governance.optimizer_state` | Adapt | No central optimizer exists. Report what may change radios unattended: `wifischedule` entries, `auto` channels, `usteer`, and DAWN when it kicks or refuses clients. Silent when there is none | 2 |
 | 11 | `governance.firmware_skew` | Port | Release and revision, grouped by `board_name` | 2 |
 | 12 | `governance.dfs_radar_recurring` | Adapt | `DFS-RADAR-DETECTED` lines from hostapd. Same counts: Info at 2, Warn at 3 | 4 |
 | 13 | `governance.collector_behind_binary` | Port | Recorded sources against planned sources, per device | 1 |

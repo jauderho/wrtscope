@@ -851,9 +851,23 @@ mod t {
             &one(&auto, OPTIMIZER, Severity::Info),
             &["radio0: the channel is automatic"],
         );
-        // A daemon counts even when it does not kick.
-        let daemon = pair(dawn(json!({"kicking": "0"})));
-        has(&one(&daemon, OPTIMIZER, Severity::Info), &["DAWN runs"]);
+        // DAWN only collects data when it neither kicks nor refuses clients.
+        quiet(&pair(dawn(json!({"kicking": "0"}))), OPTIMIZER);
+        quiet(
+            &pair(dawn(json!({"kicking": "0", "eval_auth_req": "0"}))),
+            OPTIMIZER,
+        );
+        for options in [
+            json!({}),
+            json!({"kicking": "1"}),
+            json!({"kicking": "x"}),
+            json!({"kicking": "0", "eval_probe_req": "1"}),
+            json!({"kicking": "0", "eval_auth_req": "1"}),
+            json!({"kicking": "0", "eval_assoc_req": "x"}),
+        ] {
+            let report = pair(dawn(options));
+            has(&one(&report, OPTIMIZER, Severity::Info), &["DAWN runs"]);
+        }
         has(
             &one(&pair(usteer(json!({}))), OPTIMIZER, Severity::Info),
             &["usteer runs"],
@@ -1240,8 +1254,6 @@ mod t {
                 (POWER, Severity::Info, "mt76 radio1"),
                 (IMBALANCE, Severity::Warn, "ath radio1/radio0"),
                 (IMBALANCE, Severity::Warn, "mt76 radio0/radio1"),
-                (OPTIMIZER, Severity::Info, "ath"),
-                (OPTIMIZER, Severity::Info, "mt76"),
                 (SKEW, Severity::Info, "ath, mt76"),
                 (UPLINK, Severity::Info, "ath switch port 5"),
             ],

@@ -138,14 +138,15 @@ Words used below:
 ## governance.optimizer_state
 
 - Looks at: what can change radios without a person, newest snapshot: enabled `wifi_schedule`
-  entries (global switch on), `auto` channels of active radios, and a running DAWN or usteer.
+  entries (global switch on), `auto` channels of active radios, a running usteer, and a running
+  DAWN that kicks or refuses clients.
 - Info: at least one of them.
 - Warn: never.
 - INDET: a config or daemon state cannot be read, or `enabled` is not a boolean.
 - Causes: a scheduled Wi-Fi off time, default `auto` channels, installed steering.
 - Next: `wrtscope history`, `wrtscope events`, `wrtscope inspect radios`.
 - A person can: keep it in mind when a change appears with no person behind it.
-- Wrong if: there is no schedule, the channels are fixed and no daemon runs.
+- Wrong if: there is no schedule, the channels are fixed and no daemon is active.
 
 ## governance.firmware_skew
 

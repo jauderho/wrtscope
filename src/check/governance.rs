@@ -558,6 +558,19 @@ fn dawn_evidence(sections: &[Section]) -> Result<Vec<String>, String> {
     Ok(evidence)
 }
 
+/// DAWN that neither kicks nor refuses a client only collects data.
+fn idle(daemon: Daemon, sections: &[Section]) -> bool {
+    let refuses = |section: &Section| {
+        ["eval_probe_req", "eval_auth_req", "eval_assoc_req"]
+            .into_iter()
+            .filter_map(|name| section.options.get(name))
+            .any(|value| uci::boolean(value) != Some(false))
+    };
+    matches!(daemon, Daemon::Dawn)
+        && dawn_evidence(sections).is_ok_and(|e| e.is_empty())
+        && !sections.iter().any(refuses)
+}
+
 /// Evidence that usteer moves clients, and the options that cannot be read.
 fn usteer_evidence(sections: &[Section]) -> (Vec<String>, Vec<String>) {
     let (mut evidence, mut bad) = (Vec::new(), Vec::new());
@@ -806,6 +819,7 @@ fn optimizer_state(report: &mut Report, node: &Node) {
     }
     for daemon in DAEMONS {
         match steering(node.device, daemon) {
+            Ok(Some(sections)) if idle(daemon, &sections) => {}
             Ok(Some(_)) => evidence.push(format!("{} runs", daemon.name())),
             Ok(None) => {}
             Err(why) => report.unknown(OPTIMIZER, format!("{name}: {why}")),
@@ -817,7 +831,7 @@ fn optimizer_state(report: &mut Report, node: &Node) {
             Severity::Info,
             format!("{name}: radios can change without a person"),
             evidence,
-            "No schedule, fixed channels and no steering daemon disprove this.",
+            "No schedule, fixed channels and no active steering daemon disprove this.",
         );
     }
 }

@@ -373,7 +373,7 @@ INFO governance.channel_auto: ap-two radio0: the channel is automatic
   falsifier: A committed UCI config with a channel number disproves this.
 INFO governance.optimizer_state: ap-two: radios can change without a person
   radio0: the channel is automatic
-  falsifier: No schedule, fixed channels and no steering daemon disprove this.
+  falsifier: No schedule, fixed channels and no active steering daemon disprove this.
 INFO governance.firmware_skew: ap-one, ap-two: firmware differs on board example,ap
   25.12.7 r1: ap-one
   25.12.7 r2: ap-two
