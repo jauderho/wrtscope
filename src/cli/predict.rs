@@ -20,7 +20,7 @@ use wrtscope::types::{now_unix_millis, utc};
 
 use super::diff::{DAY_MS, cutoff, span_ms, write_note};
 use super::inspect::write_table;
-use super::series::{load_newest, load_one};
+use super::series::{keep_metrics, load_newest, load_one};
 use super::{CLEAN, CONTENT, Ctx, json, ledger as read_ledger, warn};
 
 /// The time that the baseline and the default of `metrics` cover.
@@ -74,7 +74,7 @@ pub(super) fn metrics(
         None => newest.taken_ms.saturating_sub(BASELINE_MS),
     };
     let mut notes = Vec::new();
-    let snapshots = load_newest(ctx, &store, &list, &mut notes)?;
+    let snapshots = load_newest(ctx, &store, &list, &mut notes, keep_metrics)?;
     let tracks = tracks(&snapshots);
     let shown = |subject: &str| {
         device.is_none_or(|name| {
@@ -294,7 +294,7 @@ pub(super) fn predict(ctx: &Ctx, out: &mut String, args: &Predict) -> Result<u8>
     }
 
     let mut notes = Vec::new();
-    let snapshots = load_newest(ctx, &store, &list, &mut notes)?;
+    let snapshots = load_newest(ctx, &store, &list, &mut notes, keep_metrics)?;
     let mut found = values(metric, &tracks(&snapshots));
     let from = newest.taken_ms.saturating_sub(BASELINE_MS);
     let points = found.remove(&args.subject).unwrap_or_default();

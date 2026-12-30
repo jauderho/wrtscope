@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::record::Snapshot;
+use crate::registry::{NetPort, ProcFile, Source};
 use crate::series::{
     ClientDelta, Interval, Shot, Sum, Track, airtime, client_counts, client_deltas, client_points,
     cpu_percent, percent, temperatures,
@@ -169,17 +170,35 @@ const UNUSED: [&str; 8] = [
     "usteer.",
 ];
 
+fn keep(snapshot: &mut Snapshot, wanted: impl Fn(&str) -> bool) {
+    for device in &mut snapshot.devices {
+        device.responses.retain(|source, _| wanted(source));
+        device.records.retain(|record| wanted(&record.source));
+        device.records.shrink_to_fit();
+    }
+}
+
 /// Drops the replies that no metric uses, and the config of all other packages than
 /// `packages`. A long time then fits in memory.
 pub fn keep_used(snapshot: &mut Snapshot, packages: &BTreeSet<&str>) {
-    for device in &mut snapshot.devices {
-        device
-            .responses
-            .retain(|source, _| match source.strip_prefix("uci.") {
-                Some(package) => packages.contains(package),
-                None => !UNUSED.iter().any(|unused| source.starts_with(unused)),
-            });
-    }
+    keep(snapshot, |source| match source.strip_prefix("uci.") {
+        Some(package) => packages.contains(package),
+        None => !UNUSED.iter().any(|unused| source.starts_with(unused)),
+    });
+}
+
+/// Drops the replies that `series ports` does not use.
+pub fn keep_ports(snapshot: &mut Snapshot) {
+    let used: BTreeSet<String> = [
+        Source::SystemInfo,
+        Source::DeviceStatus,
+        Source::SwitchPorts,
+    ]
+    .into_iter()
+    .chain(NetPort::ALL.map(|port| Source::File(ProcFile::CarrierChanges(port))))
+    .map(|source| source.name())
+    .collect();
+    keep(snapshot, |source| used.contains(source));
 }
 
 /// All values of `metric`, oldest first, by subject.

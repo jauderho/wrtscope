@@ -1,8 +1,11 @@
 //! `wrtscope series`: measurements over the recorded snapshots, oldest first.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Result, bail};
 use clap::ValueEnum;
 use serde_json::{Map, Value};
+use wrtscope::metrics::{keep_ports, keep_used};
 use wrtscope::ports::switch_ports;
 use wrtscope::record::Snapshot;
 use wrtscope::registry::Source;
@@ -199,12 +202,19 @@ pub(super) fn load_trimmed(
     }
 }
 
+/// Drops what no metric uses.
+pub(super) fn keep_metrics(snapshot: &mut Snapshot) {
+    keep_used(snapshot, &BTreeSet::new());
+}
+
 /// The readable snapshots among the newest of `list`, oldest first. An error if there is none.
+/// `keep` drops what the caller does not use, because all of them stay in memory.
 pub(super) fn load_newest(
     ctx: &Ctx,
     store: &Store,
     list: &[SnapshotRef],
     notes: &mut Vec<String>,
+    keep: fn(&mut Snapshot),
 ) -> Result<Vec<Snapshot>> {
     let older = list.len().saturating_sub(MAX_SNAPSHOTS);
     if older > 0 {
@@ -214,7 +224,9 @@ pub(super) fn load_newest(
     }
     let mut snapshots = Vec::new();
     for reference in list.iter().skip(older) {
-        snapshots.extend(load_one(ctx, store, reference, notes)?);
+        let mut snapshot = load_one(ctx, store, reference, notes)?;
+        snapshot.iter_mut().for_each(keep);
+        snapshots.extend(snapshot);
     }
     if snapshots.is_empty() {
         bail!("no snapshot can be read");
@@ -240,7 +252,11 @@ pub(super) fn run(
 
     let mut notes = Vec::new();
     // Snapshots before `--since` are read too: the first difference needs one.
-    let snapshots = load_newest(ctx, &store, &list, &mut notes)?;
+    let keep = match table {
+        Table::Ports => keep_ports,
+        _ => keep_metrics,
+    };
+    let snapshots = load_newest(ctx, &store, &list, &mut notes, keep)?;
     let mut tracks = tracks(&snapshots);
     if let Some(name) = device {
         tracks.retain(|t| t.name == name);
