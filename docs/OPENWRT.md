@@ -476,6 +476,7 @@ home with few clients, so it says nothing about dense sites.
 | The index itself | It follows the signal: on mt7915 the median was 2% above -60 dBm and 21% at -80 dBm or less. So it measures retries there too, although `retries` and `failed` are almost equal |
 | Rule 22, 6 Mbps | The input was wrong. On mt7915, 74% to 100% of the last frames of clients had an old rate of 6 or 24 Mbps, also at -30 dBm. These are control frames. The data frames of the clients that were reported had MCS 3 to 7. Now only frames with an MCS count for such clients |
 | Silent radio, 0.05% | Kept. The least of the healthy intervals was 0.35%, and the two below the limit were a failure of the radio |
+| Port errors | Devices with an mt7622 had a constant Warn for `eth0`. It is the link from the processor to the switch chip and has no cable. It had errors in 0.001% to 0.002% of the packets, and the switch port with the cable had none. Now this link gives only an Info, from 0.01% |
 | Busy, 70% | Still Assumed. No interval was above 44% |
 | Memory trend, uneven load, wide channel, rule 26 | Still Assumed. No finding, and no case that should give one |
 

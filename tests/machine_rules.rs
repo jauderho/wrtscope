@@ -316,6 +316,72 @@ mod t {
     }
 
     #[test]
+    fn the_link_to_the_switch_chip_has_no_cable() {
+        const DUMP: &str = "network.interface.dump";
+        /// `errors` in the last of 3 reads, with 100 000 packets in all.
+        fn read(n: u64, r: &mut Read, errors: u64) {
+            let port = |kind: &str, errors: u64| {
+                json!({"devtype": kind, "carrier": true, "link-supported": ["1000baseT-F"],
+                    "statistics": {"rx_errors": errors * (n / 2), "tx_errors": 0,
+                        "rx_packets": n * 40_000, "tx_packets": n * 10_000}})
+            };
+            r.set(
+                STATUS,
+                json!({"eth0": port("ethernet", errors), "lan1": port("dsa", 0),
+                    "br-lan": {"devtype": "bridge", "bridge-members": ["lan1"]}}),
+            );
+            r.set(
+                DUMP,
+                json!({"interface": [{"interface": "lan", "device": "br-lan"}]}),
+            );
+            r.text("file:/sys/class/net/eth0/carrier_changes", 1);
+            r.text("file:/sys/class/net/eth0/brport/state", 3);
+        }
+        let with = |errors: u64, change: &dyn Fn(&mut Read)| {
+            check(3, |n, r| {
+                read(n, r, errors);
+                change(r);
+            })
+        };
+        // 0.01% of 100 000 packets.
+        quiet(&with(9, &|_| {}), PORTS);
+        let text = one(&with(10, &|_| {}), PORTS, Severity::Info);
+        assert!(text.contains("0.010% of 100000 packets"), "{text}");
+        assert!(text.contains("no cable"), "{text}");
+        assert!(!text.contains("connector"), "{text}");
+        quiet(
+            &check(3, |n, r| {
+                read(n, r, 50);
+                for key in ["rx_packets", "tx_packets"] {
+                    r.replies[STATUS]["eth0"]["statistics"][key] = json!(n * 1_000_000);
+                }
+            }),
+            PORTS,
+        );
+        // A port that something uses has a cable: a bridge, an interface, or a VLAN on it.
+        let uses: [&dyn Fn(&mut Read); 5] = [
+            &|r| r.replies[STATUS]["br-lan"]["bridge-members"] = json!(["lan1", "eth0"]),
+            &|r| r.replies[STATUS]["eth0.2"] = json!({"devtype": "vlan"}),
+            &|r| r.replies[DUMP]["interface"][0]["device"] = json!("eth0"),
+            &|r| r.replies[DUMP]["interface"][0]["l3_device"] = json!("eth0.7"),
+            // No switch chip.
+            &|r| r.replies[STATUS]["lan1"]["devtype"] = json!("ethernet"),
+        ];
+        for change in uses {
+            let text = one(&with(10, change), PORTS, Severity::Warn);
+            assert!(text.contains("connector"), "{text}");
+        }
+        // Without the interfaces it is not known, so the strict rule stays.
+        one(&with(10, &|r| r.fail(DUMP)), PORTS, Severity::Warn);
+        // The cables of the switch stay strict.
+        let report = with(0, &|r| {
+            let up = r.replies[INFO]["uptime"].as_u64().unwrap() / 1000;
+            r.replies[STATUS]["lan1"]["statistics"]["rx_errors"] = json!((up - 10) * 10);
+        });
+        one(&report, PORTS, Severity::Warn);
+    }
+
+    #[test]
     fn link_changes() {
         let flaps = |last: u64| check(3, |n, r| r.text(FLAPS, if n == 2 { last } else { 1 }));
         quiet(&flaps(4), PORTS);

@@ -27,6 +27,9 @@ const SPEED_READS: usize = 2;
 const ERROR_INTERVALS: usize = 2;
 /// This many errors are too many also in one interval.
 const ERROR_SUM: u64 = 10;
+/// Fewer errors than this share of the packets are normal on the link to the switch chip: two
+/// healthy devices had 0.001% to 0.002%. Assumed.
+const INTERNAL_PERCENT: f64 = 0.01;
 /// `BR_STATE_BLOCKING` of the kernel.
 const BLOCKED: u8 = 4;
 /// A new link is blocked for 30 seconds or less.
@@ -274,9 +277,17 @@ fn port_errors(report: &mut Report, track: &Track) {
         report.unknown(PORT_ERRORS, reason);
         return;
     }
+    let internal = track
+        .shots
+        .last()
+        .map(|s| series::internal_ports(s.device))
+        .unwrap_or_default();
     let mut ports: BTreeMap<String, (Tally, Tally)> = BTreeMap::new();
+    let mut packets: BTreeMap<String, u64> = BTreeMap::new();
     for interval in &usable {
         for delta in series::port_deltas(interval) {
+            let sum = packets.entry(delta.port.clone()).or_default();
+            *sum = sum.saturating_add(delta.packets.unwrap_or(0));
             let (errors, changes) = ports.entry(delta.port).or_default();
             errors.add(delta.errors, *interval);
             changes.add(delta.carrier_changes, *interval);
@@ -292,6 +303,10 @@ fn port_errors(report: &mut Report, track: &Track) {
         }
         if changes.read == 0 && NetPort::ALL.iter().any(|p| p.as_str() == port) {
             report.unknown(PORT_ERRORS, format!("{at}: link changes are not collected"));
+        }
+        if internal.contains(port.as_str()) {
+            internal_errors(report, &at, &errors, packets.get(&port).copied(), &usable);
+            continue;
         }
         let bad_errors = errors.increases >= ERROR_INTERVALS || errors.sum >= ERROR_SUM;
         let flaps = changes.sum >= LINK_CHANGES;
@@ -319,6 +334,35 @@ fn port_errors(report: &mut Report, track: &Track) {
              disprove a lasting fault.",
         );
     }
+}
+
+/// The link to the switch chip has no cable, so only a large share of errors says something. The
+/// cables are on the switch ports, which have their own counters.
+fn internal_errors(
+    report: &mut Report,
+    at: &str,
+    errors: &Tally,
+    packets: Option<u64>,
+    usable: &[Interval],
+) {
+    let float = |n: u64| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+    let packets = packets.unwrap_or(0);
+    let share = 100.0 * float(errors.sum) / float(packets.max(1));
+    if errors.sum < ERROR_SUM || share < INTERNAL_PERCENT {
+        return;
+    }
+    report.find(
+        PORT_ERRORS,
+        Severity::Info,
+        format!("{at}: errors on the internal link to the switch chip"),
+        vec![
+            errors.line("errors", &format!("{INTERNAL_PERCENT}% of the packets")),
+            format!("{share:.3}% of {packets} packets"),
+            "this link has no cable: load or the driver can cause errors here".to_string(),
+            span(usable),
+        ],
+        "Later intervals with a smaller share of errors disprove this.",
+    );
 }
 
 /// Ports that the spanning tree keeps blocked. For some seconds after each new link that is normal.

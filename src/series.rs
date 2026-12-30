@@ -643,6 +643,8 @@ pub struct PortDelta {
     pub at_ms: u64,
     /// CRC, receive and transmit errors. `None` when not reported, or when a counter went down.
     pub errors: Option<u64>,
+    /// Received and sent. `None` as for `errors`.
+    pub packets: Option<u64>,
     /// Link changes, down and up counted separately. `None` when not collected.
     pub carrier_changes: Option<u64>,
 }
@@ -667,6 +669,50 @@ pub fn wired_ports(device: &DeviceSnapshot) -> BTreeMap<&str, &Value> {
         .collect()
 }
 
+/// Ports that connect the processor to the switch chip inside the device. netifd does not mark
+/// them: the device has DSA switch ports, and no bridge and no interface uses this port.
+pub(crate) fn internal_ports(device: &DeviceSnapshot) -> BTreeSet<&str> {
+    let kind = |body: &Value| body.get("devtype").and_then(Value::as_str) == Some("dsa");
+    let ports = wired_ports(device);
+    let (Ok(all), Ok(dump)) = (
+        reply(device, &Source::DeviceStatus),
+        reply(device, &Source::InterfaceDump),
+    ) else {
+        return BTreeSet::new();
+    };
+    if !ports.values().any(|body| kind(body)) {
+        return BTreeSet::new();
+    }
+    let members = all.as_object().into_iter().flatten().filter_map(|(_, b)| {
+        let list = b.get("bridge-members")?.as_array()?;
+        Some(list.iter().filter_map(Value::as_str))
+    });
+    let interfaces = dump.get("interface").and_then(Value::as_array);
+    let devices = interfaces.into_iter().flatten().flat_map(|i| {
+        ["device", "l3_device"]
+            .into_iter()
+            .filter_map(|key| i.get(key)?.as_str())
+    });
+    // `eth1.2` uses `eth1`.
+    let used: BTreeSet<&str> = members
+        .flatten()
+        .chain(devices)
+        .chain(
+            all.as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| name.as_str())
+                .filter(|n| n.contains('.')),
+        )
+        .map(|name| name.split('.').next().unwrap_or(name))
+        .collect();
+    ports
+        .into_iter()
+        .filter(|(name, body)| !kind(body) && !used.contains(name))
+        .map(|(name, _)| name)
+        .collect()
+}
+
 #[must_use]
 pub fn port_deltas(interval: &Interval) -> Vec<PortDelta> {
     if interval.rebooted {
@@ -687,16 +733,17 @@ pub fn port_deltas(interval: &Interval) -> Vec<PortDelta> {
     names
         .into_iter()
         .map(|port| {
-            let errors = || -> Option<u64> {
+            let both = |rx: &str, tx: &str| -> Option<u64> {
                 let from = before.get(port)?.get("statistics")?;
                 let to = after.get(port)?.get("statistics")?;
-                // `rx_errors` already includes `rx_crc_errors`.
-                increase(from, to, "rx_errors")?.checked_add(increase(from, to, "tx_errors")?)
+                increase(from, to, rx)?.checked_add(increase(from, to, tx)?)
             };
             PortDelta {
                 port: port.to_string(),
                 at_ms: interval.to.at_ms,
-                errors: errors(),
+                // `rx_errors` already includes `rx_crc_errors`.
+                errors: both("rx_errors", "tx_errors"),
+                packets: both("rx_packets", "tx_packets"),
                 carrier_changes: changes(interval.to.device, port)
                     .zip(changes(interval.from.device, port))
                     .and_then(|(to, from)| to.checked_sub(from)),
