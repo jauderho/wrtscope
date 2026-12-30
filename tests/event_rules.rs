@@ -576,7 +576,9 @@ mod t {
         logs[0].batches[0].covers_from_ms = NOW - 3 * HOUR;
         logs[0].batches.insert(0, first);
         let report = two_aps(&logs);
-        fires(&report, PING_PONG, Severity::Info, &["a log has a gap"]);
+        // The gap is not in the hour of the roams.
+        let text = fires(&report, PING_PONG, Severity::Warn, &["4 reversals"]);
+        assert!(!text.contains("gap"), "{text}");
         assert!(reasons(&report, PING_PONG).is_empty(), "{report:#?}");
     }
 
@@ -597,10 +599,34 @@ mod t {
 
     #[test]
     fn a_gap_makes_it_a_note() {
-        let mut logs = turns(&every(6, MIN));
-        logs.push(gapped("ap-three", 50, 40));
-        let report = two_aps(&logs);
-        fires(&report, PING_PONG, Severity::Info, &["a log has a gap"]);
+        // The roams that count are from 1 to 5 minutes after this.
+        let start = NOW - 3 * HOUR;
+        let third = |from: u64, to: u64| {
+            let mut logs = turns(&every(6, MIN));
+            logs.push(reads(
+                "ap-three",
+                &[
+                    (1, vec![(NOW - 24 * HOUR, "cron: a")], from),
+                    (100, vec![(to, "cron: b")], NOW),
+                ],
+            ));
+            two_aps(&logs)
+        };
+        for (from, to) in [(0, 6), (2, 3), (0, 2), (4, 9)] {
+            let report = third(start + from * MIN, start + to * MIN);
+            fires(
+                &report,
+                PING_PONG,
+                Severity::Info,
+                &["a log has a gap in the peak window"],
+            );
+        }
+        // Up to the first roam, or from the last one.
+        for (from, to) in [(0, 1), (5, 9)] {
+            let report = third(start + from * MIN, start + to * MIN);
+            let text = fires(&report, PING_PONG, Severity::Warn, &["4 reversals"]);
+            assert!(!text.contains("gap"), "{text}");
+        }
     }
 
     #[test]

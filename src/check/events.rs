@@ -285,9 +285,8 @@ fn ping_pong(report: &mut Report, nodes: &[Node], logs: &[DeviceLog], now: u64, 
     }
     let mut named: BTreeSet<&str> = BTreeSet::new();
     if logs.len() >= 2 {
-        let gap = logs.iter().any(|l| gaps(l) > 0);
         for (mac, client) in roams(logs) {
-            ping_pong_of(report, (&mac, &client), nodes, logs, gap, limit, &mut named);
+            ping_pong_of(report, (&mac, &client), nodes, logs, limit, &mut named);
         }
     }
     for node in aps {
@@ -306,7 +305,6 @@ fn ping_pong_of<'a>(
     (mac, client): (&Mac, &Roams),
     nodes: &[Node],
     logs: &'a [DeviceLog],
-    gap: bool,
     limit: f64,
     named: &mut BTreeSet<&'a str>,
 ) {
@@ -362,8 +360,13 @@ fn ping_pong_of<'a>(
                     .to_string(),
             );
         }
+        // The roams themselves are proven. A gap can hide a stay on a third device between them.
+        let gap = logs.iter().any(|log| !log.covers(first, last));
         if gap {
-            evidence.push("a log has a gap, so this is a note and not a warning".to_string());
+            evidence.push(
+                "a log has a gap in the peak window, so this is a note and not a warning"
+                    .to_string(),
+            );
         }
         report.find(
             PING_PONG,

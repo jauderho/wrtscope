@@ -517,8 +517,8 @@ Words used below:
 
 - Looks at: connects and disconnects in the logs of two or more APs. A reversal is a roam
   A to B and back. Order is known only to 2 s.
-- Info: 4 or more reversals in one hour, and some log has a gap.
-- Warn: the same with complete logs.
+- Info: 4 or more reversals in one hour, and a log has a gap in that time.
+- Warn: the same, and the logs of all APs are complete in that time.
 - INDET: no finding and a log is complete for less than 90% of the last 24 hours, or
   connections that cannot be put in order could make 4.
 - Causes: weak edge between cells, too much overlap, a steering daemon that kicks. The finding
