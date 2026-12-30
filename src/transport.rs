@@ -82,7 +82,10 @@ impl fmt::Debug for DeviceAccess {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConnectError {
-    #[error("login refused: wrong user name or password")]
+    #[error(
+        "login refused: wrong user name or password, or /etc/config/rpcd on the device has no \
+         `config login` for this user"
+    )]
     LoginRefused,
     #[error("certificate not accepted: {0}")]
     Certificate(String),
