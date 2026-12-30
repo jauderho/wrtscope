@@ -492,6 +492,40 @@ mod t {
         assert_eq!(sent, 1);
     }
 
+    #[test]
+    fn a_run_logs_in_one_time_but_not_across_scans() {
+        let cases: [(&[&str], usize); 4] = [
+            (&[], 1),
+            (&["--snapshot"], 1),
+            (&["--events"], 1),
+            (&["--neighbors"], 2),
+        ];
+        for (args, logins) in cases {
+            let (url, seen) = serve(Arc::new(|_, method| match method {
+                "login" => login_ok(&json!({})),
+                _ => json!([0]),
+            }));
+            let dir = tempfile::tempdir().expect("dir");
+            configure(dir.path(), &url, "");
+            let args = [&["collect"], args].concat();
+            cli(dir.path(), &args);
+            let count = |method: &str| {
+                let requests = seen.lock().expect("lock");
+                requests.iter().filter(|r| r["params"][2] == method).count()
+            };
+            assert_eq!(count("login"), logins, "{args:?}");
+            assert_eq!(count("destroy"), logins, "{args:?}");
+            let log = usize::from(!args.contains(&"--snapshot"));
+            let read = |r: &&Value| r["params"][1] == "log";
+            let sent = seen.lock().expect("lock").iter().filter(read).count();
+            assert_eq!(sent, log, "{args:?}");
+            let (_, out, _) = cli(dir.path(), &[&args[..], &["--dryrun"]].concat());
+            assert_eq!(out.matches("session login").count(), logins, "{out}");
+            assert_eq!(out.matches("session destroy").count(), logins, "{out}");
+            assert_eq!(out.matches("log read").count(), log, "{out}");
+        }
+    }
+
     // --- Rule 36 ---
 
     fn record(source: &str, outcome: FetchOutcome) -> FetchRecord {

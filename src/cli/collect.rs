@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -42,13 +42,21 @@ pub(super) fn select(inventory: &Inventory, names: &[String]) -> Result<Vec<Devi
         .collect())
 }
 
-/// The parts of a run. Each part logs in to the devices on its own.
+/// The parts of a run.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct What {
     pub snapshot: bool,
     pub events: bool,
     /// Scan for other networks, in the snapshot.
     pub neighbors: bool,
+}
+
+impl What {
+    /// A login is the most work for a device, so the log is read with the session of the
+    /// snapshot. Not after scans: they can take longer than a session is valid.
+    fn one_session(self) -> bool {
+        self.snapshot && self.events && !self.neighbors
+    }
 }
 
 fn dryrun_text(out: &mut String, devices: &[Device], what: What) -> Result<()> {
@@ -61,17 +69,23 @@ fn dryrun_text(out: &mut String, devices: &[Device], what: What) -> Result<()> {
             sanitize(&device.url.to_string())
         )?;
         let mut plans = Vec::new();
+        let mut last = Vec::new();
         if what.snapshot {
             let mut plan = registry::device_plan();
             plan.extend(registry::interface_plan(&placeholder));
             plan.extend(device.ping.map(registry::Source::Ping));
             let scan = what.neighbors.then(|| placeholder.clone());
             plan.extend(scan.map(registry::Source::IwinfoScan));
-            plans.push(plan);
+            last = plan;
         }
         if what.events {
-            plans.push(registry::event_plan());
+            if !what.one_session() {
+                plans.push(std::mem::take(&mut last));
+            }
+            last.extend(registry::event_plan());
         }
+        plans.push(last);
+        plans.retain(|plan| !plan.is_empty());
         for plan in plans {
             writeln!(out, "  session login")?;
             for source in plan {
@@ -225,7 +239,7 @@ fn record_events(
     ctx: &Ctx,
     store: &Store,
     devices: &[Device],
-    connect: impl Fn(&Device) -> Result<Session, ConnectError> + Sync,
+    connect: impl Fn(&Device) -> Result<Arc<Session>, ConnectError> + Sync,
     secrets: &Fingerprinter,
     out: &mut Collected,
 ) {
@@ -291,14 +305,29 @@ fn record(
     }
     let secrets = Fingerprinter::load_or_create(&key_path(inventory))?;
     let writers = Mutex::new(BTreeSet::new());
-    let login = |device: &Device| connect(ctx, &accesses, &writers, device);
+    let login = |device: &Device| connect(ctx, &accesses, &writers, device).map(Arc::new);
+    let sessions: Mutex<HashMap<String, Arc<Session>>> = Mutex::default();
+    let first = |device: &Device| {
+        let session = login(device)?;
+        if what.one_session() {
+            let mut all = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            all.insert(device.name.clone(), session.clone());
+        }
+        Ok(session)
+    };
+    let again = |device: &Device| {
+        let mut all = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = all.remove(&device.name);
+        drop(all);
+        open.map_or_else(|| login(device), Ok)
+    };
     let mut out = Collected::default();
     if what.snapshot {
         let snapshot = collect_site(
             &inventory.site,
             taken_ms,
             devices,
-            login,
+            first,
             &secrets,
             what.neighbors,
         );
@@ -347,7 +376,7 @@ fn record(
     }
     // After the snapshot, so that the log covers the time of the snapshot.
     if what.events {
-        record_events(ctx, store, devices, login, &secrets, &mut out);
+        record_events(ctx, store, devices, again, &secrets, &mut out);
         if !what.snapshot && out.summary.events.iter().all(|e| e.error.is_some()) {
             // Keeps the reason of a store that cannot be written.
             out.error

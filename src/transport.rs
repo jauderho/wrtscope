@@ -162,6 +162,16 @@ pub trait Fetcher {
     }
 }
 
+impl<F: Fetcher> Fetcher for Arc<F> {
+    fn fetch(&self, source: &Source) -> Fetched {
+        F::fetch(self, source)
+    }
+
+    fn wait(&self, time: Duration) {
+        F::wait(self, time);
+    }
+}
+
 /// A logged-in ubus session. `Drop` makes a best effort to call `session.destroy`.
 pub struct Session {
     client: Client,
