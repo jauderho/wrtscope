@@ -382,6 +382,51 @@ mod t {
     }
 
     #[test]
+    fn a_full_receive_buffer_is_not_the_cable() {
+        // In 3 reads, with 100 000 received packets.
+        let with = |counters: Value| {
+            check(3, |n, r| {
+                r.lan("1000F", 0);
+                let all = &mut r.replies[STATUS]["lan1"]["statistics"];
+                all["rx_packets"] = json!(n * 50_000);
+                all["tx_packets"] = json!(n * 900_000);
+                for (name, count) in counters.as_object().unwrap() {
+                    all[name] = json!(count.as_u64().unwrap() * (n / 2));
+                }
+            })
+        };
+        quiet(&with(json!({"rx_fifo_errors": 9})), PORTS);
+        for name in ["rx_fifo_errors", "rx_missed_errors", "rx_over_errors"] {
+            let text = one(&with(json!({ name: 10 })), PORTS, Severity::Info);
+            assert!(text.contains("10 overflows in 1 of 2"), "{text}");
+            assert!(text.contains("0.010% of 100000 received"), "{text}");
+        }
+        // A driver that counts one event two times.
+        let twice = json!({"rx_fifo_errors": 9, "rx_missed_errors": 9});
+        quiet(&with(twice), PORTS);
+        // Few packets: a high share alone says nothing.
+        let few = |full: u64| {
+            check(3, |n, r| {
+                r.lan("1000F", 0);
+                let all = &mut r.replies[STATUS]["lan1"]["statistics"];
+                all["rx_packets"] = json!(n * 100);
+                all["rx_fifo_errors"] = json!(full * (n / 2));
+            })
+        };
+        quiet(&few(9), PORTS);
+        one(&few(10), PORTS, Severity::Info);
+        // A restart sets the counters back.
+        let report = check(3, |n, r| {
+            r.lan("1000F", 0);
+            let all = &mut r.replies[STATUS]["lan1"]["statistics"];
+            all["rx_packets"] = json!(n * 100);
+            all["rx_fifo_errors"] = json!(n * 500);
+            r.set(INFO, json!({"uptime": 5 + n}));
+        });
+        assert!(!report.findings.iter().any(|f| f.rule() == PORTS));
+    }
+
+    #[test]
     fn link_changes() {
         let flaps = |last: u64| check(3, |n, r| r.text(FLAPS, if n == 2 { last } else { 1 }));
         quiet(&flaps(4), PORTS);

@@ -28,8 +28,11 @@ const ERROR_INTERVALS: usize = 2;
 /// This many errors are too many also in one interval.
 const ERROR_SUM: u64 = 10;
 /// Fewer errors than this share of the packets are normal on the link to the switch chip: two
-/// healthy devices had 0.001% to 0.002%. Assumed.
+/// healthy devices had 0.001% to 0.003%. Assumed.
 const INTERNAL_PERCENT: f64 = 0.01;
+/// A full receive buffer in fewer cases than this share of the received packets is normal. In
+/// most windows of 25 hours, one ath79 device had 0.002% or less, and at a bad time 0.02%. Assumed.
+const OVERFLOW_PERCENT: f64 = 0.01;
 /// `BR_STATE_BLOCKING` of the kernel.
 const BLOCKED: u8 = 4;
 /// A new link is blocked for 30 seconds or less.
@@ -283,15 +286,22 @@ fn port_errors(report: &mut Report, track: &Track) {
         .map(|s| series::internal_ports(s.device))
         .unwrap_or_default();
     let mut ports: BTreeMap<String, (Tally, Tally)> = BTreeMap::new();
+    let mut overflows: BTreeMap<String, (Tally, u64)> = BTreeMap::new();
     let mut packets: BTreeMap<String, u64> = BTreeMap::new();
     for interval in &usable {
         for delta in series::port_deltas(interval) {
             let sum = packets.entry(delta.port.clone()).or_default();
             *sum = sum.saturating_add(delta.packets.unwrap_or(0));
+            let (full, received) = overflows.entry(delta.port.clone()).or_default();
+            full.add(delta.overflows, *interval);
+            *received = received.saturating_add(delta.received.unwrap_or(0));
             let (errors, changes) = ports.entry(delta.port).or_default();
             errors.add(delta.errors, *interval);
             changes.add(delta.carrier_changes, *interval);
         }
+    }
+    for (port, (full, received)) in overflows {
+        receive_overflow(report, &format!("{name} {port}"), &full, received, &usable);
     }
     for (port, (errors, changes)) in ports {
         let at = format!("{name} {port}");
@@ -336,6 +346,42 @@ fn port_errors(report: &mut Report, track: &Track) {
     }
 }
 
+fn share_percent(part: u64, whole: u64) -> f64 {
+    let float = |n: u64| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+    100.0 * float(part) / float(whole.max(1))
+}
+
+/// A full receive buffer is no fault of the cable: the processor did not read it in time.
+fn receive_overflow(
+    report: &mut Report,
+    at: &str,
+    full: &Tally,
+    received: u64,
+    usable: &[Interval],
+) {
+    let share = share_percent(full.sum, received);
+    if full.sum < ERROR_SUM || share < OVERFLOW_PERCENT {
+        return;
+    }
+    report.find(
+        PORT_ERRORS,
+        Severity::Info,
+        format!("{at}: the receive buffer was full many times"),
+        vec![
+            full.line(
+                "overflows",
+                &format!("{OVERFLOW_PERCENT}% of the received packets"),
+            ),
+            format!("{share:.3}% of {received} received packets; not calibrated"),
+            "the device was too slow for a burst, so packets were probably lost; the cable is \
+             not the cause"
+                .to_string(),
+            span(usable),
+        ],
+        "Later intervals under the same traffic with a smaller share of overflows disprove this.",
+    );
+}
+
 /// The link to the switch chip has no cable, so only a large share of errors says something. The
 /// cables are on the switch ports, which have their own counters.
 fn internal_errors(
@@ -345,9 +391,8 @@ fn internal_errors(
     packets: Option<u64>,
     usable: &[Interval],
 ) {
-    let float = |n: u64| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
     let packets = packets.unwrap_or(0);
-    let share = 100.0 * float(errors.sum) / float(packets.max(1));
+    let share = share_percent(errors.sum, packets);
     if errors.sum < ERROR_SUM || share < INTERNAL_PERCENT {
         return;
     }

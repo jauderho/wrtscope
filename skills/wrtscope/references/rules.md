@@ -441,6 +441,8 @@ Words used below:
 - Info: the spanning tree blocks a port in the newest 2 reads. There is a second path: a loop,
   or a spare cable. Ask the person if it is on purpose. Also Info: 0.01% or more of the packets
   have errors on the internal link to the switch chip. That link has no cable.
+  Also Info: the receive buffer was full 10 times or more, and in 0.01% or more of the received
+  packets. The device was too slow for a burst. The cable is not the cause. Not calibrated.
 - Warn: errors in 2 or more intervals, or 10 or more errors, or 4 or more link changes.
 - INDET: no usable interval, counters not reported, or switch ports, which have no counters.
 - Causes: cable, connector, peer or driver. A peer that sleeps also changes the link.

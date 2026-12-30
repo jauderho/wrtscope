@@ -945,6 +945,10 @@ pub struct PortDelta {
     pub errors: Option<u64>,
     /// Received and sent. `None` as for `errors`.
     pub packets: Option<u64>,
+    /// `None` as for `errors`.
+    pub received: Option<u64>,
+    /// Times that the receive buffer was full. `None` as for `errors`.
+    pub overflows: Option<u64>,
     /// Link changes, down and up counted separately. `None` when not collected.
     pub carrier_changes: Option<u64>,
 }
@@ -1033,17 +1037,24 @@ pub fn port_deltas(interval: &Interval) -> Vec<PortDelta> {
     names
         .into_iter()
         .map(|port| {
-            let both = |rx: &str, tx: &str| -> Option<u64> {
+            let one = |name: &str| -> Option<u64> {
                 let from = before.get(port)?.get("statistics")?;
-                let to = after.get(port)?.get("statistics")?;
-                increase(from, to, rx)?.checked_add(increase(from, to, tx)?)
+                increase(from, after.get(port)?.get("statistics")?, name)
             };
+            let both = |rx: &str, tx: &str| one(rx)?.checked_add(one(tx)?);
             PortDelta {
                 port: port.to_string(),
                 at_ms: interval.to.at_ms,
                 // `rx_errors` already includes `rx_crc_errors`.
                 errors: both("rx_errors", "tx_errors"),
                 packets: both("rx_packets", "tx_packets"),
+                received: one("rx_packets"),
+                // Each driver uses another one of these, or two for the same event. They are not
+                // in `rx_errors`.
+                overflows: ["rx_fifo_errors", "rx_missed_errors", "rx_over_errors"]
+                    .into_iter()
+                    .filter_map(one)
+                    .max(),
                 carrier_changes: changes(interval.to.device, port)
                     .zip(changes(interval.from.device, port))
                     .and_then(|(to, from)| to.checked_sub(from)),
