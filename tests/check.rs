@@ -183,4 +183,29 @@ mod t {
         assert_eq!(finding.severity(), Severity::Info);
         assert!(finding.summary().ends_with("uci.dhcp"));
     }
+
+    #[test]
+    fn a_refused_call_that_is_answered_later_is_settled() {
+        let read = |outcome: Option<FetchOutcome>| {
+            snapshot(outcome.map(|o| ("uci.dhcp", o)).into_iter().collect())
+        };
+        let refused = || read(Some(FetchOutcome::Denied));
+        let fires = |later: Vec<Snapshot>| {
+            let mut all = vec![refused()];
+            all.extend(later);
+            !of(&run(&all, &[], &[]), TRANSPORT).is_empty()
+        };
+        assert!(!fires(vec![read(Some(FetchOutcome::Ok))]));
+        assert!(!fires(vec![read(Some(FetchOutcome::Absent))]));
+        // These say nothing about the ACL.
+        assert!(fires(vec![read(Some(failed()))]));
+        assert!(fires(vec![read(None)]));
+        // Refused again after an answer.
+        assert!(fires(vec![read(Some(FetchOutcome::Ok)), refused()]));
+
+        // Another device that answers settles nothing.
+        let mut other = read(Some(FetchOutcome::Ok));
+        other.devices[0].name = "ap-two".to_string();
+        assert!(fires(vec![other]));
+    }
 }

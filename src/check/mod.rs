@@ -323,13 +323,20 @@ impl Report {
         }
     }
 
-    /// Refused calls are not transport failures. They show that the ACL is incomplete.
+    /// Refused calls are not transport failures. They show that the ACL is incomplete. A later
+    /// answer settles them: the ACL was changed, or the device has nothing to refuse. A failure is
+    /// no answer.
     fn denied(&mut self, snapshots: &[Snapshot]) {
         let mut counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
         for device in snapshots.iter().flat_map(|s| &s.devices) {
             for record in &device.records {
-                if record.outcome == FetchOutcome::Denied {
-                    *counts.entry((&device.name, &record.source)).or_default() += 1;
+                let call = (device.name.as_str(), record.source.as_str());
+                match record.outcome {
+                    FetchOutcome::Denied => *counts.entry(call).or_default() += 1,
+                    FetchOutcome::Ok | FetchOutcome::Absent => {
+                        counts.remove(&call);
+                    }
+                    FetchOutcome::Failed { .. } => {}
                 }
             }
         }

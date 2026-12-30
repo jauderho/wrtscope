@@ -188,7 +188,7 @@ Words used below:
 ## governance.collector_transport_failures
 
 - Looks at: the newest 50 collection runs and the requests of the newest 50 snapshots.
-- Info: the ACL refused some calls. The ACL is incomplete.
+- Info: the ACL refused some calls. The ACL is incomplete. A later answer to the same call ends this.
 - Warn: a device failed in 10% of the runs or more (at least 2 runs), or 10% of its requests
   failed (at least 2).
 - INDET: fewer than 5 runs are recorded. Refused calls are still reported.
