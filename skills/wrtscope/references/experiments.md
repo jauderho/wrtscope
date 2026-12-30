@@ -24,13 +24,22 @@ A change that was made before the prediction cannot be graded. Describe it with
 | `airtime.busy`, `airtime.tx`, `airtime.not_self` | `DEVICE/RADIO` | % |
 | `radio.retry_index`, `radio.clients` | `DEVICE/RADIO` | %, clients |
 | `client.retry_index`, `client.signal` | client MAC | %, dBm |
+| `client.roams`, `client.short_visits` | client MAC | per hour |
+| `device.short_visits` | `DEVICE` that was visited | per hour |
 | `device.cpu` | `DEVICE` | % |
 | `device.temperature` | `DEVICE/SENSOR` | degrees C |
 
 `airtime.not_self` has a value only when the driver reports client airtime.
 
+Roaming has one value for each UTC hour, from the logs. An hour counts only when no AP log has a gap
+in it and the client was there. A short visit is a roam to an AP and back within 60 s: a person who
+walks stays longer, so use it to judge a change. `client.roams` also counts normal movement.
+`device.short_visits` leaves out the `moving_clients` of the config. Connections less than 2 s apart
+have no order and do not count. Use `--stat mean`, because most hours are 0.
+
 - Statistic (`--stat`): `median` (default) for the normal case. `p90` or `max` when the claim
   is about bad moments. `p10` or `min` for the low end, such as weak signal.
+  `mean` for a count that is 0 most of the time.
 - Bound: `--below X`, `--above X`, or both. Put it outside what the baseline already does,
   or an unchanged network confirms it. `predict` warns when the bound already holds.
 - Time (`--by`): `30m`, `24h`, `7d`, at most 30 days. A day covers the daily pattern.

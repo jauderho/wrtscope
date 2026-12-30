@@ -32,6 +32,8 @@ struct Output<'a> {
     quiet: Vec<Hidden<'a>>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     limits: &'a [Changed],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moving_clients: Option<usize>,
 }
 
 fn length(ms: u64) -> String {
@@ -65,11 +67,11 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, all: bool, as_json: bool) -> Resu
         );
     };
     // First the earlier state: its snapshots are dropped before those of now are loaded.
-    let before = assess(ctx, Some(&store), old, Some(cut), &inventory.thresholds)?;
+    let before = assess(ctx, Some(&store), old, Some(cut), &inventory)?;
     let Some(compared) = before.newest_ms else {
         bail!("each snapshot that is 24 h older than the newest one cannot be read");
     };
-    let now = assess(ctx, Some(&store), &list, None, &inventory.thresholds)?;
+    let now = assess(ctx, Some(&store), &list, None, &inventory)?;
     let mut delta = check::compare(
         &before.report,
         &now.report,
@@ -115,6 +117,7 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, all: bool, as_json: bool) -> Resu
                 unchanged: delta.unchanged,
                 quiet: policy.hidden(&now.report.findings),
                 limits: &policy.limits,
+                moving_clients: policy.moving_clients,
             },
         )?;
     } else {

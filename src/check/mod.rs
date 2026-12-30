@@ -28,6 +28,7 @@ use crate::registry::{self, Source};
 use crate::series;
 use crate::store::RunRecord;
 use crate::thresholds::Thresholds;
+use crate::types::Mac;
 use crate::types::utc;
 
 pub use compare::{Delta, compare};
@@ -486,22 +487,29 @@ fn snapshot_rules(
 /// Runs all rules with the default limits.
 #[must_use]
 pub fn run(snapshots: &[Snapshot], runs: &[RunRecord], logs: &[DeviceLog]) -> Report {
-    run_with(snapshots, runs, logs, &Thresholds::default())
+    run_with(
+        snapshots,
+        runs,
+        logs,
+        &Thresholds::default(),
+        &BTreeSet::new(),
+    )
 }
 
 /// Runs all rules. `snapshots` and `runs` are oldest first. `logs` has the devices of the
-/// newest snapshot whose log was read.
+/// newest snapshot whose log was read. `moving` are the clients that the owner expects to move.
 #[must_use]
 pub fn run_with(
     snapshots: &[Snapshot],
     runs: &[RunRecord],
     logs: &[DeviceLog],
     limits: &Thresholds,
+    moving: &BTreeSet<Mac>,
 ) -> Report {
-    let report = judge(snapshots, runs, logs, limits);
+    let report = judge(snapshots, runs, logs, limits, moving);
     debug_assert_eq!(
         report,
-        judge(&series::thinned(snapshots), runs, logs, limits),
+        judge(&series::thinned(snapshots), runs, logs, limits, moving),
         "a rule reads something that `series::Rules` leaves out"
     );
     report
@@ -512,6 +520,7 @@ fn judge(
     runs: &[RunRecord],
     logs: &[DeviceLog],
     limits: &Thresholds,
+    moving: &BTreeSet<Mac>,
 ) -> Report {
     let recent = &snapshots[snapshots.len().saturating_sub(WINDOW)..];
     let collected = &snapshots[snapshots.len().saturating_sub(COLLECTOR_WINDOW)..];
@@ -543,7 +552,7 @@ fn judge(
         },
         &|report| {
             let limit = limits.roam_ping_pong_count;
-            events::run(report, recent, &tracks, &logs, limit);
+            events::run(report, recent, &tracks, &logs, limit, moving);
         },
         &|report| roam_signal::run(report, recent.last(), &logs),
     ];

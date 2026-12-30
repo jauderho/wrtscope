@@ -12,7 +12,7 @@ use wrtscope::diff::{WHOLE_PACKAGE, addresses, names_its_section, source_name};
 use wrtscope::ledger::{
     self, Baseline, Claim, ClaimState, Entry, Graded, LEDGER_SCHEMA, Prediction, Verdict,
 };
-use wrtscope::metrics::{Metric, Point, Stat, Values, join, part_values, values};
+use wrtscope::metrics::{Metric, Point, Stat, Values, join, part_values, roaming, values};
 use wrtscope::parallel;
 use wrtscope::record::Snapshot;
 use wrtscope::series::tracks;
@@ -23,7 +23,7 @@ use wrtscope::types::{now_unix_millis, utc};
 use super::diff::{DAY_MS, cutoff, span_ms, write_note};
 use super::inspect::write_table;
 use super::series::{load_only, walk};
-use super::{CLEAN, CONTENT, Ctx, json, ledger as read_ledger, warn};
+use super::{CLEAN, CONTENT, Ctx, json, ledger as read_ledger, parsed_logs, warn};
 
 /// The time that the baseline and the default of `metrics` cover.
 const BASELINE_MS: u64 = 7 * DAY_MS;
@@ -40,10 +40,17 @@ fn metric_of(name: &str) -> Result<Metric> {
 }
 
 fn stat_of(name: &str) -> Result<Stat, String> {
-    [Stat::Min, Stat::P10, Stat::Median, Stat::P90, Stat::Max]
-        .into_iter()
-        .find(|s| s.name() == name)
-        .ok_or_else(|| "use min, p10, median, p90 or max".to_string())
+    [
+        Stat::Min,
+        Stat::P10,
+        Stat::Median,
+        Stat::P90,
+        Stat::Max,
+        Stat::Mean,
+    ]
+    .into_iter()
+    .find(|s| s.name() == name)
+    .ok_or_else(|| "use min, p10, median, p90, max or mean".to_string())
 }
 
 #[derive(Serialize)]
@@ -54,6 +61,7 @@ struct Row {
     p10: f64,
     median: f64,
     p90: f64,
+    mean: Option<f64>,
     unit: &'static str,
     last: String,
 }
@@ -81,14 +89,29 @@ pub(super) fn metrics(
         .filter(|m| wanted.is_none_or(|w| w == *m))
         .collect();
     let used = |source: &str| metrics.iter().any(|m| m.uses(source));
+    let sources: BTreeSet<Metric> = metrics.iter().map(|m| m.in_snapshots()).collect();
+    let sources: Vec<Metric> = sources.into_iter().collect();
     let mut found: BTreeMap<Metric, Vec<Values>> = BTreeMap::new();
     walk(ctx, &store, &list, &mut notes, used, |parts| {
         let each = |metric: &Metric| parts.iter().map(|p| part_values(*metric, p)).collect();
-        let values: Vec<Vec<Values>> = parallel::map(&metrics, each);
-        for (metric, values) in metrics.iter().zip(values) {
+        let values: Vec<Vec<Values>> = parallel::map(&sources, each);
+        for (metric, values) in sources.iter().zip(values) {
             found.entry(*metric).or_default().extend(values);
         }
     })?;
+    let mut found: BTreeMap<Metric, Values> = found
+        .into_iter()
+        .map(|(m, parts)| (m, join(parts)))
+        .collect();
+    if metrics.iter().any(|m| m.is_roaming()) {
+        let logs = parsed_logs(ctx, &store, &list, from, &mut notes)?;
+        let moving = ctx.inventory()?.moving_clients;
+        let present = found.remove(&Metric::ClientSignal).unwrap_or_default();
+        for metric in metrics.iter().filter(|m| m.is_roaming()) {
+            found.insert(*metric, roaming(*metric, &present, &logs, &moving));
+        }
+        found.insert(Metric::ClientSignal, present);
+    }
     let shown = |subject: &str| {
         device.is_none_or(|name| {
             subject
@@ -98,7 +121,7 @@ pub(super) fn metrics(
     };
     let mut rows = Vec::new();
     for metric in metrics.iter().copied() {
-        for (subject, mut points) in join(found.remove(&metric).unwrap_or_default()) {
+        for (subject, mut points) in found.remove(&metric).unwrap_or_default() {
             points.retain(|p| p.at_ms > from);
             // `None` when no value is left.
             let (Some(found), Some(last)) = (Baseline::of(&points), points.last()) else {
@@ -112,6 +135,7 @@ pub(super) fn metrics(
                     p10: found.p10,
                     median: found.median,
                     p90: found.p90,
+                    mean: found.mean,
                     unit: metric.unit(),
                     last: utc(last.at_ms),
                 });
@@ -125,7 +149,7 @@ pub(super) fn metrics(
         json(out, &serde_json::json!({"rows": rows, "notes": notes}))?;
     } else {
         let header = [
-            "METRIC", "SUBJECT", "VALUES", "P10", "MEDIAN", "P90", "UNIT", "LAST",
+            "METRIC", "SUBJECT", "VALUES", "P10", "MEDIAN", "P90", "MEAN", "UNIT", "LAST",
         ];
         let mut lines = vec![header.map(str::to_string).to_vec()];
         lines.extend(rows.iter().map(|r| {
@@ -136,6 +160,7 @@ pub(super) fn metrics(
                 format!("{:.1}", r.p10),
                 format!("{:.1}", r.median),
                 format!("{:.1}", r.p90),
+                r.mean.map_or("-".to_string(), |mean| format!("{mean:.1}")),
                 r.unit.to_string(),
                 r.last.clone(),
             ]
@@ -159,7 +184,7 @@ pub(super) struct Predict {
     /// A subject that `wrtscope metrics` shows
     #[arg(long)]
     subject: String,
-    /// min, p10, median, p90 or max
+    /// min, p10, median, p90, max or mean
     #[arg(long, default_value = "median", value_parser = stat_of)]
     stat: Stat,
     /// The statistic must be above this
@@ -247,6 +272,10 @@ fn print_prediction(out: &mut String, entry: &Entry) -> Result<()> {
     if p.claims.is_empty() {
         writeln!(out, "changes: none")?;
     }
+    if !p.moving.is_empty() {
+        let count = p.moving.len();
+        writeln!(out, "moving clients that do not count: {count}")?;
+    }
     for claim in &p.claims {
         let text = format!("{}:{}", claim.device, claim.address);
         writeln!(out, "changes: {}", sanitize(&text))?;
@@ -256,10 +285,12 @@ fn print_prediction(out: &mut String, entry: &Entry) -> Result<()> {
     if let Some(b) = &p.baseline {
         writeln!(
             out,
-            "baseline: p10 {:.1}, median {:.1}, p90 {:.1} {} of {} values",
+            "baseline: p10 {:.1}, median {:.1}, p90 {:.1}{} {} of {} values",
             b.p10,
             b.median,
             b.p90,
+            b.mean
+                .map_or(String::new(), |mean| format!(", mean {mean:.1}")),
             p.metric.unit(),
             b.samples
         )?;
@@ -291,6 +322,11 @@ pub(super) fn predict(ctx: &Ctx, out: &mut String, args: &Predict) -> Result<u8>
         above: args.above,
         below: args.below,
         min_samples: args.min_samples,
+        moving: if metric == Metric::DeviceShortVisits {
+            ctx.inventory()?.moving_clients
+        } else {
+            BTreeSet::new()
+        },
         claims: args
             .change
             .iter()
@@ -318,11 +354,16 @@ pub(super) fn predict(ctx: &Ctx, out: &mut String, args: &Predict) -> Result<u8>
         &mut notes,
         |s| metric.uses(s),
         |parts| {
+            let metric = metric.in_snapshots();
             found.extend(parts.iter().map(|part| part_values(metric, part)));
         },
     )?;
     let mut found = join(found);
     let from = newest.taken_ms.saturating_sub(BASELINE_MS);
+    if metric.is_roaming() {
+        let logs = parsed_logs(ctx, &store, &list, from, &mut notes)?;
+        found = roaming(metric, &found, &logs, &prediction.moving);
+    }
     let points = found.remove(&args.subject).unwrap_or_default();
     let week: Vec<Point> = points.iter().copied().filter(|p| p.at_ms > from).collect();
     let Some(baseline) = Baseline::of(&week) else {
@@ -550,8 +591,17 @@ pub(super) fn grade(ctx: &Ctx, out: &mut String, id: Option<&str>, as_json: bool
             }
             (held.indices, held.snapshots) = kept.into_iter().unzip();
             let found = computed
-                .entry((p.metric, start, end))
-                .or_insert_with(|| values(p.metric, &tracks(&held.snapshots)));
+                .entry((p.metric.in_snapshots(), start, end))
+                .or_insert_with(|| values(p.metric.in_snapshots(), &tracks(&held.snapshots)));
+            let roams;
+            let found = if p.metric.is_roaming() {
+                let list = list.get(..end).unwrap_or_default();
+                let logs = parsed_logs(ctx, &store, list, from, &mut notes)?;
+                roams = roaming(p.metric, found, &logs, &p.moving);
+                &roams
+            } else {
+                found
+            };
             let mut grade = ledger::grade(&entry, found, now);
             grade.claims = ledger::claims(p, &held.snapshots);
             // A result from a part of the time could be wrong.
@@ -648,6 +698,7 @@ mod tests {
             claims: Vec::new(),
             control_of: None,
             baseline: None,
+            moving: BTreeSet::new(),
         }
         .entry()
         .unwrap();

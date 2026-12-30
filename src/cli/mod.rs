@@ -27,7 +27,7 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
 use wrtscope::check::{self, Finding, Indeterminate, Report, Severity};
-use wrtscope::events::{self as log_events, DeviceLog};
+use wrtscope::events::{self as log_events, DeviceLog, ParsedLog};
 use wrtscope::inventory::{Inventory, xdg_dir};
 use wrtscope::ledger::Entry;
 use wrtscope::parallel;
@@ -35,7 +35,7 @@ use wrtscope::record::Snapshot;
 use wrtscope::series::Rules;
 use wrtscope::store::{SnapshotRef, Store, StoreError};
 use wrtscope::terminal::sanitize;
-use wrtscope::thresholds::{Changed, Thresholds};
+use wrtscope::thresholds::Changed;
 use wrtscope::types::Mac;
 
 use policy::{Hidden, Policy};
@@ -374,6 +374,35 @@ fn logs(store: &Store, snapshot: &Snapshot, from_ms: u64) -> Result<Vec<DeviceLo
     logs.into_iter().flatten().collect()
 }
 
+/// The parsed logs of all devices from the UTC day of `from_ms`. `notes` gets the devices without
+/// a log: a roam to one of them is not seen.
+fn parsed_logs(
+    ctx: &Ctx,
+    store: &Store,
+    list: &[SnapshotRef],
+    from_ms: u64,
+    notes: &mut Vec<String>,
+) -> Result<Vec<ParsedLog>> {
+    let known: Vec<_> = identities(ctx, store, list, std::iter::empty())?
+        .into_iter()
+        .collect();
+    let read = parallel::map(&known, |(name, id)| {
+        let log = id.as_ref().map(|id| log_of(store, name, id, from_ms));
+        Ok(log.transpose()?.flatten().map(|log| log.parsed(from_ms)))
+    });
+    let mut logs = Vec::new();
+    for ((name, _), log) in known.iter().zip(read) {
+        match log {
+            Ok(Some(log)) => logs.push(log),
+            Ok(None) => notes.push(format!(
+                "{name}: no log is recorded, so a roam to it is not seen"
+            )),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(logs)
+}
+
 /// The MAC of each of `names` and of each device in the newest snapshot. A log is stored under
 /// the MAC. An unreachable device has none, so older snapshots are read too.
 fn identities(
@@ -487,6 +516,9 @@ struct CheckOutput<'a> {
     quiet: Vec<Hidden<'a>>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     limits: &'a [Changed],
+    /// How many clients the config lists as moving.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moving_clients: Option<usize>,
 }
 
 /// The report of some snapshots, and what a comparison needs to know about them.
@@ -505,7 +537,7 @@ fn assess(
     store: Option<&Store>,
     list: &[SnapshotRef],
     until: Option<u64>,
-    limits: &Thresholds,
+    inventory: &Inventory,
 ) -> Result<Assessment> {
     let mut snapshots = Vec::new();
     let mut runs = Vec::new();
@@ -536,7 +568,13 @@ fn assess(
             }
         }
     }
-    let mut report = check::run_with(&snapshots, &runs, &device_logs, limits);
+    let mut report = check::run_with(
+        &snapshots,
+        &runs,
+        &device_logs,
+        &inventory.thresholds,
+        &inventory.moving_clients,
+    );
     // A snapshot that was left out must be visible in the result.
     report
         .indeterminate
@@ -564,7 +602,7 @@ fn check_command(ctx: &Ctx, out: &mut String, all: bool, as_json: bool) -> Resul
     let store = Store::open(&inventory.data_dir, &inventory.site)?;
     let list = store.as_ref().map(Store::list).transpose()?;
     let list = list.unwrap_or_default();
-    let found = assess(ctx, store.as_ref(), &list, None, &inventory.thresholds)?;
+    let found = assess(ctx, store.as_ref(), &list, None, &inventory)?;
     let (report, policy) = (&found.report, Policy::new(&inventory, found.newest_ms));
     let shown = report.findings.iter().filter(|f| !policy.is_quiet(f));
     if as_json {
@@ -573,6 +611,7 @@ fn check_command(ctx: &Ctx, out: &mut String, all: bool, as_json: bool) -> Resul
             indeterminate: &report.indeterminate,
             quiet: policy.hidden(&report.findings),
             limits: &policy.limits,
+            moving_clients: policy.moving_clients,
         };
         json(out, &output)?;
     } else {

@@ -2,14 +2,14 @@
 
 #[cfg(test)]
 mod t {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use serde_json::{Map, Value, json};
     use wrtscope::check::{EVENT_WINDOW_MS, Finding, Report, Severity, run, run_with};
     use wrtscope::events::{DeviceLog, LogRead, advance};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
     use wrtscope::thresholds::Thresholds;
-    use wrtscope::types::utc;
+    use wrtscope::types::{Mac, utc};
 
     const DFS: &str = "governance.dfs_radar_recurring";
     const PING_PONG: &str = "roaming.client_ping_pong";
@@ -1321,7 +1321,7 @@ mod t {
         value: f64,
     ) -> Vec<Finding> {
         let limits = Thresholds::new(&BTreeMap::from([(key.to_string(), value)])).unwrap();
-        let mut findings = run_with(site, &[], logs, &limits).findings;
+        let mut findings = run_with(site, &[], logs, &limits, &Default::default()).findings;
         findings.retain(|f| f.rule() == rule);
         findings
     }
@@ -1341,5 +1341,69 @@ mod t {
             "{five:?}"
         );
         assert!(found(6.0).is_empty());
+    }
+
+    /// A read each quarter of an hour, where the phone has the signal of `levels` in turn.
+    fn with_signals(levels: &[i64], logs: &[DeviceLog], moving: &[&str]) -> Report {
+        let site: Vec<Snapshot> = (0..12u64)
+            .map(|n| {
+                let mut one = ap("ap-one", 2437, 20);
+                let at = usize::try_from(n).unwrap() % levels.len();
+                one.responses.insert(
+                    "iwinfo.assoclist:w0".to_string(),
+                    json!({"results": [{"mac": PHONE, "signal": levels[at]}]}),
+                );
+                one.records
+                    .push(record("iwinfo.assoclist:w0", FetchOutcome::Ok));
+                snapshot(NOW - (11 - n) * QUARTER, vec![one, ap("ap-two", 2462, 20)])
+            })
+            .collect();
+        let moving: BTreeSet<Mac> = moving.iter().map(|m| Mac::parse(m).unwrap()).collect();
+        run_with(&site, &[], logs, &Thresholds::default(), &moving)
+    }
+
+    #[test]
+    fn a_client_that_moves_is_expected_to_roam() {
+        // Visits of 10 minutes, and visits of one minute.
+        let (long, short) = (turns(&every(6, 10 * MIN)), turns(&every(6, MIN)));
+        let still = [-60, -62];
+        let walking = [-45, -75];
+        let hint = "changed by 30 dB (p10 to p90), so it probably moves";
+
+        // Not listed, and it stays in its place.
+        for (logs, count) in [(&long, "at most 0"), (&short, "at most 4")] {
+            let report = with_signals(&still, logs, &[]);
+            let text = fires(&report, PING_PONG, Severity::Warn, &[count]);
+            assert!(!text.contains("probably moves"), "{text}");
+        }
+        // Its signal shows that it moves. That explains only the long visits.
+        let report = with_signals(&walking, &long, &[]);
+        fires(
+            &report,
+            PING_PONG,
+            Severity::Info,
+            &[hint, "moving_clients"],
+        );
+        let report = with_signals(&walking, &short, &[]);
+        fires(&report, PING_PONG, Severity::Warn, &[hint, "at most 4"]);
+
+        // Listed.
+        for levels in [still, walking] {
+            quiet(&with_signals(&levels, &long, &[PHONE]), PING_PONG);
+            let report = with_signals(&levels, &short, &[PHONE]);
+            let text = fires(
+                &report,
+                PING_PONG,
+                Severity::Info,
+                &[
+                    "moving_clients in the config has this client",
+                    "4 reversals",
+                ],
+            );
+            assert!(!text.contains("probably"), "{text}");
+        }
+        // Another client in the list changes nothing.
+        let report = with_signals(&still, &long, &["02:00:00:00:00:77"]);
+        fires(&report, PING_PONG, Severity::Warn, &["4 reversals"]);
     }
 }

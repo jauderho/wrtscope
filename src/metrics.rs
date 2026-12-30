@@ -1,18 +1,21 @@
 //! Numbers that a prediction can be about: one value for each interval or read of a subject.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::events::{Event, ParsedLog, roams};
 use crate::registry::{NetPort, ProcFile, Source};
 use crate::series::{
     ClientDelta, Interval, Part, Shot, Sum, Track, airtime, client_counts, client_deltas,
     client_points, cpu_percent, percent, temperatures,
 };
+use crate::types::Mac;
 
 /// Fewer packets give no index for one client, or for one radio.
 const CLIENT_PACKETS: u64 = 50;
 const RADIO_PACKETS: u64 = 100;
+const HOUR_MS: u64 = 3_600_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Metric {
@@ -30,6 +33,15 @@ pub enum Metric {
     ClientRetry,
     #[serde(rename = "client.signal")]
     ClientSignal,
+    /// How often it went to another device. Normal for a client that moves.
+    #[serde(rename = "client.roams")]
+    ClientRoams,
+    /// How often it went to another device and was back within `SHORT_VISIT_MS`.
+    #[serde(rename = "client.short_visits")]
+    ClientShortVisits,
+    /// The same by the device that was visited, without the clients that the owner lists as moving.
+    #[serde(rename = "device.short_visits")]
+    DeviceShortVisits,
     #[serde(rename = "device.cpu")]
     Cpu,
     #[serde(rename = "device.temperature")]
@@ -37,7 +49,7 @@ pub enum Metric {
 }
 
 impl Metric {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::AirtimeBusy,
         Self::AirtimeTx,
         Self::AirtimeNotSelf,
@@ -45,6 +57,9 @@ impl Metric {
         Self::RadioClients,
         Self::ClientRetry,
         Self::ClientSignal,
+        Self::ClientRoams,
+        Self::ClientShortVisits,
+        Self::DeviceShortVisits,
         Self::Cpu,
         Self::Temperature,
     ];
@@ -59,6 +74,9 @@ impl Metric {
             Self::RadioClients => "radio.clients",
             Self::ClientRetry => "client.retry_index",
             Self::ClientSignal => "client.signal",
+            Self::ClientRoams => "client.roams",
+            Self::ClientShortVisits => "client.short_visits",
+            Self::DeviceShortVisits => "device.short_visits",
             Self::Cpu => "device.cpu",
             Self::Temperature => "device.temperature",
         }
@@ -69,8 +87,29 @@ impl Metric {
         match self {
             Self::RadioClients => "clients",
             Self::ClientSignal => "dBm",
+            _ if self.is_roaming() => "per hour",
             Self::Temperature => "degrees C",
             _ => "%",
+        }
+    }
+
+    /// `roaming` gives its values, from the logs.
+    #[must_use]
+    pub fn is_roaming(self) -> bool {
+        matches!(
+            self,
+            Self::ClientRoams | Self::ClientShortVisits | Self::DeviceShortVisits
+        )
+    }
+
+    /// The metric that the snapshots give: this one, or for roaming, the one that shows when each
+    /// client was there.
+    #[must_use]
+    pub fn in_snapshots(self) -> Self {
+        if self.is_roaming() {
+            Self::ClientSignal
+        } else {
+            self
         }
     }
 
@@ -132,6 +171,8 @@ pub(crate) fn of_interval(
             .collect(),
         // Read in one snapshot.
         Metric::RadioClients | Metric::ClientSignal | Metric::Temperature => Vec::new(),
+        // Not in a snapshot.
+        Metric::ClientRoams | Metric::ClientShortVisits | Metric::DeviceShortVisits => Vec::new(),
     }
 }
 
@@ -165,12 +206,18 @@ impl Metric {
         let one_of = |starts: &[&str]| starts.iter().any(|start| source.starts_with(start));
         // The time of the read and the uptime.
         source == "system.info"
-            || match self {
+            || match self.in_snapshots() {
                 Self::Cpu => source == Source::File(ProcFile::Stat).name(),
                 Self::Temperature => {
                     one_of(&["file:/sys/class/hwmon/", "file:/sys/class/thermal/"])
                 }
-                Self::RadioClients | Self::ClientSignal | Self::ClientRetry | Self::RadioRetry => {
+                Self::RadioClients
+                | Self::ClientSignal
+                | Self::ClientRetry
+                | Self::RadioRetry
+                | Self::ClientRoams
+                | Self::ClientShortVisits
+                | Self::DeviceShortVisits => {
                     one_of(RADIO_SOURCES) || one_of(&["iwinfo.assoclist:"])
                 }
                 Self::AirtimeBusy | Self::AirtimeTx | Self::AirtimeNotSelf => {
@@ -246,6 +293,101 @@ pub fn values(metric: Metric, tracks: &[Track]) -> Values {
     }))
 }
 
+/// The values of a roaming metric: one for each UTC hour. `present` has the values of
+/// `ClientSignal`. `moving` are the clients that the owner expects to move.
+///
+/// An hour counts only when no log of an access point has a gap in it, and when the client, or for
+/// a device any client that counts, was there. So a missing log or client never looks like no roam.
+#[must_use]
+pub fn roaming(
+    metric: Metric,
+    present: &Values,
+    logs: &[ParsedLog],
+    moving: &BTreeSet<Mac>,
+) -> Values {
+    let is_ap = |log: &&ParsedLog| {
+        let mut events = log.events.iter();
+        events.any(|e| matches!(e.event, Event::Connected { .. }))
+    };
+    let aps: Vec<&ParsedLog> = logs.iter().filter(is_ap).collect();
+    if !metric.is_roaming() || aps.len() < 2 {
+        return Values::new();
+    }
+    let hour_of = |at_ms: u64| at_ms - at_ms % HOUR_MS;
+    let mut complete: BTreeMap<u64, bool> = BTreeMap::new();
+    let mut is_complete = |hour: u64| {
+        *complete
+            .entry(hour)
+            .or_insert_with(|| aps.iter().all(|log| log.covers(hour, hour + HOUR_MS)))
+    };
+    let by_device = metric == Metric::DeviceShortVisits;
+    // By subject and hour.
+    let mut counts: BTreeMap<&str, BTreeMap<u64, u32>> = BTreeMap::new();
+    let settled = |mac: &str| Mac::parse(mac).is_ok_and(|mac| !moving.contains(&mac));
+    for (mac, points) in present {
+        if by_device && !settled(mac) {
+            continue;
+        }
+        let mut hours: Vec<u64> = points.iter().map(|p| hour_of(p.at_ms)).collect();
+        hours.dedup();
+        hours.retain(|hour| is_complete(*hour));
+        let hours = hours.into_iter().map(|hour| (hour, 0));
+        if by_device {
+            for log in &aps {
+                counts.entry(&log.name).or_default().extend(hours.clone());
+            }
+        } else {
+            counts.insert(mac, hours.collect());
+        }
+    }
+    let found = roams(logs);
+    let names: BTreeMap<&Mac, String> = found.keys().map(|mac| (mac, mac.to_string())).collect();
+    for (mac, client) in &found {
+        if by_device && moving.contains(mac) {
+            continue;
+        }
+        let Some(name) = names.get(mac) else {
+            continue;
+        };
+        let events: Vec<(&str, u64)> = match metric {
+            Metric::ClientRoams => {
+                let all = client.chains.iter().flatten();
+                all.map(|roam| (name.as_str(), roam.at_ms)).collect()
+            }
+            _ => client
+                .short_visits()
+                .filter_map(|(there, back)| {
+                    let visited = logs.get(there.to)?.name.as_str();
+                    let subject = if by_device { visited } else { name.as_str() };
+                    Some((subject, back.at_ms))
+                })
+                .collect(),
+        };
+        for (subject, at_ms) in events {
+            let hour = hour_of(at_ms);
+            // A client can come and go between two snapshots.
+            if is_complete(hour) {
+                *counts.entry(subject).or_default().entry(hour).or_default() += 1;
+            }
+        }
+    }
+    let mut out = Values::new();
+    for (subject, hours) in counts {
+        let points: Vec<Point> = hours
+            .into_iter()
+            .map(|(hour, count)| Point {
+                from_ms: hour,
+                at_ms: hour + HOUR_MS,
+                value: f64::from(count),
+            })
+            .collect();
+        if !points.is_empty() {
+            out.insert(subject.to_string(), points);
+        }
+    }
+    out
+}
+
 /// A statistic of some values. A tail such as `p90` is for a claim about the bad moments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -255,6 +397,8 @@ pub enum Stat {
     Median,
     P90,
     Max,
+    /// For a count that is 0 most of the time, where the others are 0 too.
+    Mean,
 }
 
 impl Stat {
@@ -262,6 +406,10 @@ impl Stat {
     #[must_use]
     pub fn of(self, values: impl IntoIterator<Item = f64>) -> Option<f64> {
         let mut all: Vec<f64> = values.into_iter().filter(|v| v.is_finite()).collect();
+        if self == Self::Mean {
+            let count = u32::try_from(all.len()).ok().filter(|n| *n > 0)?;
+            return Some(all.iter().sum::<f64>() / f64::from(count));
+        }
         all.sort_by(f64::total_cmp);
         // In hundredths of a step between two values, so that no float is used as an index.
         let position = all.len().checked_sub(1)?
@@ -270,7 +418,7 @@ impl Stat {
                 Self::P10 => 10,
                 Self::Median => 50,
                 Self::P90 => 90,
-                Self::Max => 100,
+                Self::Max | Self::Mean => 100,
             };
         let low = *all.get(position / 100)?;
         let Some(high) = all.get(position / 100 + 1) else {
@@ -288,6 +436,7 @@ impl Stat {
             Self::Median => "median",
             Self::P90 => "p90",
             Self::Max => "max",
+            Self::Mean => "mean",
         }
     }
 }

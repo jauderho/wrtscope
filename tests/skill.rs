@@ -560,6 +560,7 @@ mod t {
             above: None,
             below: Some(30.0),
             min_samples: 4,
+            moving: Default::default(),
             claims: vec![Claim {
                 device: "ap-one".to_string(),
                 id: Some(Mac::parse(ONE).expect("mac")),

@@ -448,14 +448,18 @@ $ wrtscope explain ping_pong
 
 - Looks at: connects and disconnects in the logs of two or more APs. A reversal is a roam
   A to B and back. Order is known only to 2 s.
-- Info: 4 or more reversals in one hour, and a log has a gap in that time.
-- Warn: the same, and the logs of all APs are complete in that time.
+- Info: 4 or more reversals in one hour, and a log has a gap in that time. Or the client moves:
+  `moving_clients` in the config lists it, and then only visits of 60 s or less count. Or its
+  signal on one radio changes by 15 dB or more, and fewer than 4 of the visits were that short.
+- Warn: 4 or more reversals in one hour, the logs of all APs are complete in that time, and movement
+  does not explain it.
 - INDET: no finding and a log is complete for less than 90% of the last 24 hours, or
   connections that cannot be put in order could make 4.
 - Causes: weak edge between cells, too much overlap, a steering daemon that kicks. The finding
   says when no daemon moves clients on both APs now. An earlier config is not checked.
 - Next: `wrtscope events --since 1d`, `wrtscope series clients`, `wrtscope inspect radios`.
-- A person can: change power or steering thresholds, one change at a time.
+- A person can: change power or steering thresholds, one change at a time. List a client that is
+  expected to move in `moving_clients`. Ask the owner, and do not guess from the signal.
 - Wrong if: complete logs show fewer than 4 reversals in each hour.
 ```
 
@@ -562,14 +566,15 @@ and the time of the newest value. `--since` is 7 days by default. See
 
 ```console
 $ wrtscope metrics --device ap-one
-METRIC              SUBJECT                                                     VALUES  P10   MEDIAN  P90   UNIT       LAST
-airtime.busy        ap-one/radio0                                               12      50.0  50.0    50.0  %          2026-01-01T03:00:00Z
-airtime.tx          ap-one/radio0                                               12      5.0   5.0     5.0   %          2026-01-01T03:00:00Z
-airtime.not_self    ap-one/radio0                                               12      44.0  44.0    44.0  %          2026-01-01T03:00:00Z
-radio.retry_index   ap-one/radio0                                               12      5.7   5.7     5.7   %          2026-01-01T03:00:00Z
-radio.clients       ap-one/radio0                                               13      1.0   1.0     1.0   clients    2026-01-01T03:00:00Z
-device.cpu          ap-one                                                      12      10.0  10.0    10.0  %          2026-01-01T03:00:00Z
-device.temperature  ap-one//sys/class/thermal/thermal_zone0/temp (cpu-thermal)  13      52.0  52.0    52.0  degrees C  2026-01-01T03:00:00Z
+METRIC               SUBJECT                                                     VALUES  P10   MEDIAN  P90   MEAN  UNIT       LAST
+airtime.busy         ap-one/radio0                                               12      50.0  50.0    50.0  50.0  %          2026-01-01T03:00:00Z
+airtime.tx           ap-one/radio0                                               12      5.0   5.0     5.0   5.0   %          2026-01-01T03:00:00Z
+airtime.not_self     ap-one/radio0                                               12      44.0  44.0    44.0  44.0  %          2026-01-01T03:00:00Z
+radio.retry_index    ap-one/radio0                                               12      5.7   5.7     5.7   5.7   %          2026-01-01T03:00:00Z
+radio.clients        ap-one/radio0                                               13      1.0   1.0     1.0   1.0   clients    2026-01-01T03:00:00Z
+device.short_visits  ap-one                                                      3       0.0   0.0     0.0   0.0   per hour   2026-01-01T03:00:00Z
+device.cpu           ap-one                                                      12      10.0  10.0    10.0  10.0  %          2026-01-01T03:00:00Z
+device.temperature   ap-one//sys/class/thermal/thermal_zone0/temp (cpu-thermal)  13      52.0  52.0    52.0  52.0  degrees C  2026-01-01T03:00:00Z
 ```
 
 ## predict

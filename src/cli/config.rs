@@ -63,6 +63,7 @@ const STARTER: &str = r#"# wrtscope config. Passwords do not go here: set WRTSCO
 site = "home"
 # data_dir = "/path"        # default: $XDG_DATA_HOME/wrtscope or ~/.local/share/wrtscope
 # timeout_s = 10            # 1 to 120
+# moving_clients = ["02:00:00:00:00:05"] # clients that move, such as a phone or a watch: that they roam is no problem
 
 # A router can ping one address at each collect, to measure latency and loss. Add to its block
 # ping = "192.0.2.1"        and install the ACL from `wrtscope config acl --ping <that address>`.
@@ -74,7 +75,7 @@ site = "home"
 # role = "ap"               # router | ap | switch
 # username = "wrtscope"
 # uplink_port = "wan"
-# tls_pin = "sha256:<64 hex digits>"   # for a self-signed certificate
+# tls_pin = "sha256:<64 hex digits>"   # for a self-signed certificate.
 # tls_insecure = false      # no certificate check
 # allow_http = false
 # changes = "ask"           # never (default) | ask: `apply` can change it after your approval

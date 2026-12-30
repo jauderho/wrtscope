@@ -1,6 +1,6 @@
 //! The config file: which devices exist and how to reach them.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use crate::quiet::Quiet;
 use crate::registry::Target;
 use crate::thresholds::Thresholds;
 use crate::transport::{DeviceAccess, TlsPolicy, parse_base_url};
-use crate::types::Site;
+use crate::types::{Mac, Site};
 
 const PASSWORD_VAR: &str = "WRTSCOPE_PASSWORD";
 const DEFAULT_USERNAME: &str = "wrtscope";
@@ -73,6 +73,8 @@ pub struct Inventory {
     /// The limits of the rules of `check`. `propose` does not use them.
     pub thresholds: Thresholds,
     pub quiet: Vec<Quiet>,
+    /// Clients that move, such as a phone or a watch. That they roam is not a problem.
+    pub moving_clients: BTreeSet<Mac>,
     pub devices: Vec<Device>,
 }
 
@@ -101,6 +103,8 @@ struct RawInventory {
     site: String,
     data_dir: Option<PathBuf>,
     timeout_s: Option<u64>,
+    #[serde(default)]
+    moving_clients: Vec<String>,
     #[serde(default)]
     improve: RawImprove,
     #[serde(default)]
@@ -215,6 +219,11 @@ fn parse(text: &str) -> Result<Inventory, String> {
     if !(1..=MAX_TIMEOUT_S).contains(&timeout_s) {
         return Err(format!("timeout_s must be 1 to {MAX_TIMEOUT_S}"));
     }
+    let mut moving_clients = BTreeSet::new();
+    for (index, text) in raw.moving_clients.iter().enumerate() {
+        let mac = Mac::parse(text).map_err(|_| format!("moving_clients {}: no MAC", index + 1))?;
+        moving_clients.insert(mac);
+    }
     let airtime_limit = raw.improve.airtime_not_self_pct;
     if airtime_limit.is_some_and(|p| !(1.0..=100.0).contains(&p)) {
         return Err("airtime_not_self_pct must be 1 to 100".to_string());
@@ -277,6 +286,7 @@ fn parse(text: &str) -> Result<Inventory, String> {
         busy_limit,
         thresholds,
         quiet,
+        moving_clients,
         devices,
     })
 }

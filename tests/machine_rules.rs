@@ -893,7 +893,7 @@ mod t {
     /// Findings of `rule` with one limit from the config.
     fn with_limit(site: &[Snapshot], rule: &str, key: &str, value: f64) -> Vec<Finding> {
         let limits = Thresholds::new(&BTreeMap::from([(key.to_string(), value)])).unwrap();
-        let mut findings = run_with(site, &[], &[], &limits).findings;
+        let mut findings = run_with(site, &[], &[], &limits, &Default::default()).findings;
         findings.retain(|f| f.rule() == rule);
         findings
     }

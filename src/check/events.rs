@@ -3,19 +3,20 @@
 //! A log with gaps can hide an event. So a rule that finds nothing says so only when the
 //! log is almost complete.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
 use super::{Node, Report, Severity, ap_count, governance, window};
-use crate::events::{DeviceLog, Event, ParsedLog, Placed, Roam, Roams, roams};
+use crate::events::{DeviceLog, Event, ParsedLog, Placed, Roam, Roams, SHORT_VISIT_MS, roams};
 use crate::metrics::Stat;
 use crate::parallel;
 use crate::ping::{self, Ping};
 use crate::radio::{self, Band, Missing, Radio, reply};
 use crate::record::{DeviceSnapshot, FetchOutcome, Snapshot};
 use crate::registry::{Source, Target};
-use crate::series::{Track, percent};
+use crate::series::{Track, client_points, percent};
 use crate::types::{Mac, utc};
 
 pub(super) const DFS: &str = "governance.dfs_radar_recurring";
@@ -30,6 +31,10 @@ const RADAR_WARN: usize = 3;
 const DFS_SPANS: [(u64, u64); 2] = [(5250, 5350), (5470, 5725)];
 const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 24 * HOUR_MS;
+/// The signal of a client that stays in its place changes by less than this between p10 and p90.
+/// Assumed: 1 to 4 dB for such clients, and 12 to 43 dB for those that moved.
+const MOVES_DB: f64 = 15.0;
+const SIGNAL_READS: usize = 12;
 /// Lines of one link loss are closer together than this.
 const SAME_LOSS_MS: u64 = 60_000;
 /// Uptime is in whole seconds, and the calls of a snapshot take some time.
@@ -222,16 +227,11 @@ fn pair(roam: &Roam) -> (usize, usize) {
 
 fn reversals(client: &Roams) -> BTreeMap<(usize, usize), Vec<Reversal>> {
     let mut out: BTreeMap<_, Vec<Reversal>> = BTreeMap::new();
-    for chain in &client.chains {
-        for (a, b) in chain.iter().zip(chain.iter().skip(1)) {
-            // A chain has no break, so `b` starts where `a` ends.
-            if a.from == b.to {
-                out.entry(pair(a)).or_default().push(Reversal {
-                    first_ms: a.at_ms,
-                    last_ms: b.at_ms,
-                });
-            }
-        }
+    for (there, back) in client.returns() {
+        out.entry(pair(there)).or_default().push(Reversal {
+            first_ms: there.at_ms,
+            last_ms: back.at_ms,
+        });
     }
     for list in out.values_mut() {
         list.sort_by_key(|r| r.first_ms);
@@ -253,7 +253,51 @@ fn peak(list: &[Reversal]) -> Option<(usize, u64, u64)> {
     best
 }
 
-fn ping_pong(report: &mut Report, nodes: &[Node], logs: &[ParsedLog], now: u64, limit: f64) {
+/// The clients whose signal on one radio changed much, with that radio and the change in dB.
+fn movers(tracks: &[Track]) -> BTreeMap<Mac, (String, f64)> {
+    let mut signals: BTreeMap<(Mac, String), Vec<f64>> = BTreeMap::new();
+    for track in tracks {
+        for point in track.shots.iter().flat_map(client_points) {
+            let signal = point.signal_dbm.and_then(|s| i32::try_from(s).ok());
+            if let Some(signal) = signal {
+                let radio = format!("{} {}", track.name, point.radio);
+                let list = signals.entry((point.mac, radio)).or_default();
+                list.push(f64::from(signal));
+            }
+        }
+    }
+    let mut out: BTreeMap<Mac, (String, f64)> = BTreeMap::new();
+    for ((mac, radio), list) in signals {
+        let stat = |stat: Stat| stat.of(list.iter().copied());
+        let (Some(low), Some(high)) = (stat(Stat::P10), stat(Stat::P90)) else {
+            continue;
+        };
+        let change = high - low;
+        let more = out.get(&mac).is_none_or(|(_, most)| change > *most);
+        if list.len() >= SIGNAL_READS && change >= MOVES_DB && more {
+            out.insert(mac, (radio, change));
+        }
+    }
+    out
+}
+
+/// What is known about the clients that move.
+struct Moving<'a> {
+    /// By the owner.
+    listed: &'a BTreeSet<Mac>,
+    tracks: &'a [Track<'a>],
+    /// By their signal. Only a finding needs it.
+    seen: OnceCell<BTreeMap<Mac, (String, f64)>>,
+}
+
+fn ping_pong(
+    report: &mut Report,
+    nodes: &[Node],
+    logs: &[ParsedLog],
+    now: u64,
+    limit: f64,
+    moving: &Moving,
+) {
     let aps: Vec<&Node> = nodes
         .iter()
         .filter(|n| n.radios.is_err() || ap_count(std::slice::from_ref(*n)) > 0)
@@ -269,7 +313,15 @@ fn ping_pong(report: &mut Report, nodes: &[Node], logs: &[ParsedLog], now: u64, 
     let mut named: BTreeSet<&str> = BTreeSet::new();
     if logs.len() >= 2 {
         for (mac, client) in roams(logs) {
-            ping_pong_of(report, (&mac, &client), nodes, logs, limit, &mut named);
+            ping_pong_of(
+                report,
+                (&mac, &client),
+                nodes,
+                logs,
+                limit,
+                moving,
+                &mut named,
+            );
         }
     }
     for node in aps {
@@ -289,10 +341,18 @@ fn ping_pong_of<'a>(
     nodes: &[Node],
     logs: &'a [ParsedLog],
     limit: f64,
+    moving: &Moving,
     named: &mut BTreeSet<&'a str>,
 ) {
     let (mut most, mut found) = (0, false);
-    for (devices, list) in reversals(client) {
+    let listed = moving.listed.contains(mac);
+    for (devices, mut list) in reversals(client) {
+        let mut short = list.clone();
+        short.retain(|r| r.last_ms.saturating_sub(r.first_ms) <= SHORT_VISIT_MS);
+        let short_peak = peak(&short).map_or(0, |(count, ..)| count);
+        if listed {
+            list = short;
+        }
         let Some((count, first, last)) = peak(&list) else {
             continue;
         };
@@ -321,6 +381,28 @@ fn ping_pong_of<'a>(
                 between().count()
             ),
         ];
+        let visit = SHORT_VISIT_MS / 1000;
+        // A walk through the building explains a return, but not many in a very short time.
+        let mut walks = listed;
+        if listed {
+            evidence.push(format!(
+                "moving_clients in the config has this client, so only visits of {visit} s or less \
+                 count, and this is a note"
+            ));
+        } else {
+            evidence.push(format!(
+                "at most {short_peak} reversals in one hour were visits of {visit} s or less, \
+                 which a moving client does not explain"
+            ));
+            let seen = moving.seen.get_or_init(|| movers(moving.tracks));
+            if let Some((radio, change)) = seen.get(mac) {
+                walks = number(short_peak) < limit;
+                evidence.push(format!(
+                    "its signal at {radio} changed by {change:.0} dB (p10 to p90), so it probably \
+                     moves: if that is expected, add it to moving_clients in the config"
+                ));
+            }
+        }
         let quiet = |log: &ParsedLog| {
             let node = nodes.iter().find(|n| n.name() == log.name);
             node.is_some_and(|n| governance::no_steering(n.device))
@@ -353,7 +435,11 @@ fn ping_pong_of<'a>(
         }
         report.find(
             PING_PONG,
-            if gap { Severity::Info } else { Severity::Warn },
+            if gap || walks {
+                Severity::Info
+            } else {
+                Severity::Warn
+            },
             format!(
                 "{mac}: the client goes back and forth between {} and {}",
                 a.name, b.name
@@ -919,6 +1005,7 @@ pub(super) fn run(
     tracks: &[Track],
     logs: &[ParsedLog],
     ping_pong_limit: f64,
+    moving: &BTreeSet<Mac>,
 ) {
     let newest = snapshots.last();
     let now = newest.map_or(0, |s| s.taken_ms);
@@ -943,7 +1030,12 @@ pub(super) fn run(
     for node in &nodes {
         dfs_radar(report, node, logs, now);
     }
-    ping_pong(report, &nodes, logs, now, ping_pong_limit);
+    let moving = Moving {
+        listed: moving,
+        tracks,
+        seen: OnceCell::new(),
+    };
+    ping_pong(report, &nodes, logs, now, ping_pong_limit, &moving);
     let mut routers = devices.iter().filter(|d| d.role == "router").peekable();
     if routers.peek().is_none() {
         report.unknown(

@@ -253,7 +253,7 @@ mod t {
         assert_eq!(
             words[0],
             [
-                "METRIC", "SUBJECT", "VALUES", "P10", "MEDIAN", "P90", "UNIT", "LAST"
+                "METRIC", "SUBJECT", "VALUES", "P10", "MEDIAN", "P90", "MEAN", "UNIT", "LAST"
             ]
         );
         let last = utc(base);
@@ -262,6 +262,7 @@ mod t {
                 "airtime.busy",
                 RADIO,
                 "8",
+                "50.0",
                 "50.0",
                 "50.0",
                 "50.0",
@@ -344,7 +345,7 @@ mod t {
                 vec!["--below", "20", "--metric", "noise"],
                 "airtime.not_self",
             ),
-            (vec!["--below", "20", "--stat", "mean"], "p90"),
+            (vec!["--below", "20", "--stat", "mode"], "p90"),
             (
                 vec!["--below", "20", "--subject", "ap-one/radio9"],
                 "subjects with values: ap-one/radio0;",
@@ -422,7 +423,7 @@ mod t {
             "changes: ap-one:wireless.radio0.txpower",
             &format!("changes: {wifi}"),
             "control of: none",
-            "baseline: p10 50.0, median 50.0, p90 50.0 % of 8 values",
+            "baseline: p10 50.0, median 50.0, p90 50.0, mean 50.0 % of 8 values",
             "dry run: nothing was recorded",
         ] {
             assert!(run.out.lines().any(|l| l == line), "{line}: {}", run.out);
@@ -618,6 +619,7 @@ mod t {
             above: None,
             below: Some(20.0),
             min_samples: 8,
+            moving: Default::default(),
             claims: vec![Claim {
                 device: "ap-one".to_string(),
                 id: Some(Mac::parse(ID).expect("mac")),
@@ -1048,5 +1050,143 @@ mod t {
         assert_eq!(run.code, 2, "{}", run.out);
         assert!(run.err.contains("ledger cannot be read"), "{}", run.err);
         assert_eq!(home.files(), before);
+    }
+
+    /// Two access points for 8 hours. A phone is on ap-one and visits ap-two for 30 s in each
+    /// hour, and a second client stays.
+    fn roaming() -> (Home, u64) {
+        let home = Home::new();
+        let base = now() - MIN;
+        let state = State {
+            channel: "36",
+            htmode: "HT20",
+            busy_ms: 0,
+        };
+        for k in (0..=32).rev() {
+            let mut one = snapshot(base - k * QUARTER, base - 9 * HOUR, &state);
+            one.devices[0].responses["iwinfo.assoclist:w0"] = json!({"results": [
+                {"mac": PHONE, "signal": -60}, {"mac": "02:00:00:00:00:02", "signal": -50}]});
+            let mut two = one.devices[0].clone();
+            two.name = "ap-two".to_string();
+            two.id = Some(Mac::parse("02:00:00:00:00:bb").expect("mac"));
+            two.responses["iwinfo.assoclist:w0"] = json!({"results": []});
+            one.devices.push(two);
+            home.append(&one);
+        }
+        let first = base - 8 * HOUR;
+        for (name, id, after) in [
+            ("ap-one", ID, [0, 330_000]),
+            ("ap-two", "02:00:00:00:00:bb", [300_000, 0]),
+        ] {
+            let mut log = batch(base);
+            log.device = name.to_string();
+            log.covers_from_ms = first;
+            let hours = (first / HOUR + 1)..(base / HOUR);
+            let times =
+                hours.flat_map(|h| after.iter().filter(|a| **a > 0).map(move |a| h * HOUR + a));
+            let start = (name == "ap-one").then_some(first);
+            log.entries = start
+                .into_iter()
+                .chain(times)
+                .zip(1..)
+                .map(|(at, id)| wrtscope::events::Entry {
+                    id,
+                    time_ms: at,
+                    at_ms: Some(at),
+                    priority: 30,
+                    msg: format!("hostapd: w0: AP-STA-CONNECTED {PHONE} auth_alg=open"),
+                })
+                .collect();
+            home.store()
+                .append_events(&Mac::parse(id).expect("mac"), |_| Some(log))
+                .expect("append");
+        }
+        (home, base)
+    }
+
+    #[test]
+    fn short_visits_are_graded_without_the_moving_clients() {
+        let (home, base) = roaming();
+        let mean = |subject: &str, metric: &str| {
+            let value = home.json(&["metrics", "--metric", metric, "--json"]);
+            let rows = value["rows"].as_array().expect("rows");
+            let row = rows.iter().find(|r| r["subject"] == subject);
+            row.map(|r| r["mean"].as_f64().expect("mean"))
+        };
+        assert_eq!(mean("ap-two", "device.short_visits"), Some(1.0));
+        assert_eq!(mean("ap-one", "device.short_visits"), Some(0.0));
+        assert_eq!(mean(PHONE, "client.short_visits"), Some(1.0));
+        assert_eq!(mean(PHONE, "client.roams"), Some(2.0));
+
+        let mut p = prediction(base);
+        p.recorded_ms = base - 5 * HOUR;
+        p.anchor_ms = p.recorded_ms;
+        p.metric = Metric::DeviceShortVisits;
+        p.subject = "ap-two".to_string();
+        p.stat = Stat::Mean;
+        p.below = Some(0.5);
+        p.min_samples = 2;
+        p.claims.clear();
+        let all = home.predicted(p.clone());
+        p.moving.insert(Mac::parse(PHONE).expect("mac"));
+        let settled = home.predicted(p);
+        let check = || {
+            let out = home.run(&["grade", "--id", &all.id]).out;
+            assert!(
+                out.starts_with("REFUTED") && out.contains("mean 1.0 per hour"),
+                "{out}"
+            );
+            let out = home.run(&["grade", "--id", &settled.id]).out;
+            assert!(
+                out.starts_with("CONFIRMED") && out.contains("mean 0.0 per hour"),
+                "{out}"
+            );
+        };
+        check();
+
+        // The owner lists the phone later: new values change, and graded ones do not.
+        let text = std::fs::read_to_string(home.config()).expect("read");
+        std::fs::write(
+            home.config(),
+            format!("moving_clients = [\"{PHONE}\"]\n{text}"),
+        )
+        .expect("write");
+        check();
+        assert_eq!(mean("ap-two", "device.short_visits"), Some(0.0));
+        assert_eq!(mean(PHONE, "client.short_visits"), Some(1.0));
+        let mut args = predict(&[
+            "--above",
+            "1",
+            "--metric",
+            "device.short_visits",
+            "--subject",
+            "ap-two",
+        ]);
+        args.extend(["--stat", "mean", "--dryrun"]);
+        let out = home.ok(&args);
+        assert!(
+            out.contains("moving clients that do not count: 1\n"),
+            "{out}"
+        );
+        assert!(out.contains("expected: mean above 1 per hour"), "{out}");
+        let out = home.run(&["check"]).out;
+        assert!(
+            out.ends_with("moving clients from the config: 1\n"),
+            "{out}"
+        );
+        assert_eq!(home.json(&["check", "--json"])["moving_clients"], 1);
+
+        std::fs::write(
+            home.config(),
+            format!("moving_clients = [\"{PHONE}\", \"phone\"]\n{text}"),
+        )
+        .expect("write");
+        let run = home.run(&["check"]);
+        assert_eq!(run.code, 2);
+        assert!(
+            run.err.contains("moving_clients 2: no MAC") && !run.err.contains("phone"),
+            "{}",
+            run.err
+        );
     }
 }

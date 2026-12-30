@@ -23,6 +23,9 @@ pub const ORDER_MS: u64 = 2000;
 pub const SAME_WRITE_MS: u64 = 1000;
 /// A client that was gone for longer came back. It did not roam.
 const AWAY_MS: u64 = 60_000;
+/// A client that is back on the first device after this time or less gained nothing there.
+/// Assumed: a person who walks stays longer.
+pub const SHORT_VISIT_MS: u64 = 60_000;
 
 /// One log line. `msg` is kept as the device sent it, with secrets fingerprinted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,6 +656,24 @@ pub struct Roams {
     pub chains: Vec<Vec<Roam>>,
     /// Connections on two devices that were too close together to know which was first.
     pub unordered: usize,
+}
+
+impl Roams {
+    /// Each roam to another device with the roam back.
+    pub fn returns(&self) -> impl Iterator<Item = (&Roam, &Roam)> {
+        // A chain has no break, so the second one starts where the first one ends.
+        let pairs = self
+            .chains
+            .iter()
+            .flat_map(|c| c.iter().zip(c.iter().skip(1)));
+        pairs.filter(|(there, back)| there.from == back.to)
+    }
+
+    /// The returns that were too fast for a client that moves.
+    pub fn short_visits(&self) -> impl Iterator<Item = (&Roam, &Roam)> {
+        self.returns()
+            .filter(|(there, back)| back.at_ms.saturating_sub(there.at_ms) <= SHORT_VISIT_MS)
+    }
 }
 
 /// Roams of each client. A roam is a connection on another device. It is left out when the

@@ -3,7 +3,7 @@
 //! A prediction is written before a change and is never edited. Its id is a hash of its
 //! content, so an edited line is found. Only values from after the prediction can settle it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,6 +38,9 @@ pub struct Baseline {
     pub p10: f64,
     pub median: f64,
     pub p90: f64,
+    /// `None` in a line of an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean: Option<f64>,
 }
 
 impl Baseline {
@@ -49,6 +52,7 @@ impl Baseline {
             p10: stat(Stat::P10)?,
             median: stat(Stat::Median)?,
             p90: stat(Stat::P90)?,
+            mean: stat(Stat::Mean),
         })
     }
 }
@@ -71,6 +75,10 @@ pub struct Prediction {
     /// The statistic must be below this.
     pub below: Option<f64>,
     pub min_samples: usize,
+    /// The clients that did not count, for `device.short_visits`. A later change of the config
+    /// does not change the result.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub moving: BTreeSet<Mac>,
     pub claims: Vec<Claim>,
     /// The prediction that this one is a control for.
     pub control_of: Option<String>,

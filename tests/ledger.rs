@@ -37,6 +37,7 @@ mod t {
             above: None,
             below: Some(20.0),
             min_samples: 4,
+            moving: Default::default(),
             claims: vec![Claim {
                 device: "ap-one".to_string(),
                 id: Some(mac()),
@@ -48,6 +49,7 @@ mod t {
                 p10: 0.1,
                 median: 1.0 / 3.0,
                 p90: 1e-7,
+                mean: None,
             }),
         }
     }
@@ -476,9 +478,13 @@ mod t {
             let load = |r| store.load_only(r, |source| metric.uses(source)).unwrap();
             let thin: Vec<Snapshot> = references.iter().map(load).collect();
             assert!(count(&thin) + 5 < count(&full), "{metric:?}");
-            let found = values(metric, &tracks(&thin));
+            let found = values(metric.in_snapshots(), &tracks(&thin));
             assert!(!found.is_empty(), "{metric:?}");
-            assert_eq!(found, values(metric, &tracks(&full)), "{metric:?}");
+            assert_eq!(
+                found,
+                values(metric.in_snapshots(), &tracks(&full)),
+                "{metric:?}"
+            );
         }
     }
 

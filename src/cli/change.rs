@@ -309,6 +309,7 @@ fn predictions(p: &Proposal, now_ms: u64, anchor_ms: u64) -> Result<Vec<Entry>> 
         above,
         below,
         min_samples: MIN_SAMPLES,
+        moving: Default::default(),
         claims: vec![Claim {
             device: p.device.clone(),
             id: Some(p.mac.clone()),

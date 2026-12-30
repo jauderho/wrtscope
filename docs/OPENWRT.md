@@ -410,7 +410,7 @@ Rule ids stay the same, so uniscope's explainers and habits carry over.
 | # | Rule | Decision | OpenWrt input and changes | Phase |
 |---|---|---|---|---|
 | 24 | `roaming.client_alternate_ap_observed` | Port | Signal per AP across snapshots. With DAWN or `usteer`, several APs hear the client at the same time, which removes the "client simply moved" explanation | 3 |
-| 25 | `roaming.client_ping_pong` | Adapt | Build roams from `AP-STA-CONNECTED` and `AP-STA-DISCONNECTED` on different devices. Signal class is `INDET` without a steering daemon. A kick is called not likely when no daemon moves clients on both APs in the newest snapshot | 4 |
+| 25 | `roaming.client_ping_pong` | Adapt | Build roams from `AP-STA-CONNECTED` and `AP-STA-DISCONNECTED` on different devices. Signal class is `INDET` without a steering daemon. A kick is called not likely when no daemon moves clients on both APs in the newest snapshot. A client that moves is expected to roam, see [Clients that move](#clients-that-move) | 4 |
 | 26 | `roaming.client_roam_sticky_or_degraded` | Conditional | Needs signal at the moment of the roam. hostapd does not log it. `usteer` does when `event_log_types` is set. With DAWN, use the 802.11k beacon reports in the hostapd log (Measured). They show how the **client** hears each AP, a view uniscope never has | 7 |
 
 ### AP and wired health (9)
@@ -485,6 +485,23 @@ about dense sites.
 | Receive overflow, 0.01% | New and Assumed. A device with ath79 counts it in `rx_fifo_errors` and not in `rx_errors`: 2885 for 24 million packets. 1553 of them were in the last hour, while a client got much data. They come in short bursts, also when the processor is 58% idle or more. One count can be about 70 lost packets. `netdev_max_backlog`, `netdev_budget` and the socket buffers in `/proc` change nothing: 496 and 500 overflows for 40 000 packets each |
 | Busy, 70% | Still Assumed. No interval was above 51% |
 | Memory trend, uneven load, wide channel, rule 26 | Still Assumed. No finding, and no case that should give one |
+
+#### Clients that move
+
+A phone in a pocket roams, and that is right. So a count of roams alone says nothing about the
+network. A **short visit** is a roam to an AP and back within 60 seconds. A person who walks stays
+longer, so this is a problem also for a client that moves.
+
+- `moving_clients` in the config lists the clients that the owner expects to move. For them, only short
+  visits count in rule 25, and the finding is a note. The signal can only suggest such a client: it
+  changed by 1 to 4 dB between p10 and p90 on one radio for clients in a fixed place, and by up to
+  43 dB for others (Measured). The limit of 15 dB is Assumed.
+- `device.short_visits` counts them for each AP without these clients. `client.short_visits` and
+  `client.roams` count for each client. A prediction keeps the list of its time, so a later change of
+  the config does not change its result.
+- Of about 1100 returns of 8 clients, 4 in 10 were within 60 seconds (Measured). The limit itself is
+  Assumed.
+- An hour with a gap in the log of an AP, or without the client, has no value. It is never 0.
 
 **Built:** `[[quiet]]` hides findings that the owner knows. It needs a `rule` and a `why`. `match` is a
 part of the first line of the finding, and `until` is the last day. This is different from uniscope:

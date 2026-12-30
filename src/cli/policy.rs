@@ -17,6 +17,8 @@ pub(super) struct Policy<'a> {
     quiet: &'a [Quiet],
     now_ms: u64,
     pub(super) limits: Vec<Changed>,
+    /// `None` when the config lists none.
+    pub(super) moving_clients: Option<usize>,
 }
 
 /// A quiet finding with its rule.
@@ -34,6 +36,7 @@ impl<'a> Policy<'a> {
             quiet: &inventory.quiet,
             now_ms: now_ms.unwrap_or(0),
             limits: inventory.thresholds.changed(),
+            moving_clients: Some(inventory.moving_clients.len()).filter(|n| *n > 0),
         }
     }
 
@@ -124,6 +127,9 @@ impl<'a> Policy<'a> {
                 out,
                 "limit from the config: {key} {value} (default {default})"
             )?;
+        }
+        if let Some(count) = self.moving_clients {
+            writeln!(out, "moving clients from the config: {count}")?;
         }
         Ok(())
     }

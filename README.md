@@ -51,6 +51,13 @@ line in `check` means that the data cannot decide, not that all is well.
 
 ## Adjust the check
 
+Some clients move all the time, such as a phone or a watch. List their MAC addresses at the top of
+the config, so that their normal roams are no problem in `check` and `metrics`:
+
+```toml
+moving_clients = ["02:00:00:00:00:05"]
+```
+
 In the config, `[thresholds]` changes the limits of the rules, and `[[quiet]]` hides a finding that
 you know:
 
