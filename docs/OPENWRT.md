@@ -8,7 +8,7 @@ compared [below](#later-versions-of-uniscope), up to v1.1.0 (`f54be02`).
 Status: **Phases [1](#phase-1-record) (record), [2](#phase-2-configuration) (configuration),
 [3](#phase-3-measurement) (measurement), [4](#phase-4-events) (events),
 [5](#phase-5-experiment-and-release) (experiment) and [7](#phase-7-optional-sources) (optional
-sources) are built, but there is no release yet. Of phase [6](#phase-6-improve) (improve), three
+sources) are built, but there is no release yet. Of phase [6](#phase-6-improve) (improve), five
 actions are built, and only one was used on a real radio, one time.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
 [packages that fill the gaps](#packages-that-fill-the-gaps) are listed after it, then
 [how changes are made](#improving-the-network).
@@ -1127,7 +1127,7 @@ Each change between v1.0.0 and v1.1.0 (`f54be02`), and what it means here:
 | `inspect events` | `events` does this |
 | Own fields to remove, `[capture] scrub` | Not taken. The sources are a fixed list, so no unknown config is read |
 | Example configs for OpenTelemetry collectors | Not taken. OpenWrt has exporters, see [the packages](#packages-that-fill-the-gaps) |
-| Release notes from a file | Not taken yet. The release is a draft that a person edits |
+| Release notes from a file | Added: `docs/releases/`. The release workflow stops when the file of the version is missing |
 
 ## Public repository rule
 

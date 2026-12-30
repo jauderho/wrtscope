@@ -33,6 +33,10 @@ jobs:
             echo "::error::remove the temporary SSH bridge before a release"
             exit 1
           fi
+          if [[ ! -s "docs/releases/v${version}.md" ]]; then
+            echo "::error::write the release notes in docs/releases/v${version}.md"
+            exit 1
+          fi
 
       - name: Install Rust toolchain
         run: rustup toolchain install # version and components: rust-toolchain.toml
@@ -112,6 +116,12 @@ jobs:
     env:
       TAG: ${{ github.ref_name }}
     steps:
+      - name: Checkout the release notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
+
       - name: Download the archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -141,4 +151,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "${TAG}" --draft --verify-tag --generate-notes archives/*
+        run: gh release create "${TAG}" --draft --verify-tag --notes-file "docs/releases/${TAG}.md" archives/*
