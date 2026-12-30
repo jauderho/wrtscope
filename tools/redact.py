@@ -23,13 +23,13 @@
 #
 # Rules (fail-closed: anything not known to be safe is replaced):
 #   - Numbers, booleans and null are kept, except that numbers under secret
-#     names and under latitude, longitude and serial become 0.
+#     names and under latitude, longitude, serial and localtime become 0.
 #   - A string value is kept only if it is in the protocol vocabulary, matches
 #     a safe pattern (plain number, link speed, interface name, OpenWrt or
 #     kernel version, revision), or is already a pseudonym. Anything else is
 #     replaced by a pseudonym: x1, x2, ... in order of first appearance.
-#   - Under ssid, mesh_id, hostname, description, notes, label and username, every
-#     non-empty string is replaced, also a number or a known word.
+#   - Under ssid, mesh_id, mobility_domain, hostname, description, notes, label and
+#     username, every non-empty string is replaced, also a number or a known word.
 #   - MAC addresses become 02:00:00:00:00:NN, IPv4 addresses 192.0.2.N and
 #     IPv6 addresses 2001:db8::N, keeping any /prefix. The same input value
 #     always gets the same pseudonym within one run.
@@ -213,10 +213,21 @@ SECRET_NAMES: frozenset[str] = frozenset(
     }
 )
 SECRET_SUFFIXES: tuple[str, ...] = ("_key", "_pwd", "_secret", "_psk", "_pin")
-ZEROED_NAMES: frozenset[str] = frozenset({"latitude", "longitude", "serial"})
+ZEROED_NAMES: frozenset[str] = frozenset(
+    {"latitude", "longitude", "serial", "localtime"}
+)
 # People choose these values, so not even a plain number or a known word is kept.
 IDENTITY_NAMES: frozenset[str] = frozenset(
-    {"ssid", "mesh_id", "hostname", "description", "notes", "label", "username"}
+    {
+        "ssid",
+        "mesh_id",
+        "mobility_domain",
+        "hostname",
+        "description",
+        "notes",
+        "label",
+        "username",
+    }
 )
 DATA_KEYED_FAMILIES: frozenset[str] = frozenset({"dawn", "usteer"})
 

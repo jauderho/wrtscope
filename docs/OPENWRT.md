@@ -1150,7 +1150,8 @@ Each change between v1.0.0 and v1.1.0 (`f54be02`), and what it means here:
 
 This repository is public. Fixtures, transcripts, commits and issues must not contain real
 MAC addresses, SSIDs, hostnames, IP addresses, keys, or a description that identifies a
-network. Raw captures stay in a private location outside this repository. Only output of the
+network. A measurement names the driver, and not the device model, the date or the number of
+devices. Raw captures stay in a private location outside this repository. Only output of the
 fixture redactor is committed, and a test scans fixtures for unredacted identifiers.
 
 ## References

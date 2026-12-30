@@ -275,7 +275,12 @@ def test_keys_must_match_the_lowercase_vocabulary() -> None:
 
 
 def test_uci_values_that_rules_need_are_kept() -> None:
-    section = {".type": "metric", "kicking": "0", "rssi_center": "-70", "rrm_mode": "abc"}
+    section = {
+        ".type": "metric",
+        "kicking": "0",
+        "rssi_center": "-70",
+        "rrm_mode": "abc",
+    }
     doc = {"values": {"global": section}}
     out = redact_doc("uci.dawn", doc)
     assert out == {"values": {"global": section | {"rrm_mode": "x1"}}}
@@ -460,3 +465,17 @@ def test_identity_names_never_keep_a_value() -> None:
     out, _ = redact.redact_document("network.wireless.status", raw)
     assert out == {"ssid": "x1", "hostname": "x2", "description": ""}
     assert len(redact.check_document("network.wireless.status", raw)) == 2
+
+
+def test_mobility_domain_and_time_of_the_read_are_replaced() -> None:
+    raw: redact.Json = {
+        "mobility_domain": "4f57",
+        "localtime": 1700000000,
+        "uptime": 60,
+    }
+    assert redact_doc("x.y", raw) == {
+        "mobility_domain": "x1",
+        "localtime": 0,
+        "uptime": 60,
+    }
+    assert len(redact.check_document("x.y", raw)) == 2
