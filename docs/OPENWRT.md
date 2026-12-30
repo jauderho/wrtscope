@@ -9,7 +9,7 @@ Status: **Phases [1](#phase-1-record) (record), [2](#phase-2-configuration) (con
 [3](#phase-3-measurement) (measurement), [4](#phase-4-events) (events),
 [5](#phase-5-experiment-and-release) (experiment) and [7](#phase-7-optional-sources) (optional
 sources) are built, but there is no release yet. Of phase [6](#phase-6-improve) (improve), three
-actions are built, and they were never used on a real device.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
+actions are built, and only one was used on a real radio, one time.** 35 of uniscope's 36 rules come over, and one does not apply. The [full mapping](#rules-all-36-mapped) is below. OpenWrt
 [packages that fill the gaps](#packages-that-fill-the-gaps) are listed after it, then
 [how changes are made](#improving-the-network).
 
@@ -468,19 +468,22 @@ Keep uniscope's defaults, each with its evidence grade, except these:
 - Not in the config: `wan_latency_ms`, because rule 36 compares with the usual latency of the link,
   the rate limits of rule 22, the 6 dB of rule 24, and the numbers of samples.
 
-**Calibration (Measured):** a few access points of one small site, about 390
-intervals of 15 minutes for each radio. `check` ran on 13 windows of 100 snapshots. This is one
-home with few clients, so it says nothing about dense sites.
+**Calibration (Measured):** a few access points of one small site, about 420
+intervals of 15 minutes for each radio. The record has one long gap.
+`check` ran on 15 windows of 100 snapshots. This is one site with few clients, so it says nothing
+about dense sites.
 
 | Limit | Result |
 |---|---|
-| Radio and AP retry index | 10% was wrong: normal mt7622 and mt7915 radios had medians of 6% to 16%, so the finding came and went. Now 20%. One radio was above it, at 64%, with one far client. The ath10k radio stayed below 2%, so 20% is late for that driver |
-| Client retry index, 20% | Kept. Most clients had 0% to 18%. Above were clients at -77 dBm or less (21% to 23%), one at 64%, and one with 28% to 48% at a good signal |
+| Radio and AP retry index | 10% was wrong: normal mt7622 and mt7915 radios had medians of 5% to 16%, so the finding came and went. Now 20%. One radio was above it, at 64%, with one far client. The ath10k radio stayed below 2%, so 20% is late for that driver |
+| Client retry index, 20% | Kept. Most clients had 0% to 18%. Above were clients at -77 dBm or less (21% to 23%), one at 64%, and one with 28% to 50% at a good signal |
 | The index itself | It follows the signal: on mt7915 the median was 2% above -60 dBm and 21% at -80 dBm or less. So it measures retries there too, although `retries` and `failed` are almost equal |
 | Rule 22, 6 Mbps | The input was wrong. On mt7915, 74% to 100% of the last frames of clients had an old rate of 6 or 24 Mbps, also at -30 dBm. These are control frames. The data frames of the clients that were reported had MCS 3 to 7. Now only frames with an MCS count for such clients |
 | Silent radio, 0.05% | Kept. The least of the healthy intervals was 0.35%, and the two below the limit were a failure of the radio |
-| Port errors | Devices with an mt7622 had a constant Warn for `eth0`. It is the link from the processor to the switch chip and has no cable. It had errors in 0.001% to 0.002% of the packets, and the switch port with the cable had none. Now this link gives only an Info, from 0.01% |
-| Busy, 70% | Still Assumed. No interval was above 44% |
+| Port errors | Devices with an mt7622 had a constant Warn for `eth0`. It is the link from the processor to the switch chip and has no cable. It had errors in 0.001% to 0.003% of the packets, and the switch port with the cable had none. Now this link gives only an Info, from 0.01% |
+| Link changes, 4 | Still Assumed. One finding: 16 changes of one port, all in one gap of the record, and none in the other intervals. The evidence names that interval |
+| Receive overflow, 0.01% | New and Assumed. A device with ath79 counts it in `rx_fifo_errors` and not in `rx_errors`: 2885 for 24 million packets. 1553 of them were in the last hour, while a client got much data |
+| Busy, 70% | Still Assumed. No interval was above 51% |
 | Memory trend, uneven load, wide channel, rule 26 | Still Assumed. No finding, and no case that should give one |
 
 **Built:** `[[quiet]]` hides findings that the owner knows. It needs a `rule` and a `why`. `match` is a
@@ -1113,7 +1116,7 @@ Each change between v1.0.0 and v1.1.0 (`f54be02`), and what it means here:
 | uniscope change | wrtscope |
 |---|---|
 | Secrets are removed before storage, also by their form | Names were covered from the start. The forms are new, see [Decision 4](#decision-4-secrets-never-reach-the-log). There is no `migrate`: a search of all recorded data found none of the new forms |
-| Long logs are read as a stream | `check` reads 100 snapshots, and `history` two at a time. `series`, `metrics` and `predict` now keep only the data that they use: about 240 MB in place of 600 MB for 430 snapshots (Measured) |
+| Long logs are read as a stream | `check` keeps 100 snapshots in memory. `history`, `series`, `metrics` and `predict` read in parts and keep only the data that they use: 19 to 75 MB for 435 snapshots (Measured) |
 | A claim about a row without an identity is refused | `predict --change` now refuses an option that is a part of the name of an anonymous section, such as the SSID. Its change shows as a removed and an added section, so `grade` could never see it |
 | `inspect all`, `doctor --json` | Added |
 | A hint when the login is refused | The message now also names a missing `config login` in `/etc/config/rpcd` |

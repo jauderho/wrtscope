@@ -9,9 +9,10 @@ and when. It reads each device through the ubus API and stores what it reads.
 
 **Status: early.** wrtscope records devices, shows configuration changes, and checks the
 configuration, the measurements and the device logs over time. You can record what you expect
-from a change, and wrtscope tests it afterwards. The thresholds are not calibrated yet. There
-is no release yet. wrtscope can also set the channel, the width or the power of a radio, after your approval. That was
-never used on a real device yet; see [docs/OPENWRT.md](docs/OPENWRT.md#phase-6-improve).
+from a change, and wrtscope tests it afterwards. The thresholds were checked at one small
+site only. There is no release yet. wrtscope can also set the channel,
+the width or the power of a radio, after your approval. Only the width was changed on a real radio,
+one time; see [docs/OPENWRT.md](docs/OPENWRT.md#phase-6-improve).
 
 ## Build
 

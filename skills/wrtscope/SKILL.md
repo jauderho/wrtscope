@@ -29,7 +29,7 @@ only after a person approved that one change.
    `diff` or `history`: it has the keyed fingerprints of secrets. Replace MACs, SSIDs, names
    and IP addresses before you share output.
 6. **INDET is never healthy.** It means that the data cannot decide.
-7. **The thresholds are not calibrated.** Say this when you report a finding.
+7. **The thresholds were checked at one site only.** Say this when you report a finding.
 
 ## Order of work
 
