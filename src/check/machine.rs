@@ -39,6 +39,10 @@ const BLOCKED: u8 = 4;
 const BLOCKED_READS: usize = 2;
 /// Down and up count separately, so this is two losses of the link.
 const LINK_CHANGES: u64 = 4;
+/// The limits of errors and link changes are for one day. An interval of this length has more of
+/// them, when it is also `GAP_FACTOR` times longer than usual: nothing was recorded in it.
+const GAP_MS: u64 = 12 * 60 * 60 * 1000;
+const GAP_FACTOR: u64 = 4;
 /// The newest samples that are compared with the earlier ones: 45 minutes, so that one short
 /// burst does not move their median.
 const RECENT: usize = 3;
@@ -247,6 +251,18 @@ impl<'a> Tally<'a> {
     }
 }
 
+/// Nothing was recorded for a long time in an interval that is longer than this.
+fn longest_usual(lengths: impl Iterator<Item = u64>) -> u64 {
+    let mut lengths: Vec<u64> = lengths.collect();
+    lengths.sort_unstable();
+    let usual = lengths.get(lengths.len() / 2).copied().unwrap_or(0);
+    GAP_MS.max(usual.saturating_mul(GAP_FACTOR))
+}
+
+fn too_many_errors(errors: &Tally) -> bool {
+    errors.increases >= ERROR_INTERVALS || errors.sum >= ERROR_SUM
+}
+
 fn port_errors(report: &mut Report, track: &Track) {
     let name = track.name;
     let switch: Vec<_> = track.shots.iter().map(|s| switch_ports(s.device)).collect();
@@ -287,6 +303,9 @@ fn port_errors(report: &mut Report, track: &Track) {
         .unwrap_or_default();
     let mut ports: BTreeMap<String, (Tally, Tally)> = BTreeMap::new();
     let mut overflows: BTreeMap<String, (Tally, u64)> = BTreeMap::new();
+    // The same as `ports`, without the gaps.
+    let mut recorded: BTreeMap<String, (Tally, Tally)> = BTreeMap::new();
+    let longest = longest_usual(usable.iter().map(|i| i.ms));
     let mut packets: BTreeMap<String, u64> = BTreeMap::new();
     for interval in &usable {
         for delta in series::port_deltas(interval) {
@@ -295,6 +314,11 @@ fn port_errors(report: &mut Report, track: &Track) {
             let (full, received) = overflows.entry(delta.port.clone()).or_default();
             full.add(delta.overflows, *interval);
             *received = received.saturating_add(delta.received.unwrap_or(0));
+            if interval.ms <= longest {
+                let (errors, changes) = recorded.entry(delta.port.clone()).or_default();
+                errors.add(delta.errors, *interval);
+                changes.add(delta.carrier_changes, *interval);
+            }
             let (errors, changes) = ports.entry(delta.port).or_default();
             errors.add(delta.errors, *interval);
             changes.add(delta.carrier_changes, *interval);
@@ -318,7 +342,7 @@ fn port_errors(report: &mut Report, track: &Track) {
             internal_errors(report, &at, &errors, packets.get(&port).copied(), &usable);
             continue;
         }
-        let bad_errors = errors.increases >= ERROR_INTERVALS || errors.sum >= ERROR_SUM;
+        let bad_errors = too_many_errors(&errors);
         let flaps = changes.sum >= LINK_CHANGES;
         if !bad_errors && !flaps {
             continue;
@@ -334,10 +358,24 @@ fn port_errors(report: &mut Report, track: &Track) {
             evidence.push(changes.line("link changes", &format!("{LINK_CHANGES} changes")));
             evidence.push("a client that sleeps or restarts also changes the link".to_string());
         }
+        let proven = recorded
+            .get(&port)
+            .is_some_and(|(e, c)| too_many_errors(e) || c.sum >= LINK_CHANGES);
+        if !proven {
+            evidence.push(
+                "most of them were in a long time without a record, so this is a note and not a \
+                 warning"
+                    .to_string(),
+            );
+        }
         evidence.push(span(&usable));
         report.find(
             PORT_ERRORS,
-            Severity::Warn,
+            if proven {
+                Severity::Warn
+            } else {
+                Severity::Info
+            },
             format!("{at}: port errors or link changes are climbing"),
             evidence,
             "Later intervals with no new errors and no link change, under the same traffic, \
@@ -866,5 +904,20 @@ fn mesh(report: &mut Report, track: &Track, limit: f64) {
                 &format!("A median SNR of {limit} dB or more over later reads disproves a lasting weak link."),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gap_is_long_and_longer_than_usual() {
+        let hour = 3_600_000;
+        let longest = |hours: &[u64]| longest_usual(hours.iter().map(|h| h * hour)) / hour;
+        assert_eq!(longest(&[]), 12);
+        assert_eq!(longest(&[1, 40, 1]), 12);
+        // One read each day.
+        assert_eq!(longest(&[24, 24, 100, 24]), 96);
     }
 }

@@ -481,7 +481,7 @@ about dense sites.
 | Rule 22, 6 Mbps | The input was wrong. On mt7915, 74% to 100% of the last frames of clients had an old rate of 6 or 24 Mbps, also at -30 dBm. These are control frames. The data frames of the clients that were reported had MCS 3 to 7. Now only frames with an MCS count for such clients |
 | Silent radio, 0.05% | Kept. The least of the healthy intervals was 0.35%, and the two below the limit were a failure of the radio |
 | Port errors | Devices with an mt7622 had a constant Warn for `eth0`. It is the link from the processor to the switch chip and has no cable. It had errors in 0.001% to 0.003% of the packets, and the switch port with the cable had none. Now this link gives only an Info, from 0.01% |
-| Link changes, 4 | Still Assumed. One finding: 16 changes of one port, all in one gap of the record, and none in the other intervals. The evidence names that interval |
+| Link changes, 4 | Still Assumed. One finding: 16 changes of one port, all in one gap of the record, and none in the other intervals. The limit is for one day, so a finding that needs such a gap is now Info |
 | Receive overflow, 0.01% | New and Assumed. A device with ath79 counts it in `rx_fifo_errors` and not in `rx_errors`: 2885 for 24 million packets. 1553 of them were in the last hour, while a client got much data. They come in short bursts, also when the processor is 58% idle or more. One count can be about 70 lost packets. `netdev_max_backlog`, `netdev_budget` and the socket buffers in `/proc` change nothing: 496 and 500 overflows for 40 000 packets each |
 | Busy, 70% | Still Assumed. No interval was above 51% |
 | Memory trend, uneven load, wide channel, rule 26 | Still Assumed. No finding, and no case that should give one |

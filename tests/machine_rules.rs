@@ -382,6 +382,30 @@ mod t {
     }
 
     #[test]
+    fn a_long_gap_gives_only_a_note() {
+        // Reads each 15 minutes, with `missing` of them left out before the read `after`.
+        let gap = |missing: u64, after: u64, errors: [u64; 2], flaps: [u64; 2]| {
+            check(missing + 8, |n, r| {
+                r.down = (after..after + missing).contains(&n);
+                let late = usize::from(n >= after);
+                r.lan("1000F", if n == 0 { 0 } else { errors[late] });
+                r.text(FLAPS, if n == 0 { 1 } else { 1 + flaps[late] });
+            })
+        };
+        // 47 missing reads are 12 hours: not longer than the limit.
+        let text = one(&gap(47, 4, [0, 0], [0, 16]), PORTS, Severity::Warn);
+        assert!(!text.contains("without a record"), "{text}");
+        let text = one(&gap(48, 4, [0, 0], [0, 16]), PORTS, Severity::Info);
+        assert!(text.contains("16 link changes in 1 of 7"), "{text}");
+        assert!(text.contains("without a record"), "{text}");
+        one(&gap(48, 4, [0, 10], [0, 0]), PORTS, Severity::Info);
+        // Enough of them outside the gap.
+        one(&gap(48, 4, [0, 0], [4, 16]), PORTS, Severity::Warn);
+        one(&gap(48, 4, [10, 20], [0, 0]), PORTS, Severity::Warn);
+        quiet(&gap(48, 4, [0, 9], [3, 3]), PORTS);
+    }
+
+    #[test]
     fn a_full_receive_buffer_is_not_the_cable() {
         // In 3 reads, with 100 000 received packets.
         let with = |counters: Value| {

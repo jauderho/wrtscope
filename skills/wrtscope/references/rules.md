@@ -443,7 +443,8 @@ Words used below:
   have errors on the internal link to the switch chip. That link has no cable.
   Also Info: the receive buffer was full 10 times or more, and in 0.01% or more of the received
   packets. The device was too slow for a burst. The cable is not the cause. Not calibrated.
-- Warn: errors in 2 or more intervals, or 10 or more errors, or 4 or more link changes.
+- Warn: errors in 2 or more intervals, or 10 or more errors, or 4 or more link changes. Info
+  when this is only so because of a gap: 12 hours or more without a record, and 4 times the usual.
 - INDET: no usable interval, counters not reported, or switch ports, which have no counters.
 - Causes: cable, connector, peer or driver. A peer that sleeps also changes the link.
 - Next: `wrtscope series ports`, `wrtscope events`.
