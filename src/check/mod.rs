@@ -20,7 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::events::DeviceLog;
+use crate::events::{DeviceLog, ParsedLog};
+use crate::parallel;
 use crate::radio::{self, Radio};
 use crate::record::{DeviceSnapshot, FetchOutcome, Snapshot};
 use crate::registry::{self, Source};
@@ -435,7 +436,7 @@ fn snapshot_rules(
     report: &mut Report,
     recent: &[Snapshot],
     tracks: &[series::Track],
-    logs: &[DeviceLog],
+    logs: &[ParsedLog],
     limits: &Thresholds,
 ) {
     let newest = recent.last();
@@ -490,6 +491,21 @@ pub fn run_with(
     logs: &[DeviceLog],
     limits: &Thresholds,
 ) -> Report {
+    let report = judge(snapshots, runs, logs, limits);
+    debug_assert_eq!(
+        report,
+        judge(&series::thinned(snapshots), runs, logs, limits),
+        "a rule reads something that `series::Rules` leaves out"
+    );
+    report
+}
+
+fn judge(
+    snapshots: &[Snapshot],
+    runs: &[RunRecord],
+    logs: &[DeviceLog],
+    limits: &Thresholds,
+) -> Report {
     let recent = &snapshots[snapshots.len().saturating_sub(WINDOW)..];
     let collected = &snapshots[snapshots.len().saturating_sub(COLLECTOR_WINDOW)..];
     let runs = &runs[runs.len().saturating_sub(COLLECTOR_WINDOW)..];
@@ -510,17 +526,27 @@ pub fn run_with(
         .last()
         .map_or(0, |s| s.taken_ms.saturating_sub(EVENT_WINDOW_MS));
     let logs = events::recent(logs, since);
-    snapshot_rules(&mut report, recent, &tracks, &logs, limits);
-    clients::run(&mut report, &tracks, limits);
-    machine::run(&mut report, &tracks, limits);
-    load::memory(&mut report, &tracks);
-    events::run(
-        &mut report,
-        recent,
-        &tracks,
-        &logs,
-        limits.roam_ping_pong_count,
-    );
-    roam_signal::run(&mut report, recent.last(), &logs);
+    // They do not depend on each other. The report has their order.
+    let groups: [&(dyn Fn(&mut Report) + Sync); 5] = [
+        &|report| snapshot_rules(report, recent, &tracks, &logs, limits),
+        &|report| clients::run(report, &tracks, limits),
+        &|report| {
+            machine::run(report, &tracks, limits);
+            load::memory(report, &tracks);
+        },
+        &|report| {
+            let limit = limits.roam_ping_pong_count;
+            events::run(report, recent, &tracks, &logs, limit);
+        },
+        &|report| roam_signal::run(report, recent.last(), &logs),
+    ];
+    for part in parallel::map(&groups, |rules| {
+        let mut part = Report::default();
+        rules(&mut part);
+        part
+    }) {
+        report.findings.extend(part.findings);
+        report.indeterminate.extend(part.indeterminate);
+    }
     report
 }

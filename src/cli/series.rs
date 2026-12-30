@@ -1,17 +1,17 @@
 //! `wrtscope series`: measurements over the recorded snapshots, oldest first.
 
-use std::collections::BTreeSet;
+use std::iter::once;
 
 use anyhow::{Result, bail};
 use clap::ValueEnum;
 use serde_json::{Map, Value};
-use wrtscope::metrics::{keep_ports, keep_used};
+use wrtscope::metrics::{Metric, ports_use};
+use wrtscope::parallel;
 use wrtscope::ports::switch_ports;
 use wrtscope::record::Snapshot;
-use wrtscope::registry::Source;
 use wrtscope::series::{
-    Interval, Track, airtime, client_deltas, cpu_percent, percent, port_deltas, temperatures,
-    tracks, trim,
+    Interval, Part, Subject, Window, airtime, client_deltas, cpu_percent, percent, port_deltas,
+    subjects, temperatures,
 };
 use wrtscope::store::{SnapshotRef, Store, StoreError};
 use wrtscope::terminal::sanitize;
@@ -19,9 +19,9 @@ use wrtscope::types::utc;
 
 use super::diff::{cutoff, write_note};
 use super::inspect::write_table;
-use super::{CLEAN, Ctx, json, warn};
+use super::{CLEAN, Ctx, batch, json, warn};
 
-/// Each snapshot stays in memory while the tables are made.
+/// A year of snapshots takes long to read.
 pub(super) const MAX_SNAPSHOTS: usize = 1000;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -44,6 +44,16 @@ impl Table {
             Self::Ports => &["PORT", "ERRORS", "LINK-CHANGES"],
         }
     }
+
+    fn uses(self, source: &str) -> bool {
+        match self {
+            Self::Airtime => Metric::AirtimeBusy.uses(source),
+            Self::Clients => Metric::ClientRetry.uses(source),
+            Self::Cpu => Metric::Cpu.uses(source),
+            Self::Temperature => Metric::Temperature.uses(source),
+            Self::Ports => ports_use(source),
+        }
+    }
 }
 
 /// The cells after TIME and DEVICE. `None` is unknown.
@@ -53,6 +63,19 @@ struct Row {
     at_ms: u64,
     device: String,
     cells: Cells,
+}
+
+/// What the parts of one device gave.
+#[derive(Default)]
+struct Found {
+    device: String,
+    /// There is a good read.
+    read: bool,
+    /// There are two good reads to compare.
+    compared: bool,
+    /// The device has a switch with its own ports.
+    switch: bool,
+    rows: Vec<(u64, Cells)>,
 }
 
 fn one_decimal(value: Option<f64>) -> Option<String> {
@@ -129,13 +152,13 @@ fn interval_rows(table: Table, interval: &Interval) -> Vec<Cells> {
     }
 }
 
-fn track_rows(table: Table, track: &Track) -> Vec<(u64, Cells)> {
+fn part_rows(table: Table, part: &Part) -> Vec<(u64, Cells)> {
     let mut rows = Vec::new();
     if matches!(table, Table::Temperature) {
-        for interval in track.intervals().filter(|i| i.rebooted) {
+        for interval in part.intervals.iter().filter(|i| i.rebooted) {
             rows.push((interval.to.at_ms, blank(table, Some("restart"))));
         }
-        for shot in &track.shots {
+        for shot in &part.shots {
             let sensors = temperatures(shot.device);
             if sensors.is_empty() {
                 rows.push((shot.at_ms, blank(table, None)));
@@ -146,50 +169,41 @@ fn track_rows(table: Table, track: &Track) -> Vec<(u64, Cells)> {
             }
         }
     } else {
-        for interval in track.intervals() {
+        for interval in &part.intervals {
             let at = interval.to.at_ms;
-            rows.extend(interval_rows(table, &interval).into_iter().map(|c| (at, c)));
+            rows.extend(interval_rows(table, interval).into_iter().map(|c| (at, c)));
         }
     }
     rows
 }
 
-/// As `load_trimmed`, without the replies of the steering daemons about clients.
-pub(super) fn load_one(
+/// The readable snapshots of `list`, in its order, with the replies of the `wanted` sources
+/// only. `None` for a damaged one, with a warning and a note.
+pub(super) fn load_only(
     ctx: &Ctx,
     store: &Store,
-    reference: &SnapshotRef,
+    list: &[SnapshotRef],
     notes: &mut Vec<String>,
-) -> Result<Option<Snapshot>> {
-    let mut snapshot = load_trimmed(ctx, store, reference, notes)?;
-    // Only `check` and `propose` use them.
-    let steering = [
-        Source::DawnHearingMap,
-        Source::UsteerClients,
-        Source::UsteerRemoteInfo,
-    ]
-    .map(|source| source.name());
-    for device in snapshot.iter_mut().flat_map(|s| &mut s.devices) {
-        for name in &steering {
-            device.responses.remove(name);
-        }
+    wanted: impl Fn(&str) -> bool + Sync,
+) -> Result<Vec<Option<Snapshot>>> {
+    for reference in list {
+        ctx.step(&format!("loading {}", reference.path.display()));
     }
-    Ok(snapshot)
+    let loaded = store.read_all(list, |reference| store.load_only(reference, &wanted));
+    let loaded = list.iter().zip(loaded);
+    loaded
+        .map(|(reference, snapshot)| readable(reference, snapshot, notes))
+        .collect()
 }
 
 /// `None` for a damaged snapshot, with a warning and a note.
-pub(super) fn load_trimmed(
-    ctx: &Ctx,
-    store: &Store,
+pub(super) fn readable(
     reference: &SnapshotRef,
+    snapshot: Result<Snapshot, StoreError>,
     notes: &mut Vec<String>,
 ) -> Result<Option<Snapshot>> {
-    ctx.step(&format!("loading {}", reference.path.display()));
-    match store.load(reference) {
-        Ok(mut snapshot) => {
-            trim(&mut snapshot);
-            Ok(Some(snapshot))
-        }
+    match snapshot {
+        Ok(snapshot) => Ok(Some(snapshot)),
         Err(error @ StoreError::Damaged { .. }) => {
             warn(&format!("warn: {error}"));
             notes.push(format!(
@@ -202,36 +216,61 @@ pub(super) fn load_trimmed(
     }
 }
 
-/// Drops what no metric uses.
-pub(super) fn keep_metrics(snapshot: &mut Snapshot) {
-    keep_used(snapshot, &BTreeSet::new());
+/// The devices of the newest snapshot that can be read, with their ids. `None` when none can be
+/// read.
+fn find_subjects(store: &Store, list: &[SnapshotRef]) -> Result<Option<Vec<Subject>>> {
+    let mut found: Option<Vec<Subject>> = None;
+    let (older, newest) = list.split_at(list.len().saturating_sub(1));
+    // The newest one is enough, except when a device was not reachable.
+    for part in once(newest).chain(older.rchunks(batch(store, list))) {
+        let loaded = store.read_all(part, |reference| store.load_only(reference, |_| false));
+        for snapshot in loaded.into_iter().rev() {
+            let snapshot = match snapshot {
+                Ok(snapshot) => snapshot,
+                // The caller reads it again, and says so.
+                Err(StoreError::Damaged { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let subjects = found.get_or_insert_with(|| subjects(&snapshot));
+            subjects.iter_mut().for_each(|s| s.learn(&snapshot));
+        }
+        if found.iter().flatten().all(|s| s.id.is_some()) && found.is_some() {
+            break;
+        }
+    }
+    Ok(found)
 }
 
-/// The readable snapshots among the newest of `list`, oldest first. An error if there is none.
-/// `keep` drops what the caller does not use, because all of them stay in memory.
-pub(super) fn load_newest(
+/// Gives the reads of each device in the newest snapshots of `list` to `each`, in parts, oldest
+/// first. An error if no snapshot can be read. Only the replies of the `wanted` sources are there.
+pub(super) fn walk(
     ctx: &Ctx,
     store: &Store,
     list: &[SnapshotRef],
     notes: &mut Vec<String>,
-    keep: fn(&mut Snapshot),
-) -> Result<Vec<Snapshot>> {
+    wanted: impl Fn(&str) -> bool + Sync,
+    mut each: impl FnMut(&[Part]),
+) -> Result<()> {
     let older = list.len().saturating_sub(MAX_SNAPSHOTS);
     if older > 0 {
         notes.push(format!(
             "only the newest {MAX_SNAPSHOTS} snapshots are read, {older} older ones are not"
         ));
     }
-    let mut snapshots = Vec::new();
-    for reference in list.iter().skip(older) {
-        let mut snapshot = load_one(ctx, store, reference, notes)?;
-        snapshot.iter_mut().for_each(keep);
-        snapshots.extend(snapshot);
+    let list = list.get(older..).unwrap_or_default();
+    let subjects = find_subjects(store, list)?;
+    let none = subjects.is_none();
+    let mut window = Window::new(subjects.unwrap_or_default());
+    for part in list.chunks(batch(store, list)) {
+        let loaded = load_only(ctx, store, part, notes, &wanted)?;
+        parallel::discard(window.next(loaded.into_iter().flatten().collect()));
+        each(&window.parts());
     }
-    if snapshots.is_empty() {
+    parallel::discard(window);
+    if none {
         bail!("no snapshot can be read");
     }
-    Ok(snapshots)
+    Ok(())
 }
 
 pub(super) fn run(
@@ -252,44 +291,49 @@ pub(super) fn run(
 
     let mut notes = Vec::new();
     // Snapshots before `--since` are read too: the first difference needs one.
-    let keep = match table {
-        Table::Ports => keep_ports,
-        _ => keep_metrics,
-    };
-    let snapshots = load_newest(ctx, &store, &list, &mut notes, keep)?;
-    let mut tracks = tracks(&snapshots);
+    let wanted = |source: &str| table.uses(source);
+    // In the order of the devices.
+    let mut all: Vec<Found> = Vec::new();
+    walk(ctx, &store, &list, &mut notes, wanted, |parts| {
+        all.resize_with(parts.len(), Found::default);
+        let rows = parallel::map(parts, |part| part_rows(table, part));
+        for ((found, part), rows) in all.iter_mut().zip(parts).zip(rows) {
+            found.device = part.name.to_string();
+            found.read |= !part.shots.is_empty();
+            found.compared |= !part.intervals.is_empty();
+            found.switch |= matches!(table, Table::Ports)
+                && part.shots.iter().any(|s| switch_ports(s.device).is_ok());
+            let rows = rows.into_iter();
+            found
+                .rows
+                .extend(rows.filter(|(at_ms, _)| cutoff.is_none_or(|c| *at_ms > c)));
+        }
+    })?;
     if let Some(name) = device {
-        tracks.retain(|t| t.name == name);
-        if tracks.is_empty() {
+        all.retain(|found| found.device == name);
+        if all.is_empty() {
             bail!("no device {name:?} is in the newest snapshot");
         }
     }
 
     let mut rows = Vec::new();
-    for track in &tracks {
-        if track.shots.is_empty() {
-            notes.push(format!("{}: no good read is recorded", track.name));
-        } else if !matches!(table, Table::Temperature) && track.intervals().next().is_none() {
-            notes.push(format!("{}: two good reads are needed", track.name));
+    for found in all {
+        let name = &found.device;
+        if !found.read {
+            notes.push(format!("{name}: no good read is recorded"));
+        } else if !matches!(table, Table::Temperature) && !found.compared {
+            notes.push(format!("{name}: two good reads are needed"));
         }
-        if matches!(table, Table::Ports)
-            && track.shots.iter().any(|s| switch_ports(s.device).is_ok())
-        {
+        if found.switch {
             notes.push(format!(
-                "{}: error counters and link changes of the switch ports are not available",
-                track.name
+                "{name}: error counters and link changes of the switch ports are not available"
             ));
         }
-        rows.extend(
-            track_rows(table, track)
-                .into_iter()
-                .filter(|(at_ms, _)| cutoff.is_none_or(|c| *at_ms > c))
-                .map(|(at_ms, cells)| Row {
-                    at_ms,
-                    device: track.name.to_string(),
-                    cells,
-                }),
-        );
+        rows.extend(found.rows.into_iter().map(|(at_ms, cells)| Row {
+            at_ms,
+            device: found.device.clone(),
+            cells,
+        }));
     }
     // Stable: the rows of one read stay in their order.
     rows.sort_by_key(|row| row.at_ms);

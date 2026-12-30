@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use super::{Node, Report, Severity, ap_count, governance, window};
-use crate::events::{DeviceLog, Event, Placed, Roam, Roams, roams};
+use crate::events::{DeviceLog, Event, ParsedLog, Placed, Roam, Roams, roams};
 use crate::metrics::Stat;
+use crate::parallel;
 use crate::ping::{self, Ping};
 use crate::radio::{self, Band, Missing, Radio, reply};
 use crate::record::{DeviceSnapshot, FetchOutcome, Snapshot};
@@ -54,46 +55,29 @@ const LOSS_FACTOR: u64 = 2;
 const USUAL_SILENT_PERCENT: usize = 10;
 
 /// The part of each log that is from `from` or later.
-pub(super) fn recent(logs: &[DeviceLog], from: u64) -> Vec<DeviceLog> {
-    logs.iter()
-        .filter_map(|log| {
-            let mut batches: Vec<_> = log
-                .batches
-                .iter()
-                .filter(|b| b.read_ms >= from)
-                .cloned()
-                .collect();
-            for batch in &mut batches {
-                batch
-                    .entries
-                    .retain(|e| e.at_ms.is_none_or(|at| at >= from));
-                batch.covers_from_ms = batch.covers_from_ms.max(from);
-            }
-            (!batches.is_empty()).then(|| DeviceLog {
-                name: log.name.clone(),
-                batches,
-            })
-        })
-        .collect()
+pub(super) fn recent(logs: &[DeviceLog], from: u64) -> Vec<ParsedLog> {
+    let mut parsed = parallel::map(logs, |log| log.parsed(from));
+    parsed.retain(|log| !log.proven.is_empty());
+    parsed
 }
 
-fn log_of<'a>(logs: &'a [DeviceLog], name: &str) -> Option<&'a DeviceLog> {
+fn log_of<'a>(logs: &'a [ParsedLog], name: &str) -> Option<&'a ParsedLog> {
     logs.iter().find(|l| l.name == name)
 }
 
-fn gaps(log: &DeviceLog) -> usize {
-    log.proven().len().saturating_sub(1)
+fn gaps(log: &ParsedLog) -> usize {
+    log.proven.len().saturating_sub(1)
 }
 
 /// Why the log cannot show that nothing happened. `now` is the time of the newest snapshot,
 /// so that a log that is no longer read does not count as complete.
-fn incomplete(log: Option<&DeviceLog>, now: u64) -> Option<String> {
+fn incomplete(log: Option<&ParsedLog>, now: u64) -> Option<String> {
     let Some(log) = log else {
         return Some("no log is recorded".to_string());
     };
     let start = now.saturating_sub(DAY_MS);
     let proven: u64 = log
-        .proven()
+        .proven
         .iter()
         .map(|(a, b)| (*b).min(now).saturating_sub((*a).max(start)))
         .sum();
@@ -110,7 +94,7 @@ pub(super) fn coverage(
     report: &mut Report,
     rule: &'static str,
     name: &str,
-    logs: &[DeviceLog],
+    logs: &[ParsedLog],
     now: u64,
 ) {
     if let Some(why) = incomplete(log_of(logs, name), now) {
@@ -124,15 +108,14 @@ struct Radar {
     at_ms: Option<u64>,
 }
 
-fn radar(log: Option<&DeviceLog>) -> Vec<Radar> {
-    log.map(DeviceLog::events)
-        .unwrap_or_default()
-        .into_iter()
+fn radar(log: Option<&ParsedLog>) -> Vec<Radar> {
+    log.into_iter()
+        .flat_map(|log| &log.events)
         .filter_map(|Placed { at_ms, event, .. }| match event {
             Event::Radar { ifname, mhz } => Some(Radar {
-                mhz,
+                mhz: *mhz,
                 ifname: ifname.to_string(),
-                at_ms,
+                at_ms: *at_ms,
             }),
             _ => None,
         })
@@ -140,7 +123,7 @@ fn radar(log: Option<&DeviceLog>) -> Vec<Radar> {
 }
 
 /// An evidence line for rules that a radar event can explain.
-pub(super) fn radar_note(logs: &[DeviceLog], name: &str) -> Option<String> {
+pub(super) fn radar_note(logs: &[ParsedLog], name: &str) -> Option<String> {
     let events = radar(log_of(logs, name));
     let count = events.len();
     let last = events.iter().filter_map(|e| e.at_ms).max();
@@ -163,7 +146,7 @@ fn can_be_dfs(radio: &Radio) -> bool {
         .any(|(low, high)| DFS_SPANS.iter().any(|(a, b)| low < b && a < high))
 }
 
-fn dfs_radar(report: &mut Report, node: &Node, logs: &[DeviceLog], now: u64) {
+fn dfs_radar(report: &mut Report, node: &Node, logs: &[ParsedLog], now: u64) {
     let name = node.name();
     let events = radar(log_of(logs, name));
     let mut by_frequency: BTreeMap<Option<u64>, Vec<&Radar>> = BTreeMap::new();
@@ -270,7 +253,7 @@ fn peak(list: &[Reversal]) -> Option<(usize, u64, u64)> {
     best
 }
 
-fn ping_pong(report: &mut Report, nodes: &[Node], logs: &[DeviceLog], now: u64, limit: f64) {
+fn ping_pong(report: &mut Report, nodes: &[Node], logs: &[ParsedLog], now: u64, limit: f64) {
     let aps: Vec<&Node> = nodes
         .iter()
         .filter(|n| n.radios.is_err() || ap_count(std::slice::from_ref(*n)) > 0)
@@ -304,7 +287,7 @@ fn ping_pong_of<'a>(
     report: &mut Report,
     (mac, client): (&Mac, &Roams),
     nodes: &[Node],
-    logs: &'a [DeviceLog],
+    logs: &'a [ParsedLog],
     limit: f64,
     named: &mut BTreeSet<&'a str>,
 ) {
@@ -338,7 +321,7 @@ fn ping_pong_of<'a>(
                 between().count()
             ),
         ];
-        let quiet = |log: &DeviceLog| {
+        let quiet = |log: &ParsedLog| {
             let node = nodes.iter().find(|n| n.name() == log.name);
             node.is_some_and(|n| governance::no_steering(n.device))
         };
@@ -472,11 +455,10 @@ fn breaks(track: &Track, wan: &str) -> (usize, usize) {
 }
 
 /// Link losses of the interface in the log.
-fn losses(log: Option<&DeviceLog>, wan: &str) -> usize {
-    let events: Vec<Placed> = log
-        .map(DeviceLog::events)
-        .unwrap_or_default()
+fn losses(log: Option<&ParsedLog>, wan: &str) -> usize {
+    let events: Vec<&Placed> = log
         .into_iter()
+        .flat_map(|log| &log.events)
         .filter(|p| matches!(&p.event, Event::InterfaceLost { interface } if interface == wan))
         .collect();
     let mut times: Vec<u64> = events.iter().filter_map(|p| p.at_ms).collect();
@@ -810,7 +792,7 @@ fn wan_health(
     report: &mut Report,
     device: &DeviceSnapshot,
     track: &Track,
-    logs: &[DeviceLog],
+    logs: &[ParsedLog],
     now: u64,
 ) {
     let name = device.name.as_str();
@@ -935,7 +917,7 @@ pub(super) fn run(
     report: &mut Report,
     snapshots: &[Snapshot],
     tracks: &[Track],
-    logs: &[DeviceLog],
+    logs: &[ParsedLog],
     ping_pong_limit: f64,
 ) {
     let newest = snapshots.last();

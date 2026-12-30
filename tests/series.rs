@@ -5,10 +5,11 @@ mod t {
     use serde_json::{Map, Value, json};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
     use wrtscope::series::{
-        Interval, airtime, client_deltas, client_points, cpu_percent, hourly, median, percent,
-        port_deltas, temperatures, tracks, trim,
+        Interval, Rules, Window, airtime, client_deltas, client_points, cpu_percent, hourly,
+        median, percent, port_deltas, subjects, temperatures, tracks,
     };
-    use wrtscope::types::Mac;
+    use wrtscope::store::Store;
+    use wrtscope::types::{Mac, Site};
 
     const QUARTER_MS: u64 = 900_000;
     const ASSOC: &str = "iwinfo.assoclist:w0";
@@ -242,6 +243,65 @@ mod t {
     }
 
     #[test]
+    fn parts_give_what_the_whole_track_gives() {
+        let mut other = device(0);
+        other.name = "other".to_string();
+        other.id = Some(Mac::parse("02:00:00:00:00:98").unwrap());
+        // Then the time of the snapshot counts.
+        other.records.iter_mut().for_each(|r| r.sent_ms = None);
+        let mut all = snapshots((0..12).map(device).collect());
+        for (n, snapshot) in all.iter_mut().enumerate() {
+            // Each device is away for some time, also for longer than one part.
+            if [1, 2, 6].contains(&n) {
+                snapshot.devices[0].connect_error = Some("refused".to_string());
+                snapshot.devices[0].id = None;
+            }
+            if ![3, 4, 5, 6, 7, 11].contains(&n) {
+                let mut one = other.clone();
+                one.responses
+                    .insert("system.info".to_string(), json!({"uptime": n * 900}));
+                snapshot.devices.push(one);
+            }
+        }
+        // The id of a device that is away now comes from an older snapshot.
+        all[11].devices.push(DeviceSnapshot {
+            id: None,
+            connect_error: Some("refused".to_string()),
+            ..other
+        });
+        let times = |i: &Interval| (i.from.at_ms, i.to.at_ms, i.rebooted);
+        let whole: Vec<_> = tracks(&all)
+            .iter()
+            .map(|t| {
+                let shots: Vec<u64> = t.shots.iter().map(|s| s.at_ms).collect();
+                (
+                    t.name.to_string(),
+                    t.intervals().map(|i| times(&i)).collect(),
+                    shots,
+                )
+            })
+            .collect::<Vec<(String, Vec<_>, _)>>();
+        assert_eq!(whole.iter().map(|w| w.1.len()).collect::<Vec<_>>(), [8, 5]);
+        for size in [1, 2, 3, 5, 12] {
+            let mut subjects = subjects(&all[11]);
+            for snapshot in all.iter().rev() {
+                subjects.iter_mut().for_each(|s| s.learn(snapshot));
+            }
+            let mut window = Window::new(subjects);
+            let mut found = vec![(String::new(), Vec::new(), Vec::new()); 2];
+            for part in all.chunks(size) {
+                window.next(part.to_vec());
+                for (part, found) in window.parts().iter().zip(&mut found) {
+                    found.0 = part.name.to_string();
+                    found.1.extend(part.intervals.iter().map(times));
+                    found.2.extend(part.shots.iter().map(|s| s.at_ms));
+                }
+            }
+            assert_eq!(found, whole, "{size}");
+        }
+    }
+
+    #[test]
     fn only_devices_of_the_newest_snapshot() {
         let mut all = with(|_| {});
         all[1].devices.clear();
@@ -325,7 +385,7 @@ mod t {
     }
 
     #[test]
-    fn trim_keeps_only_the_clients_of_the_device() {
+    fn the_rules_get_only_the_clients_of_the_device() {
         let hears = json!({"02:00:00:00:00:B0": {"signal": -60}});
         let mut all = with(|d| {
             d.responses.insert(
@@ -349,14 +409,19 @@ mod t {
             );
         });
         let before = all.clone();
-        all.iter_mut().for_each(trim);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), &Site::parse("home").unwrap()).unwrap();
+        for snapshot in &mut all {
+            let reference = store.append(snapshot).unwrap();
+            *snapshot = store.load_part(&reference, &Rules::Newest).unwrap();
+        }
         let body = |name: &str| &all[1].devices[0].responses[name];
         assert_eq!(
             body("dawn.get_hearing_map"),
             &json!({"net-a": {"02:00:00:00:00:01": hears}, "net-b": {}, "odd": 1})
         );
         // The fact that the daemon replied stays.
-        assert_eq!(body("dawn.get_network"), &Value::Null);
+        assert_eq!(body("dawn.get_network"), &json!({}));
         assert_eq!(
             body("usteer.get_clients"),
             &json!({"02:00:00:00:00:01": {"n": hears}})

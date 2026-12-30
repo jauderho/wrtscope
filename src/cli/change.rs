@@ -27,8 +27,11 @@ use wrtscope::uci;
 
 use super::collect::key_path;
 use super::diff::{absolute, span_ms};
-use super::series::load_trimmed;
-use super::{CLEAN, CONTENT, COULD_NOT_RUN, Ctx, env, json, ledger as read_ledger, warn};
+use super::series::readable;
+use super::{
+    CLEAN, CONTENT, COULD_NOT_RUN, Ctx, batch, env, json, ledger as read_ledger, load_older,
+    load_window, warn,
+};
 
 const HOUR_MS: u64 = 3_600_000;
 /// Values that settle a prediction: two hours at one each 15 minutes.
@@ -64,8 +67,9 @@ fn load(ctx: &Ctx) -> Result<Data> {
     let (store, list) = ctx.snapshots()?;
     let mut notes = Vec::new();
     let mut snapshots = Vec::new();
-    for reference in list.iter().skip(list.len().saturating_sub(WINDOW)) {
-        snapshots.extend(load_trimmed(ctx, &store, reference, &mut notes)?);
+    let (older, window) = list.split_at(list.len().saturating_sub(WINDOW));
+    for (reference, snapshot) in window.iter().zip(load_window(ctx, &store, window)) {
+        snapshots.extend(readable(reference, snapshot, &mut notes)?);
     }
     // The newest one says how the site is now. An older one must not stand for it.
     if list.last().map(|r| r.taken_ms) != snapshots.last().map(|s| s.taken_ms) {
@@ -81,14 +85,16 @@ fn load(ctx: &Ctx) -> Result<Data> {
     let mut week = Week::new(limits.refuse);
     if limits.refuse.is_some() || limits.busy.is_some() {
         snapshots.iter().for_each(|s| week.add(s));
-        // The older ones are read one at a time, because a week can be too large for the memory.
+        // The older ones are read in parts, because a week can be too large for the memory.
         let start = list
             .last()
             .map_or(0, |r| r.taken_ms.saturating_sub(Week::SPAN_MS));
-        let older = list.iter().rev().skip(WINDOW);
-        for reference in older.take_while(|r| r.taken_ms >= start) {
-            if let Some(snapshot) = load_trimmed(ctx, &store, reference, &mut notes)? {
-                week.add(&snapshot);
+        let first = older.partition_point(|r| r.taken_ms < start);
+        for part in older[first..].rchunks(batch(&store, &list)) {
+            for (reference, snapshot) in part.iter().zip(load_older(ctx, &store, part)).rev() {
+                if let Some(snapshot) = readable(reference, snapshot, &mut notes)? {
+                    week.add(&snapshot);
+                }
             }
         }
     }

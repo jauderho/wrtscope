@@ -4,20 +4,26 @@
 //! `<root>/sites/<site>/changes.jsonl` and
 //! `<root>/sites/<site>/events/<device MAC>/<UTC day>.jsonl`.
 
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use aws_lc_rs::digest::{SHA256, digest};
+use serde::de::{DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::apply::Change;
-use crate::events::{Batch, EVENT_SCHEMA};
-use crate::ledger::Entry;
-use crate::record::{SCHEMA, Snapshot};
+use crate::events::{Batch, Cursor, EVENT_SCHEMA, Entry, Gap};
+use crate::ledger;
+use crate::parallel;
+use crate::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
+use crate::series;
 use crate::types::{Mac, Site, utc_date, utc_midnight};
 
 /// Largest uncompressed snapshot that is written or read.
@@ -30,6 +36,10 @@ const HASH_LEN: usize = 16;
 /// 10000-01-01. Later times do not fit in the stamp.
 const END_MS: u64 = 253_402_300_800_000;
 const DAY_MS: u64 = 86_400_000;
+/// The first part of an event file that is read from its end. Most batches are shorter.
+const TAIL_BYTES: u64 = 16 * 1024;
+/// The text of all snapshots that are read at the same time.
+const TEXT_BUDGET: u64 = 512 * 1024 * 1024;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_RETRY: Duration = Duration::from_millis(20);
 
@@ -73,6 +83,8 @@ pub struct SnapshotRef {
 
 pub struct Store {
     dir: PathBuf,
+    /// `at_once`, when it is known.
+    at_once: OnceLock<usize>,
 }
 
 /// Adds the action and path to an I/O error.
@@ -132,6 +144,36 @@ impl Drop for TempFile {
 }
 
 impl Store {
+    fn at(dir: PathBuf) -> Self {
+        Store {
+            dir,
+            at_once: OnceLock::new(),
+        }
+    }
+
+    /// How many snapshots can be read at the same time without much memory. In a dense site the
+    /// text of one is 100 MB, and in a small one 200 KB.
+    pub fn at_once(&self, list: &[SnapshotRef]) -> usize {
+        *self.at_once.get_or_init(|| {
+            // One that cannot be read is small: that ends its read.
+            let newest = list.last().and_then(|reference| {
+                let mut text = zstd::Decoder::new(File::open(&reference.path).ok()?).ok()?;
+                io::copy(&mut text, &mut io::sink()).ok()
+            });
+            let most = TEXT_BUDGET / newest.unwrap_or(1).max(1);
+            usize::try_from(most).unwrap_or(usize::MAX).clamp(1, 64)
+        })
+    }
+
+    /// `read` for each snapshot of `list`, some at the same time. The result has the same order.
+    pub fn read_all<R: Send>(
+        &self,
+        list: &[SnapshotRef],
+        read: impl Fn(&SnapshotRef) -> R + Sync,
+    ) -> Vec<R> {
+        parallel::map_at_most(self.at_once(list), list, read)
+    }
+
     /// Creates the directories (mode 0700).
     pub fn create(root: &Path, site: &Site) -> Result<Self, StoreError> {
         let dir = root.join("sites").join(site.as_str());
@@ -144,7 +186,7 @@ impl Store {
                 dirs.create(&path).map_err(at("create", &path))?;
             }
         }
-        Ok(Store { dir })
+        Ok(Store::at(dir))
     }
 
     /// `None` when the site was never recorded. Creates nothing.
@@ -154,7 +196,7 @@ impl Store {
             return Ok(None);
         }
         is_real_dir(&dir.join("snapshots"))?;
-        Ok(Some(Store { dir }))
+        Ok(Some(Store::at(dir)))
     }
 
     /// Writes to a temporary file, syncs, then renames. Never overwrites. Files are 0600.
@@ -229,7 +271,60 @@ impl Store {
 
     /// Checks the hash, the size limit and the schema.
     pub fn load(&self, reference: &SnapshotRef) -> Result<Snapshot, StoreError> {
-        load_limited(&reference.path, MAX_SNAPSHOT_BYTES)
+        self.load_part(reference, &All)
+    }
+
+    /// As `load`, with what `wanted` names. The rest is not read, which is much faster.
+    pub fn load_part(
+        &self,
+        reference: &SnapshotRef,
+        wanted: &impl Wanted,
+    ) -> Result<Snapshot, StoreError> {
+        let path = &reference.path;
+        let (taken_ms, text) = read_verified(path, MAX_SNAPSHOT_BYTES)?;
+        let (mut snapshot, replies) = split(path, taken_ms, &text, wanted)?;
+        for (device, mut replies) in snapshot.devices.iter_mut().zip(replies) {
+            // Stable: the others keep their order.
+            replies.sort_by_key(|(source, _)| wanted.is_last(source));
+            let mut context = None;
+            for (source, body) in replies {
+                if wanted.is_last(&source) && context.is_none() {
+                    context = Some(wanted.context(&device.responses));
+                }
+                let body = parse_reply(path, &source, body, wanted, context.as_ref())?;
+                device.responses.insert(source.into_owned(), body);
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// The records and the replies of the `sources` only.
+    pub fn load_only(
+        &self,
+        reference: &SnapshotRef,
+        sources: impl Fn(&str) -> bool,
+    ) -> Result<Snapshot, StoreError> {
+        self.load_part(reference, &Sources(sources))
+    }
+
+    /// As `load_only`, but the replies stay text until somebody needs them.
+    pub fn load_text(
+        &self,
+        reference: &SnapshotRef,
+        sources: impl Fn(&str) -> bool,
+    ) -> Result<Unparsed, StoreError> {
+        let path = &reference.path;
+        let (taken_ms, text) = read_verified(path, MAX_SNAPSHOT_BYTES)?;
+        let (snapshot, replies) = split(path, taken_ms, &text, &Sources(sources))?;
+        let own = |(source, body): (Cow<str>, &RawValue)| (source.into_owned(), body.to_owned());
+        Ok(Unparsed {
+            path: path.clone(),
+            snapshot,
+            replies: replies
+                .into_iter()
+                .map(|all| all.into_iter().map(own).collect())
+                .collect(),
+        })
     }
 
     pub fn append_run(&self, run: &RunRecord) -> Result<(), StoreError> {
@@ -248,7 +343,7 @@ impl Store {
         let dir = self.event_dir(device);
         let mut newest = None;
         for path in event_files(&dir)?.iter().rev() {
-            newest = read_events(path)?.0.pop();
+            newest = newest_batch(path)?;
             if newest.is_some() {
                 break;
             }
@@ -275,28 +370,38 @@ impl Store {
     /// The batches of a device from the UTC day of `from_ms`, oldest first, plus the number of
     /// lines that could not be read.
     pub fn events(&self, device: &Mac, from_ms: u64) -> Result<(Vec<Batch>, usize), StoreError> {
+        self.events_with(device, from_ms, |_| true)
+    }
+
+    /// As `events`, with only the entries whose text `keep` accepts.
+    pub fn events_with(
+        &self,
+        device: &Mac,
+        from_ms: u64,
+        keep: impl Fn(&str) -> bool + Sync,
+    ) -> Result<(Vec<Batch>, usize), StoreError> {
         let _lock = self.lock(false)?;
         let (year, month, day) = utc_date(from_ms);
         let first = format!("{year:04}{month:02}{day:02}.jsonl");
         let mut batches = Vec::new();
         let mut unreadable = 0;
-        for path in event_files(&self.event_dir(device))? {
-            if path.file_name().is_some_and(|name| *name >= *first) {
-                let (found, bad) = read_events(&path)?;
-                batches.extend(found);
-                unreadable += bad;
-            }
+        let mut files = event_files(&self.event_dir(device))?;
+        files.retain(|path| path.file_name().is_some_and(|name| *name >= *first));
+        for read in parallel::map(&files, |path| read_events(path, &keep)) {
+            let (found, bad) = read?;
+            batches.extend(found);
+            unreadable += bad;
         }
         Ok((batches, unreadable))
     }
 
-    pub fn append_prediction(&self, entry: &Entry) -> Result<(), StoreError> {
+    pub fn append_prediction(&self, entry: &ledger::Entry) -> Result<(), StoreError> {
         let _lock = self.lock(true)?;
         append_line(&self.dir, "ledger.jsonl", entry)
     }
 
     /// Oldest first, plus the number of lines that could not be read.
-    pub fn ledger(&self) -> Result<(Vec<Entry>, usize), StoreError> {
+    pub fn ledger(&self) -> Result<(Vec<ledger::Entry>, usize), StoreError> {
         let _lock = self.lock(false)?;
         read_lines(&self.dir.join("ledger.jsonl"))
     }
@@ -502,29 +607,135 @@ fn event_files(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
     Ok(found)
 }
 
+/// `Entry` as it is on disk. The text is copied only when it is kept.
+#[derive(Deserialize)]
+struct RawEntry<'a> {
+    id: u64,
+    time_ms: u64,
+    at_ms: Option<u64>,
+    priority: u64,
+    #[serde(borrow)]
+    msg: Cow<'a, str>,
+}
+
+/// `Batch` as it is on disk.
+#[derive(Deserialize)]
+struct RawBatch<'a> {
+    schema: u32,
+    collector: String,
+    device: String,
+    read_ms: u64,
+    covers_from_ms: u64,
+    gap: Option<Gap>,
+    buffer_ms: Option<u64>,
+    last: Option<Cursor>,
+    skipped: u64,
+    unreadable: u64,
+    #[serde(borrow)]
+    entries: Vec<RawEntry<'a>>,
+}
+
+impl RawBatch<'_> {
+    /// With the entries whose text `keep` accepts.
+    fn own(self, keep: impl Fn(&str) -> bool) -> Batch {
+        let entries = self.entries.into_iter().filter(|entry| keep(&entry.msg));
+        Batch {
+            schema: self.schema,
+            collector: self.collector,
+            device: self.device,
+            read_ms: self.read_ms,
+            covers_from_ms: self.covers_from_ms,
+            gap: self.gap,
+            buffer_ms: self.buffer_ms,
+            last: self.last,
+            skipped: self.skipped,
+            unreadable: self.unreadable,
+            entries: entries
+                .map(|entry| Entry {
+                    id: entry.id,
+                    time_ms: entry.time_ms,
+                    at_ms: entry.at_ms,
+                    priority: entry.priority,
+                    msg: entry.msg.into_owned(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// One line of an event file. `None` when it cannot be read.
+fn parse_batch(
+    path: &Path,
+    line: &[u8],
+    keep: impl Fn(&str) -> bool,
+) -> Result<Option<Batch>, StoreError> {
+    let batch = serde_json::from_slice::<RawBatch>(line).ok();
+    // As for a snapshot: a newer schema can be the reason that a line cannot be read.
+    let schema = match &batch {
+        Some(batch) => Some(batch.schema),
+        None => serde_json::from_slice(line).ok().map(|p: Probe| p.schema),
+    };
+    match schema {
+        Some(found) if found > EVENT_SCHEMA => Err(StoreError::NewerSchema {
+            path: path.to_owned(),
+            found,
+            supported: EVENT_SCHEMA,
+        }),
+        _ => Ok(batch.map(|batch| batch.own(keep))),
+    }
+}
+
 /// Oldest first, plus the number of lines that could not be read.
-fn read_events(path: &Path) -> Result<(Vec<Batch>, usize), StoreError> {
+fn read_events(
+    path: &Path,
+    keep: impl Fn(&str) -> bool,
+) -> Result<(Vec<Batch>, usize), StoreError> {
     let bytes = fs::read(path).map_err(at("read", path))?;
     let mut batches = Vec::new();
     let mut unreadable = 0;
     for line in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-        // Probe first, as for a snapshot.
-        match serde_json::from_slice::<Probe>(line) {
-            Ok(Probe { schema: found }) if found > EVENT_SCHEMA => {
-                return Err(StoreError::NewerSchema {
-                    path: path.to_owned(),
-                    found,
-                    supported: EVENT_SCHEMA,
-                });
-            }
-            _ => {}
-        }
-        match serde_json::from_slice(line) {
-            Ok(batch) => batches.push(batch),
-            Err(_) => unreadable += 1,
+        match parse_batch(path, line, &keep)? {
+            Some(batch) => batches.push(batch),
+            None => unreadable += 1,
         }
     }
     Ok((batches, unreadable))
+}
+
+/// The newest batch of a file. Reads from the end, because a day can be some megabytes long and
+/// this runs every two minutes.
+fn newest_batch(path: &Path) -> Result<Option<Batch>, StoreError> {
+    let mut file = File::open(path).map_err(at("open", path))?;
+    let mut start = file.metadata().map_err(at("inspect", path))?.len();
+    let mut size = TAIL_BYTES;
+    // The first part of a line whose start is not read yet.
+    let mut open: Vec<u8> = Vec::new();
+    while start > 0 {
+        let part = size.min(start);
+        start -= part;
+        size = size.saturating_mul(2);
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(start))
+            .and_then(|_| (&mut file).take(part).read_to_end(&mut bytes))
+            .map_err(at("read", path))?;
+        bytes.append(&mut open);
+        // Before the first line break, a line can have a start that is not read yet.
+        let known = match bytes.iter().position(|&b| b == b'\n') {
+            _ if start == 0 => 0,
+            Some(at) => at,
+            None => bytes.len(),
+        };
+        for line in bytes[known..].rsplit(|&b| b == b'\n') {
+            if !line.is_empty()
+                && let Some(batch) = parse_batch(path, line, |_| true)?
+            {
+                return Ok(Some(batch));
+            }
+        }
+        bytes.truncate(known);
+        open = bytes;
+    }
+    Ok(None)
 }
 
 #[derive(Deserialize)]
@@ -536,7 +747,10 @@ struct Probe {
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, StoreError> {
     let file = File::open(path).map_err(at("open", path))?;
     let decoder = zstd::Decoder::new(file).map_err(at("read", path))?;
+    // Room for all of it: each time a large buffer grows, macOS can keep the old memory. The
+    // part that is not used takes no memory. Without that room the buffer grows as usual.
     let mut json = Vec::new();
+    let _ = json.try_reserve_exact(usize::try_from(limit + 1).unwrap_or(0));
     decoder
         .take(limit + 1)
         .read_to_end(&mut json)
@@ -550,7 +764,8 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, StoreError> {
     Ok(json)
 }
 
-fn load_limited(path: &Path, limit: u64) -> Result<Snapshot, StoreError> {
+/// Time and JSON text of a snapshot, after a check of the size and the hash.
+fn read_verified(path: &Path, limit: u64) -> Result<(u64, String), StoreError> {
     let (taken_ms, expected) = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -560,27 +775,382 @@ fn load_limited(path: &Path, limit: u64) -> Result<Snapshot, StoreError> {
     if hash(&json) != expected {
         return Err(damaged(path, "content does not match the hash in the name"));
     }
-    let bad_json = |e: serde_json::Error| damaged(path, format!("bad JSON: {e}"));
-    // Probe first: a newer schema can fail the full parse for a reason that does not help.
-    let found = serde_json::from_slice::<Probe>(&json)
-        .map_err(bad_json)?
-        .schema;
-    if found > SCHEMA {
-        return Err(StoreError::NewerSchema {
-            path: path.to_owned(),
-            found,
-            supported: SCHEMA,
-        });
+    let text = String::from_utf8(json).map_err(|e| damaged(path, format!("bad JSON: {e}")))?;
+    Ok((taken_ms, text))
+}
+
+/// What to read of a snapshot. A reply that is left out reads as "not recorded", which is
+/// unknown and never healthy.
+pub trait Wanted {
+    /// What the replies of a device say about the fields of its last ones.
+    type Context;
+
+    fn context(&self, replies: &Map<String, Value>) -> Self::Context;
+
+    /// To read this reply, `context` is needed.
+    fn is_last(&self, _source: &str) -> bool {
+        false
     }
-    let snapshot: Snapshot = serde_json::from_slice(&json).map_err(bad_json)?;
-    if snapshot.taken_ms != taken_ms {
+
+    fn reply(&self, source: &str) -> bool;
+
+    fn record(&self, source: &str) -> bool {
+        self.reply(source)
+    }
+
+    /// The list of the sources that were planned.
+    fn planned(&self) -> bool {
+        false
+    }
+
+    /// `field` leaves out something of this reply.
+    fn has_fields(&self, _source: &str) -> bool {
+        false
+    }
+
+    /// `path` is the names from the reply down to a field. A list adds no name. A field that is left
+    /// out reads as if the device did not send it. There is a context for the last replies.
+    fn field(&self, _source: &str, _path: &[String], _: Option<&Self::Context>) -> bool {
+        true
+    }
+}
+
+struct All;
+
+impl Wanted for All {
+    type Context = ();
+
+    fn context(&self, _: &Map<String, Value>) {}
+
+    fn reply(&self, _: &str) -> bool {
+        true
+    }
+
+    fn planned(&self) -> bool {
+        true
+    }
+}
+
+/// The records and the replies of some sources.
+pub struct Sources<F>(pub F);
+
+impl<F: Fn(&str) -> bool> Wanted for Sources<F> {
+    type Context = ();
+
+    fn context(&self, _: &Map<String, Value>) {}
+
+    fn reply(&self, source: &str) -> bool {
+        (self.0)(source)
+    }
+
+    fn has_fields(&self, source: &str) -> bool {
+        series::has_unused(source)
+    }
+
+    fn field(&self, source: &str, path: &[String], _: Option<&()>) -> bool {
+        !series::is_unused(source, path)
+    }
+}
+
+/// Text that is copied only when it has an escape.
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+/// `FetchRecord` as it is on disk.
+#[derive(Deserialize)]
+struct RawRecord<'a> {
+    #[serde(borrow)]
+    source: Cow<'a, str>,
+    #[serde(borrow)]
+    outcome: Cow<'a, str>,
+    reason: Option<String>,
+    sent_ms: Option<u64>,
+    elapsed_ms: u64,
+}
+
+impl RawRecord<'_> {
+    fn own(self) -> Result<FetchRecord, String> {
+        Ok(FetchRecord {
+            outcome: match (&*self.outcome, self.reason) {
+                ("ok", _) => FetchOutcome::Ok,
+                ("absent", _) => FetchOutcome::Absent,
+                ("denied", _) => FetchOutcome::Denied,
+                ("failed", Some(reason)) => FetchOutcome::Failed { reason },
+                (other, _) => return Err(format!("bad outcome {other:?} of {:?}", self.source)),
+            },
+            source: self.source.into_owned(),
+            sent_ms: self.sent_ms,
+            elapsed_ms: self.elapsed_ms,
+        })
+    }
+}
+
+/// The text of each reply by source name, in the order of the file.
+type Replies<'a> = Vec<(Cow<'a, str>, &'a RawValue)>;
+
+/// `Snapshot` with replies that are still text.
+#[derive(Deserialize)]
+struct RawSnapshot<'a> {
+    schema: u32,
+    collector: String,
+    site: String,
+    taken_ms: u64,
+    #[serde(borrow)]
+    devices: Vec<RawDevice<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawDevice<'a> {
+    name: String,
+    id: Option<Mac>,
+    role: String,
+    connect_error: Option<String>,
+    clock_skew_ms: Option<i64>,
+    #[serde(borrow)]
+    planned: Vec<Text<'a>>,
+    #[serde(borrow)]
+    records: Vec<RawRecord<'a>>,
+    #[serde(borrow, deserialize_with = "raw_replies")]
+    responses: Replies<'a>,
+}
+
+fn raw_replies<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Replies<'de>, D::Error> {
+    struct Entries;
+    impl<'de> Visitor<'de> for Entries {
+        type Value = Replies<'de>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut all = Vec::with_capacity(map.size_hint().unwrap_or_default());
+            while let Some((Text(source), body)) = map.next_entry()? {
+                all.push((source, body));
+            }
+            Ok(all)
+        }
+    }
+    deserializer.deserialize_map(Entries)
+}
+
+/// The snapshot without replies, and the wanted replies of each device.
+fn split<'a>(
+    path: &Path,
+    taken_ms: u64,
+    text: &'a str,
+    wanted: &impl Wanted,
+) -> Result<(Snapshot, Vec<Replies<'a>>), StoreError> {
+    let newer = |found| StoreError::NewerSchema {
+        path: path.to_owned(),
+        found,
+        supported: SCHEMA,
+    };
+    let raw: RawSnapshot = serde_json::from_str(text).map_err(|error| {
+        // A newer schema can fail here for a reason that does not help.
+        match serde_json::from_str::<Probe>(text) {
+            Ok(Probe { schema }) if schema > SCHEMA => newer(schema),
+            _ => damaged(path, format!("bad JSON: {error}")),
+        }
+    })?;
+    if raw.schema > SCHEMA {
+        return Err(newer(raw.schema));
+    }
+    if raw.taken_ms != taken_ms {
         return Err(damaged(path, "time does not match the name"));
     }
-    Ok(snapshot)
+    let mut replies = Vec::with_capacity(raw.devices.len());
+    let devices = raw.devices.into_iter().map(|device| {
+        let mut own = device.responses;
+        own.retain(|(source, _)| wanted.reply(source));
+        replies.push(own);
+        let records = device.records.into_iter();
+        let records = records.filter(|record| wanted.record(&record.source));
+        let mut planned = device.planned;
+        planned.retain(|_| wanted.planned());
+        Ok(DeviceSnapshot {
+            name: device.name,
+            id: device.id,
+            role: device.role,
+            connect_error: device.connect_error,
+            clock_skew_ms: device.clock_skew_ms,
+            planned: planned.into_iter().map(|Text(t)| t.into_owned()).collect(),
+            records: records
+                .map(|record| record.own().map_err(|e| damaged(path, e)))
+                .collect::<Result<_, _>>()?,
+            responses: Map::new(),
+        })
+    });
+    let snapshot = Snapshot {
+        schema: raw.schema,
+        collector: raw.collector,
+        site: raw.site,
+        taken_ms: raw.taken_ms,
+        devices: devices.collect::<Result<_, _>>()?,
+    };
+    Ok((snapshot, replies))
+}
+
+fn parse_reply<W: Wanted>(
+    path: &Path,
+    source: &str,
+    body: &RawValue,
+    wanted: &W,
+    context: Option<&W::Context>,
+) -> Result<Value, StoreError> {
+    let text = body.get();
+    if wanted.has_fields(source) {
+        let mut json = serde_json::Deserializer::from_str(text);
+        let sieve = Sieve {
+            wanted,
+            context,
+            source,
+            path: &mut Vec::new(),
+        };
+        sieve.deserialize(&mut json)
+    } else {
+        serde_json::from_str(text)
+    }
+    .map_err(|e| damaged(path, format!("bad JSON: {e}")))
+}
+
+/// Reads a reply without the fields that are not wanted.
+struct Sieve<'a, W: Wanted> {
+    wanted: &'a W,
+    context: Option<&'a W::Context>,
+    source: &'a str,
+    path: &'a mut Vec<String>,
+}
+
+impl<W: Wanted> Sieve<'_, W> {
+    fn inside(&mut self) -> Sieve<'_, W> {
+        Sieve {
+            wanted: self.wanted,
+            context: self.context,
+            source: self.source,
+            path: self.path,
+        }
+    }
+}
+
+impl<'de, W: Wanted> DeserializeSeed<'de> for Sieve<'_, W> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, W: Wanted> Visitor<'de> for Sieve<'_, W> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut list: A) -> Result<Value, A::Error> {
+        let mut all = Vec::new();
+        while let Some(value) = list.next_element_seed(self.inside())? {
+            all.push(value);
+        }
+        Ok(Value::Array(all))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
+        let mut all = Map::new();
+        while let Some(name) = map.next_key::<String>()? {
+            self.path.push(name);
+            let wanted = self.wanted.field(self.source, self.path, self.context);
+            let value = if wanted {
+                Some(map.next_value_seed(self.inside())?)
+            } else {
+                map.next_value::<IgnoredAny>()?;
+                None
+            };
+            if let (Some(name), Some(value)) = (self.path.pop(), value) {
+                all.insert(name, value);
+            }
+        }
+        Ok(Value::Object(all))
+    }
+}
+
+/// A verified snapshot with replies that are still text. Most replies are the same as in the
+/// snapshot before, and to compare text is much faster than to parse it.
+pub struct Unparsed {
+    path: PathBuf,
+    /// Without replies.
+    snapshot: Snapshot,
+    /// For each device.
+    replies: Vec<Vec<(String, Box<RawValue>)>>,
+}
+
+impl Unparsed {
+    /// The devices and what each source gave are the same. Only times can be different.
+    #[must_use]
+    pub fn same_content(&self, other: &Self) -> bool {
+        let (a, b) = (&self.snapshot.devices, &other.snapshot.devices);
+        let same_replies = || {
+            let all = self.replies.iter().zip(&other.replies);
+            all.into_iter().all(|(a, b)| {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((x, v), (y, w))| x == y && v.get() == w.get())
+            })
+        };
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                x.name == y.name
+                    && x.id == y.id
+                    && x.connect_error == y.connect_error
+                    && x.records.len() == y.records.len()
+                    && x.records
+                        .iter()
+                        .zip(&y.records)
+                        .all(|(r, s)| r.source == s.source && r.outcome == s.outcome)
+            })
+            && same_replies()
+    }
+
+    pub fn parse(&self) -> Result<Snapshot, StoreError> {
+        let mut snapshot = self.snapshot.clone();
+        for (device, replies) in snapshot.devices.iter_mut().zip(&self.replies) {
+            for (source, body) in replies {
+                let body = parse_reply(&self.path, source, body, &All, None)?;
+                device.responses.insert(source.clone(), body);
+            }
+        }
+        Ok(snapshot)
+    }
 }
 
 fn hash(json: &[u8]) -> String {
-    Sha256::digest(json)[..HASH_LEN / 2]
+    digest(&SHA256, json).as_ref()[..HASH_LEN / 2]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -666,6 +1236,53 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_batch_is_found_from_the_end() {
+        let batch = |read_ms: u64, length: usize| Batch {
+            schema: EVENT_SCHEMA,
+            collector: String::new(),
+            device: "ap".to_string(),
+            read_ms,
+            covers_from_ms: 0,
+            gap: None,
+            buffer_ms: None,
+            last: None,
+            skipped: 0,
+            unreadable: 0,
+            entries: vec![Entry {
+                id: 1,
+                time_ms: 1,
+                at_ms: None,
+                priority: 6,
+                msg: "x".repeat(length),
+            }],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("20240101.jsonl");
+        let tail = usize::try_from(TAIL_BYTES).unwrap();
+        // Shorter than one part, at its border, and longer than some parts.
+        let lengths = (0..5).chain(tail - 300..tail + 20).chain([5 * tail]);
+        for (n, length) in lengths.enumerate() {
+            for (end, extra) in [("", 0), ("\n", 0), ("\n{\"torn", 0), ("\n", 3 * tail)] {
+                let old = serde_json::to_string(&batch(1, 40)).unwrap();
+                let new = serde_json::to_string(&batch(2, length)).unwrap();
+                let bad = "x".repeat(extra);
+                fs::write(&path, format!("{old}\n{new}{end}{bad}")).unwrap();
+                let found = newest_batch(&path).unwrap();
+                assert_eq!(found.unwrap().read_ms, 2, "{n} {length} {end:?} {extra}");
+            }
+        }
+        fs::write(&path, "\n{}\nno batch\n").unwrap();
+        assert_eq!(newest_batch(&path).unwrap(), None);
+        fs::write(&path, "").unwrap();
+        assert_eq!(newest_batch(&path).unwrap(), None);
+        fs::write(&path, format!("{{\"schema\":{}}}\n", EVENT_SCHEMA + 1)).unwrap();
+        assert!(matches!(
+            newest_batch(&path),
+            Err(StoreError::NewerSchema { .. })
+        ));
+    }
+
+    #[test]
     fn zstd_bomb_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir
@@ -674,7 +1291,7 @@ mod tests {
         let packed = zstd::encode_all(io::repeat(b' ').take(4 << 20), 0).unwrap();
         assert!(packed.len() < 4096);
         fs::write(&path, packed).unwrap();
-        let error = load_limited(&path, 1 << 20).unwrap_err();
+        let error = read_verified(&path, 1 << 20).unwrap_err();
         assert!(error.to_string().contains("larger than"), "{error}");
     }
 }

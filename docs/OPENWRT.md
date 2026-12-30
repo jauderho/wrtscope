@@ -1054,12 +1054,13 @@ was measured.
 | Mobile | A device without power loses its clock | `governance.clock_wrong` |
 | Mobile | The Wi-Fi uplink and our AP share one radio | `capacity.uplink_shares_radio` |
 
-Measured on a made-up site with 12 APs, 1800 clients and 100 snapshots: `check` went from
-49 240 lines, 22 s and 4.6 GB to 1402 lines, 5.5 s and 1.6 GB. With 4 APs and 240 clients it needs
-0.6 s and 0.2 GB. Limits:
+Measured on made-up sites with 12 APs, 1800 clients and 100 snapshots: `check` prints 1402 lines and
+not 49 240. In the worst case, where the text of one snapshot is 112 MB and the limit is 128 MB,
+`check` needs 13 s and 2.4 GB on a computer with 8 cores, `series` 9 s and 1.3 GB, and `history`
+8 s and 0.5 GB. A small site needs 0.1 s and 0.1 GB. Limits:
 
-- The memory grows with clients times snapshots. `series` and `predict` read up to 1000 snapshots,
-  so a site with thousands of clients needs more memory than a small computer has.
+- `check` and `propose` keep up to 100 snapshots in memory, so their memory grows with the clients
+  of the site. The other commands read the snapshots in parts.
 - `propose` never selects a channel that needs radar checks or 6 GHz. In a full
   building these can be the only good answers, and a person must choose them.
 - 70% busy time and 5 clients are not calibrated on real dense sites. The limits of the uneven

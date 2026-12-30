@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
-use wrtscope::events::{DeviceLog, Event, Gap, SAME_WRITE_MS, roams};
+use wrtscope::events::{DeviceLog, Event, Gap, ParsedLog, SAME_WRITE_MS, roams};
+use wrtscope::parallel;
 use wrtscope::terminal::sanitize;
 use wrtscope::types::utc;
 
@@ -194,26 +195,31 @@ fn gaps(log: &DeviceLog, since: u64) -> Vec<Row> {
 
 /// The logins, writes, radar events and lost links of one device, and the number of lines that were not
 /// understood.
-fn entries(log: &DeviceLog, since: u64) -> (Vec<Row>, usize) {
+fn entries(log: &ParsedLog, since: u64) -> (Vec<Row>, usize) {
     let mut rows = Vec::new();
     let mut unreadable = 0;
-    for placed in log.events() {
+    for placed in &log.events {
         if placed.at_ms.unwrap_or(placed.before_ms) < since {
             continue;
         }
-        let what = match placed.event {
+        let what = match &placed.event {
             Event::Login { user, from, how } => What::Login {
                 how,
-                user,
-                address: from,
+                user: user.clone(),
+                address: from.clone(),
                 times: 1,
             },
             Event::Radar { ifname, mhz } => What::Radar {
                 ifname: ifname.to_string(),
-                mhz,
+                mhz: *mhz,
             },
-            Event::InterfaceLost { interface } => What::Link { interface },
-            Event::Written { package, removed } => What::Write { package, removed },
+            Event::InterfaceLost { interface } => What::Link {
+                interface: interface.clone(),
+            },
+            Event::Written { package, removed } => What::Write {
+                package: package.clone(),
+                removed: *removed,
+            },
             Event::Unreadable => {
                 unreadable += 1;
                 continue;
@@ -321,6 +327,7 @@ pub(super) fn run(
         logs = load(since.saturating_sub(DAY_MS))?;
     }
 
+    let parsed = parallel::map(&logs, |log| log.parsed(0));
     let shown = |name: &str| device.is_none_or(|d| d == name);
     let mut rows = Vec::new();
     let mut devices = Vec::new();
@@ -333,9 +340,9 @@ pub(super) fn run(
             gaps: 0,
             unreadable_lines: 0,
         };
-        if let Some(log) = logs.iter().find(|l| l.name == *name) {
+        if let Some((log, parsed)) = logs.iter().zip(&parsed).find(|(l, _)| l.name == *name) {
             let holes = gaps(log, since);
-            let (events, unreadable) = entries(log, since);
+            let (events, unreadable) = entries(parsed, since);
             summary.log = true;
             summary.complete_percent = percent(log, since, until);
             summary.gaps = holes.len();
@@ -346,7 +353,7 @@ pub(super) fn run(
         devices.push(summary);
     }
     // All logs are needed here: a roam has two devices.
-    for (mac, roams) in roams(&logs) {
+    for (mac, roams) in roams(&parsed) {
         for roam in roams.chains.into_iter().flatten() {
             let name = |index: usize| logs.get(index).map(|l| l.name.as_str());
             let (Some(old), Some(new)) = (name(roam.from), name(roam.to)) else {

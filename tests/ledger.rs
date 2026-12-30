@@ -8,7 +8,7 @@ mod t {
         Baseline, Claim, ClaimState, Entry, LEDGER_SCHEMA, Prediction, Verdict, attributed, claims,
         grade,
     };
-    use wrtscope::metrics::{Metric, Point, Stat, Values, keep_used, values};
+    use wrtscope::metrics::{Metric, Point, Stat, Values, values};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
     use wrtscope::series::tracks;
     use wrtscope::store::Store;
@@ -454,7 +454,7 @@ mod t {
     }
 
     #[test]
-    fn replies_that_no_metric_uses_are_dropped() {
+    fn a_metric_needs_only_the_sources_that_it_names() {
         let mut full = measured();
         for snapshot in &mut full {
             let responses = &mut snapshot.devices[0].responses;
@@ -468,20 +468,18 @@ mod t {
                 responses.insert(source.to_string(), json!({}));
             }
         }
-        let mut thin = full.clone();
-        for snapshot in &mut thin {
-            keep_used(snapshot, &["wireless"].into());
-        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), &Site::parse("home").unwrap()).unwrap();
+        let references: Vec<_> = full.iter().map(|s| store.append(s).unwrap()).collect();
         let count = |s: &[Snapshot]| s[0].devices[0].responses.len();
-        assert_eq!(count(&thin) + 5, count(&full));
         for metric in Metric::ALL {
+            let load = |r| store.load_only(r, |source| metric.uses(source)).unwrap();
+            let thin: Vec<Snapshot> = references.iter().map(load).collect();
+            assert!(count(&thin) + 5 < count(&full), "{metric:?}");
             let found = values(metric, &tracks(&thin));
             assert!(!found.is_empty(), "{metric:?}");
             assert_eq!(found, values(metric, &tracks(&full)), "{metric:?}");
         }
-        assert!(thin[0].devices[0].responses.contains_key("uci.wireless"));
-        keep_used(&mut thin[0], &[].into());
-        assert!(!thin[0].devices[0].responses.contains_key("uci.wireless"));
     }
 
     #[test]

@@ -8,19 +8,21 @@ use std::mem;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use wrtscope::apply::current;
-use wrtscope::diff::{WHOLE_PACKAGE, addresses, names_its_section};
+use wrtscope::diff::{WHOLE_PACKAGE, addresses, names_its_section, source_name};
 use wrtscope::ledger::{
     self, Baseline, Claim, ClaimState, Entry, Graded, LEDGER_SCHEMA, Prediction, Verdict,
 };
-use wrtscope::metrics::{Metric, Point, Stat, Values, keep_used, values};
+use wrtscope::metrics::{Metric, Point, Stat, Values, join, part_values, values};
+use wrtscope::parallel;
 use wrtscope::record::Snapshot;
 use wrtscope::series::tracks;
+use wrtscope::store::SnapshotRef;
 use wrtscope::terminal::sanitize;
 use wrtscope::types::{now_unix_millis, utc};
 
 use super::diff::{DAY_MS, cutoff, span_ms, write_note};
 use super::inspect::write_table;
-use super::series::{keep_metrics, load_newest, load_one};
+use super::series::{load_only, walk};
 use super::{CLEAN, CONTENT, Ctx, json, ledger as read_ledger, warn};
 
 /// The time that the baseline and the default of `metrics` cover.
@@ -74,8 +76,19 @@ pub(super) fn metrics(
         None => newest.taken_ms.saturating_sub(BASELINE_MS),
     };
     let mut notes = Vec::new();
-    let snapshots = load_newest(ctx, &store, &list, &mut notes, keep_metrics)?;
-    let tracks = tracks(&snapshots);
+    let metrics: Vec<Metric> = Metric::ALL
+        .into_iter()
+        .filter(|m| wanted.is_none_or(|w| w == *m))
+        .collect();
+    let used = |source: &str| metrics.iter().any(|m| m.uses(source));
+    let mut found: BTreeMap<Metric, Vec<Values>> = BTreeMap::new();
+    walk(ctx, &store, &list, &mut notes, used, |parts| {
+        let each = |metric: &Metric| parts.iter().map(|p| part_values(*metric, p)).collect();
+        let values: Vec<Vec<Values>> = parallel::map(&metrics, each);
+        for (metric, values) in metrics.iter().zip(values) {
+            found.entry(*metric).or_default().extend(values);
+        }
+    })?;
     let shown = |subject: &str| {
         device.is_none_or(|name| {
             subject
@@ -84,11 +97,8 @@ pub(super) fn metrics(
         })
     };
     let mut rows = Vec::new();
-    for metric in Metric::ALL {
-        if wanted.is_some_and(|w| w != metric) {
-            continue;
-        }
-        for (subject, mut points) in values(metric, &tracks) {
+    for metric in metrics.iter().copied() {
+        for (subject, mut points) in join(found.remove(&metric).unwrap_or_default()) {
             points.retain(|p| p.at_ms > from);
             // `None` when no value is left.
             let (Some(found), Some(last)) = (Baseline::of(&points), points.last()) else {
@@ -300,8 +310,18 @@ pub(super) fn predict(ctx: &Ctx, out: &mut String, args: &Predict) -> Result<u8>
     }
 
     let mut notes = Vec::new();
-    let snapshots = load_newest(ctx, &store, &list, &mut notes, keep_metrics)?;
-    let mut found = values(metric, &tracks(&snapshots));
+    let mut found = Vec::new();
+    walk(
+        ctx,
+        &store,
+        &list,
+        &mut notes,
+        |s| metric.uses(s),
+        |parts| {
+            found.extend(parts.iter().map(|part| part_values(metric, part)));
+        },
+    )?;
+    let mut found = join(found);
     let from = newest.taken_ms.saturating_sub(BASELINE_MS);
     let points = found.remove(&args.subject).unwrap_or_default();
     let week: Vec<Point> = points.iter().copied().filter(|p| p.at_ms > from).collect();
@@ -471,18 +491,22 @@ pub(super) fn grade(ctx: &Ctx, out: &mut String, id: Option<&str>, as_json: bool
         // The same data must give the same result on any day, so this is the clock.
         let mut now = None;
         for reference in list.iter().rev() {
-            if let Some(snapshot) = load_one(ctx, &store, reference, &mut notes)? {
+            let one = std::slice::from_ref(reference);
+            if let [Some(snapshot)] = &load_only(ctx, &store, one, &mut notes, |_| false)?[..] {
                 now = Some(snapshot.taken_ms);
                 break;
             }
         }
         let now = now.context("no snapshot can be read")?;
+        let metrics: BTreeSet<Metric> = entries.iter().map(|e| e.prediction.metric).collect();
         let packages: BTreeSet<String> = entries
             .iter()
             .flat_map(|e| &e.prediction.claims)
-            .filter_map(|c| c.address.split('.').next().map(str::to_string))
+            .filter_map(|c| c.address.split('.').next().map(source_name))
             .collect();
-        let packages: BTreeSet<&str> = packages.iter().map(String::as_str).collect();
+        let wanted = |source: &str| {
+            packages.contains(source) || metrics.iter().any(|metric| metric.uses(source))
+        };
         let mut held = Held::default();
         let mut computed: BTreeMap<(Metric, usize, usize), Values> = BTreeMap::new();
         for entry in entries {
@@ -506,28 +530,25 @@ pub(super) fn grade(ctx: &Ctx, out: &mut String, id: Option<&str>, as_json: bool
                 .zip(mem::take(&mut held.snapshots))
                 .filter(|(index, _)| (start..end).contains(index))
                 .collect();
-            for (index, reference) in list.iter().enumerate().take(end).skip(start) {
-                let snapshot = match kept.remove(&index) {
-                    Some(snapshot) => Some(snapshot),
-                    None if held.damaged.contains(&index) => None,
-                    None => {
-                        let mut loaded = load_one(ctx, &store, reference, &mut notes)?;
-                        if let Some(snapshot) = &mut loaded {
-                            keep_used(snapshot, &packages);
-                        }
-                        loaded
-                    }
-                };
+            let missing: Vec<usize> = (start..end)
+                .filter(|index| !kept.contains_key(index) && !held.damaged.contains(index))
+                .collect();
+            let references: Vec<SnapshotRef> = missing
+                .iter()
+                .filter_map(|index| list.get(*index).cloned())
+                .collect();
+            let loaded = load_only(ctx, &store, &references, &mut notes, wanted)?;
+            for (index, snapshot) in missing.into_iter().zip(loaded) {
                 match snapshot {
                     Some(snapshot) => {
-                        held.indices.push(index);
-                        held.snapshots.push(snapshot);
+                        kept.insert(index, snapshot);
                     }
                     None => {
                         held.damaged.insert(index);
                     }
                 }
             }
+            (held.indices, held.snapshots) = kept.into_iter().unzip();
             let found = computed
                 .entry((p.metric, start, end))
                 .or_insert_with(|| values(p.metric, &tracks(&held.snapshots)));

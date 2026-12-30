@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use super::clients::level;
 use super::{Node, Report, Severity, ap_count, events};
-use crate::events::DeviceLog;
+use crate::events::ParsedLog;
 use crate::radio::{self, Air, Band, Iface, Missing, Radio, reply};
 use crate::record::DeviceSnapshot;
 use crate::registry::{Source, UciPackage};
@@ -29,7 +29,7 @@ pub(super) const FIRMWARE: &str = "governance.firmware_skew";
 const MANY_SSIDS: usize = 4;
 const NO_UCI: &str = "uci.wireless has no data for this radio";
 
-pub(super) fn run(report: &mut Report, nodes: &[Node], logs: &[DeviceLog], limits: &Thresholds) {
+pub(super) fn run(report: &mut Report, nodes: &[Node], logs: &[ParsedLog], limits: &Thresholds) {
     let aps = ap_count(nodes);
     for node in nodes {
         for radio in node.active() {

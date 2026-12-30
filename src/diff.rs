@@ -88,7 +88,15 @@ fn packages() -> impl Iterator<Item = (String, Source)> {
         })
 }
 
-fn source_name(package: &str) -> String {
+/// A comparison uses the reply of this source.
+#[must_use]
+pub fn is_compared(source: &str) -> bool {
+    source.starts_with("uci.") || source == Source::SystemBoard.name()
+}
+
+/// The source that gives a package, by the name that a change has.
+#[must_use]
+pub fn source_name(package: &str) -> String {
     if package == FIRMWARE {
         Source::SystemBoard.name()
     } else {
@@ -388,8 +396,11 @@ pub fn carry(last: &Snapshot, new: &Snapshot) -> Snapshot {
             .map(|(_, device)| device.clone()),
     );
     Snapshot {
+        schema: new.schema,
+        collector: new.collector.clone(),
+        site: new.site.clone(),
+        taken_ms: new.taken_ms,
         devices,
-        ..new.clone()
     }
 }
 
@@ -398,11 +409,27 @@ fn known(device: &DeviceSnapshot, source: &Source) -> bool {
     !matches!(read(device, source), Side::Unknown(_))
 }
 
+/// The part of a device that a comparison uses.
+fn compared(device: &DeviceSnapshot) -> DeviceSnapshot {
+    let records = device.records.iter().filter(|r| is_compared(&r.source));
+    let responses = device.responses.iter().filter(|(s, _)| is_compared(s));
+    DeviceSnapshot {
+        name: device.name.clone(),
+        id: device.id.clone(),
+        role: device.role.clone(),
+        connect_error: device.connect_error.clone(),
+        clock_skew_ms: device.clock_skew_ms,
+        planned: Vec::new(),
+        records: records.cloned().collect(),
+        responses: responses.map(|(s, v)| (s.clone(), v.clone())).collect(),
+    }
+}
+
 fn merge(old: Option<&DeviceSnapshot>, new: &DeviceSnapshot, taken_ms: u64) -> DeviceSnapshot {
     if new.connect_error.is_some() {
-        return old.unwrap_or(new).clone();
+        return compared(old.unwrap_or(new));
     }
-    let mut merged = new.clone();
+    let mut merged = compared(new);
     for record in &mut merged.records {
         record.sent_ms = Some(taken_ms);
     }

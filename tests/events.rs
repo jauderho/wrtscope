@@ -406,7 +406,8 @@ mod t {
     type Chain = Vec<(usize, usize, u64)>;
 
     fn of(logs: &[DeviceLog]) -> (Vec<Chain>, usize) {
-        let all = roams(logs);
+        let logs: Vec<_> = logs.iter().map(|log| log.parsed(0)).collect();
+        let all = roams(&logs);
         let Some(one) = all.get(&Mac::parse(PHONE).unwrap()) else {
             return (Vec::new(), 0);
         };

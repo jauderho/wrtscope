@@ -291,20 +291,6 @@ fn radio_retry(report: &mut Report, device: &History, limit: f64) {
     }
 }
 
-/// Airtime samples of each radio on the frequency and width of its newest sample.
-pub(super) fn air_groups(track: &Track) -> BTreeMap<String, Vec<Airtime>> {
-    let mut radios: BTreeMap<String, Vec<Airtime>> = BTreeMap::new();
-    for sample in track.intervals().flat_map(|i| airtime(&i)) {
-        radios.entry(sample.radio.clone()).or_default().push(sample);
-    }
-    for samples in radios.values_mut() {
-        if let Some((frequency, width)) = samples.last().map(|s| (s.frequency, s.width)) {
-            samples.retain(|s| s.frequency == frequency && s.width == width);
-        }
-    }
-    radios
-}
-
 /// The rule 19 measurement of one radio.
 pub(super) struct NotSelf {
     pub median: f64,
@@ -327,16 +313,20 @@ fn not_self(samples: &[Airtime]) -> Option<NotSelf> {
 }
 
 pub(super) fn radio_not_self(track: &Track, radio: &str) -> Option<NotSelf> {
-    not_self(air_groups(track).get(radio)?)
+    not_self(track.air_groups().get(radio)?)
 }
 
 fn air(report: &mut Report, device: &History, track: &Track, limits: &Thresholds) {
-    let mut groups = air_groups(track);
-    for radio in expected(device) {
+    let mut groups: BTreeMap<&str, &[Airtime]> = BTreeMap::new();
+    for (radio, samples) in track.air_groups() {
+        groups.insert(radio, samples);
+    }
+    let expected = expected(device);
+    for radio in &expected {
         groups.entry(radio).or_default();
     }
     let name = device.name;
-    let counts = groups.iter().map(|(r, s)| (r.as_str(), s.len())).collect();
+    let counts = groups.iter().map(|(r, s)| (*r, s.len())).collect();
     short_radios(report, AIRTIME, name, &counts, AIR_INTERVALS);
     short_radios(report, RADIO_BUSY, name, &counts, AIR_INTERVALS);
     for (radio, samples) in &groups {

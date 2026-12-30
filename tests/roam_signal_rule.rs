@@ -301,7 +301,7 @@ mod t {
             ),
             log("b", vec![(NOW - 10_000, join("b0"))], NOW - DAY),
         ];
-        let all = roams(&logs);
+        let all = roams(&logs.map(|log| log.parsed(0)));
         let [chain] = &all[&mac(PHONE)].chains[..] else {
             panic!("{all:?}");
         };

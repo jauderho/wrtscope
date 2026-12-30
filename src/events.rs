@@ -321,10 +321,16 @@ fn quoted(text: &str) -> Option<&str> {
     text.split('\'').nth(1).filter(|t| !t.is_empty())
 }
 
+/// `split_once(": ")`, which is slow for the many thousands of lines of a week.
+fn split_label(text: &str) -> Option<(&str, &str)> {
+    let mut colons = text.match_indices(':');
+    colons.find_map(|(at, _)| Some((text.get(..at)?, text.get(at..)?.strip_prefix(": ")?)))
+}
+
 #[must_use]
 pub fn parse(msg: &str) -> Option<Event> {
     // Only the program name at the start is trusted. A client can choose other parts.
-    let (program, text) = msg.split_once(": ")?;
+    let (program, text) = split_label(msg)?;
     let program = program.split('[').next()?;
     match program {
         "hostapd" => hostapd(text),
@@ -361,7 +367,7 @@ fn written(text: &str) -> Option<Event> {
 }
 
 fn hostapd(text: &str) -> Option<Event> {
-    let (ifname, rest) = text.split_once(": ")?;
+    let (ifname, rest) = split_label(text)?;
     let mut words = rest.split_ascii_whitespace();
     let kind = words.next()?;
     if rest.starts_with("DFS-RADAR-DETECTED Ignoring") {
@@ -441,7 +447,9 @@ fn usteer(text: &str) -> Option<Event> {
 
 /// `Pubkey auth succeeded for 'root' with ... from ADDRESS:PORT` and similar.
 fn dropbear(text: &str) -> Option<Event> {
-    if !text.to_ascii_lowercase().contains("auth succeeded") {
+    let known = b"auth succeeded";
+    let mut parts = text.as_bytes().windows(known.len());
+    if !parts.any(|part| part.eq_ignore_ascii_case(known)) {
         return None;
     }
     let address = text.rsplit_once(" from ").map(|(_, from)| from);
@@ -497,31 +505,47 @@ impl DeviceLog {
     /// Time spans without a missing entry, oldest first.
     #[must_use]
     pub fn proven(&self) -> Vec<(u64, u64)> {
-        let mut spans: Vec<(u64, u64)> = Vec::new();
-        for batch in &self.batches {
-            match spans.last_mut() {
-                Some(span) if batch.gap.is_none() && span.1 == batch.covers_from_ms => {
-                    span.1 = batch.read_ms;
-                }
-                _ => spans.push((batch.covers_from_ms, batch.read_ms)),
-            }
-        }
-        spans
+        self.proven_from(0)
     }
 
     /// Every entry from `from` to `to` was read.
     #[must_use]
     pub fn covers(&self, from: u64, to: u64) -> bool {
-        self.proven().iter().any(|(a, b)| *a <= from && to <= *b)
+        let spans = self.proven();
+        spans.iter().any(|(a, b)| *a <= from && to <= *b)
     }
 
     /// The events in the order in which the device logged them.
     #[must_use]
     pub fn events(&self) -> Vec<Placed> {
+        self.parsed(0).events
+    }
+
+    fn reads_from(&self, from: u64) -> impl Iterator<Item = &Batch> {
+        self.batches.iter().filter(move |b| b.read_ms >= from)
+    }
+
+    fn proven_from(&self, from: u64) -> Vec<(u64, u64)> {
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for batch in self.reads_from(from) {
+            let start = batch.covers_from_ms.max(from);
+            match spans.last_mut() {
+                Some(span) if batch.gap.is_none() && span.1 == start => span.1 = batch.read_ms,
+                _ => spans.push((start, batch.read_ms)),
+            }
+        }
+        spans
+    }
+
+    /// What the reads from `from` or later say about that time.
+    #[must_use]
+    pub fn parsed(&self, from: u64) -> ParsedLog {
+        let mut events = Vec::new();
         let mut after_ms = 0;
-        let mut out = Vec::new();
-        for batch in &self.batches {
-            out.extend(batch.entries.iter().filter_map(|entry| {
+        for batch in self.reads_from(from) {
+            let entries = batch.entries.iter();
+            let entries = entries.filter(|e| e.at_ms.is_none_or(|at| at >= from));
+            events.extend(entries.filter_map(|entry| {
                 Some(Placed {
                     at_ms: entry.at_ms,
                     after_ms,
@@ -531,7 +555,30 @@ impl DeviceLog {
             }));
             after_ms = batch.read_ms;
         }
-        out
+        ParsedLog {
+            name: self.name.clone(),
+            proven: self.proven_from(from),
+            events,
+        }
+    }
+}
+
+/// A `DeviceLog` whose lines are parsed. A week has many thousands of them, and each rule needs
+/// them again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedLog {
+    pub name: String,
+    /// `DeviceLog::proven`.
+    pub proven: Vec<(u64, u64)>,
+    /// `DeviceLog::events`.
+    pub events: Vec<Placed>,
+}
+
+impl ParsedLog {
+    /// Every entry from `from` to `to` was read.
+    #[must_use]
+    pub fn covers(&self, from: u64, to: u64) -> bool {
+        self.proven.iter().any(|(a, b)| *a <= from && to <= *b)
     }
 }
 
@@ -592,7 +639,7 @@ pub struct Roams {
 /// Roams of each client. A roam is a connection on another device. It is left out when the
 /// log does not prove what happened in between.
 #[must_use]
-pub fn roams(logs: &[DeviceLog]) -> BTreeMap<Mac, Roams> {
+pub fn roams(logs: &[ParsedLog]) -> BTreeMap<Mac, Roams> {
     #[derive(Default)]
     struct Client {
         connects: Vec<(u64, usize, IfName)>,
@@ -601,26 +648,23 @@ pub fn roams(logs: &[DeviceLog]) -> BTreeMap<Mac, Roams> {
     }
     let mut clients: BTreeMap<Mac, Client> = BTreeMap::new();
     for (device, log) in logs.iter().enumerate() {
-        for placed in log.events() {
-            let (mac, joined) = match placed.event {
+        for placed in &log.events {
+            let (mac, joined) = match &placed.event {
                 Event::Connected { mac, ifname } => (mac, Some(ifname)),
                 Event::Disconnected { mac, .. } => (mac, None),
                 _ => continue,
             };
-            let client = clients.entry(mac).or_default();
+            let client = clients.entry(mac.clone()).or_default();
             match (placed.at_ms, joined) {
-                (Some(at), Some(ifname)) => client.connects.push((at, device, ifname)),
+                (Some(at), Some(ifname)) => client.connects.push((at, device, ifname.clone())),
                 (Some(at), None) => client.leaves.push((at, device)),
                 (None, Some(_)) => client.unplaced += 1,
                 (None, None) => {}
             }
         }
     }
-    let proven: Vec<Vec<(u64, u64)>> = logs.iter().map(DeviceLog::proven).collect();
     let covered = |device: usize, from: u64, to: u64| {
-        proven
-            .get(device)
-            .is_some_and(|spans| spans.iter().any(|(a, b)| *a <= from && to <= *b))
+        logs.get(device).is_some_and(|log| log.covers(from, to))
     };
     clients
         .into_iter()
@@ -749,5 +793,28 @@ pub fn origin(log: Option<&DeviceLog>, from: u64, to: u64) -> Origin {
         Origin::NoLoginSeen
     } else {
         Origin::CoverageUnproven
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_label_ends_at_the_first_colon_with_a_space() {
+        for text in [
+            "",
+            ":",
+            ": ",
+            "a",
+            "a:",
+            "a: ",
+            "a:b: c: d",
+            "a::  b",
+            "\u{e9}:\u{e9}: \u{e9}",
+            "a :b",
+        ] {
+            assert_eq!(split_label(text), text.split_once(": "), "{text:?}");
+        }
     }
 }

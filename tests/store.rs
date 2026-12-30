@@ -2,8 +2,10 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use wrtscope::record::{SCHEMA, Snapshot};
+use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
+use wrtscope::series::Rules;
 use wrtscope::store::{RunRecord, SnapshotRef, Store, StoreError};
 use wrtscope::types::Site;
 
@@ -240,4 +242,144 @@ fn symlinked_site_is_refused() {
     assert!(Store::create(dir.path(), &site()).is_err());
     assert!(Store::open(dir.path(), &site()).is_err());
     assert!(names(elsewhere.path()).is_empty());
+}
+
+/// A snapshot with one device that has these replies, and one record of each kind.
+fn with_replies(replies: &[(&str, Value)]) -> Snapshot {
+    let record = |source: &str, outcome| FetchRecord {
+        source: source.to_string(),
+        outcome,
+        sent_ms: Some(7),
+        elapsed_ms: 1,
+    };
+    let failed = FetchOutcome::Failed {
+        reason: "a \"quoted\" reason".to_string(),
+    };
+    let mut records = vec![
+        record("uci.a", FetchOutcome::Absent),
+        record("poe.info", FetchOutcome::Denied),
+        record("mwan3.status", failed),
+    ];
+    records.extend(replies.iter().map(|(s, _)| record(s, FetchOutcome::Ok)));
+    let responses = replies.iter().map(|(s, v)| (s.to_string(), v.clone()));
+    Snapshot {
+        devices: vec![DeviceSnapshot {
+            name: "a \u{e9}\n\"b\"".to_string(),
+            id: None,
+            role: "ap".to_string(),
+            connect_error: None,
+            clock_skew_ms: Some(-3),
+            planned: vec!["system.info".to_string()],
+            records,
+            responses: responses.collect(),
+        }],
+        ..snapshot(1000, "c")
+    }
+}
+
+fn replies() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "system.info",
+            json!({"a": [1, -2, 1.5, true, null, "x\ny"]}),
+        ),
+        ("odd \"name\"\n", json!({"b": {}})),
+        (
+            "iwinfo.assoclist:w0",
+            json!({"results": [{"mac": "m", "thr": 1, "rx": {"rate": 6, "bytes": 9}}, {}]}),
+        ),
+        (
+            "network.device.status",
+            json!({"lan1": {"mtu": 1500, "carrier": true, "statistics":
+                {"rx_errors": 1, "rx_bytes": 2}}, "lan2": 7}),
+        ),
+        ("uci.wireless", json!({"values": {}})),
+    ]
+}
+
+#[test]
+fn all_kinds_of_data_round_trip() {
+    let (_dir, store) = setup();
+    let all = with_replies(&replies());
+    let reference = store.append(&all).unwrap();
+    assert_eq!(store.load(&reference).unwrap(), all);
+    let text = store.load_text(&reference, |_| true).unwrap();
+    let mut parsed = text.parse().unwrap();
+    assert!(parsed.devices[0].planned.is_empty());
+    parsed.devices[0].planned = all.devices[0].planned.clone();
+    assert_eq!(parsed, all);
+}
+
+#[test]
+fn a_part_has_what_was_asked_for() {
+    let (_dir, store) = setup();
+    let all = with_replies(&replies());
+    let reference = store.append(&all).unwrap();
+    let sources = |s: &Snapshot| -> Vec<String> {
+        let device = &s.devices[0];
+        assert!(device.planned.is_empty());
+        let mut names: Vec<_> = device.records.iter().map(|r| r.source.clone()).collect();
+        names.push("|".to_string());
+        names.extend(device.responses.keys().cloned());
+        names
+    };
+    let wanted = |s: &str| s.starts_with("uci.") || s.starts_with("iwinfo.");
+    let part = store.load_only(&reference, wanted).unwrap();
+    let assoc = "iwinfo.assoclist:w0";
+    assert_eq!(
+        sources(&part),
+        ["uci.a", assoc, "uci.wireless", "|", assoc, "uci.wireless"]
+    );
+    // Without the fields that no series uses.
+    assert_eq!(
+        part.devices[0].responses[assoc],
+        json!({"results": [{"mac": "m", "rx": {"rate": 6}}, {}]})
+    );
+    // The rules count the failed calls of all sources.
+    let older = store.load_part(&reference, &Rules::Older).unwrap();
+    assert_eq!(older.devices[0].records, all.devices[0].records);
+    let bodies = &older.devices[0].responses;
+    assert!(!bodies.contains_key("uci.wireless"));
+    assert_eq!(bodies["system.info"], replies()[0].1);
+    assert_eq!(
+        bodies["network.device.status"],
+        json!({"lan1": {"carrier": true, "statistics": {"rx_errors": 1}}, "lan2": 7})
+    );
+}
+
+#[test]
+fn only_a_real_difference_makes_another_content() {
+    let (_dir, store) = setup();
+    let base = with_replies(&replies());
+    let text = |snapshot: &Snapshot| {
+        let reference = store.append(snapshot).unwrap();
+        store.load_text(&reference, |s| s != "poe.info").unwrap()
+    };
+    let old = text(&base);
+    type Edit = fn(&mut Snapshot);
+    let edits: [(bool, Edit); 9] = [
+        (true, |s| s.taken_ms += 1),
+        (true, |s| s.devices[0].records[0].sent_ms = None),
+        (true, |s| s.devices[0].records[0].elapsed_ms = 99),
+        // Not asked for.
+        (true, |s| {
+            s.devices[0].records[1].outcome = FetchOutcome::Absent
+        }),
+        (false, |s| {
+            s.devices[0].records[0].outcome = FetchOutcome::Denied
+        }),
+        (false, |s| s.devices[0].name = "b".to_string()),
+        (false, |s| {
+            s.devices[0].connect_error = Some("no".to_string())
+        }),
+        (false, |s| {
+            s.devices[0].responses["uci.wireless"] = json!({"values": {"a": 1}})
+        }),
+        (false, |s| s.devices.clear()),
+    ];
+    for (n, (same, edit)) in edits.into_iter().enumerate() {
+        let mut new = base.clone();
+        edit(&mut new);
+        assert_eq!(old.same_content(&text(&new)), same, "{n}");
+    }
 }

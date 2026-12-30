@@ -31,7 +31,7 @@ use wrtscope::events::{self as log_events, DeviceLog};
 use wrtscope::inventory::{Inventory, xdg_dir};
 use wrtscope::ledger::Entry;
 use wrtscope::record::Snapshot;
-use wrtscope::series::trim;
+use wrtscope::series::Rules;
 use wrtscope::store::{SnapshotRef, Store, StoreError};
 use wrtscope::terminal::sanitize;
 use wrtscope::thresholds::{Changed, Thresholds};
@@ -42,6 +42,11 @@ use policy::{Hidden, Policy};
 const CLEAN: u8 = 0;
 const CONTENT: u8 = 1;
 const COULD_NOT_RUN: u8 = 2;
+
+/// Snapshots that are in memory at the same time when a command reads all of them.
+fn batch(store: &Store, list: &[SnapshotRef]) -> usize {
+    store.at_once(list).saturating_mul(8).min(64)
+}
 
 /// Records OpenWrt devices and diagnoses them.
 #[derive(Parser)]
@@ -312,6 +317,28 @@ impl Ctx {
     }
 }
 
+/// Snapshots with only what the rules use of those before the newest one.
+fn load_older(ctx: &Ctx, store: &Store, list: &[SnapshotRef]) -> Vec<Result<Snapshot, StoreError>> {
+    for reference in list {
+        ctx.step(&format!("loading {}", reference.path.display()));
+    }
+    store.read_all(list, |reference| store.load_part(reference, &Rules::Older))
+}
+
+/// As `load_older`, but the newest one that can be read has all that the rules use.
+fn load_window(
+    ctx: &Ctx,
+    store: &Store,
+    list: &[SnapshotRef],
+) -> Vec<Result<Snapshot, StoreError>> {
+    let mut all = load_older(ctx, store, list);
+    let newest = list.iter().zip(&mut all).rev().find(|(_, s)| s.is_ok());
+    if let Some((reference, snapshot)) = newest {
+        *snapshot = store.load_part(reference, &Rules::Newest);
+    }
+    all
+}
+
 /// The predictions, and whether all lines could be read.
 fn ledger(store: &Store) -> Result<(Vec<Entry>, bool)> {
     let (entries, unreadable) = store.ledger()?;
@@ -323,7 +350,9 @@ fn ledger(store: &Store) -> Result<(Vec<Entry>, bool)> {
 
 /// The log of one device, from the UTC day of `from_ms`. `None` when it was never read.
 fn log_of(store: &Store, name: &str, id: &Mac, from_ms: u64) -> Result<Option<DeviceLog>> {
-    let (batches, unreadable) = store.events(id, from_ms)?;
+    // The other lines, most of them, say nothing to any command.
+    let says = |text: &str| log_events::parse(text).is_some();
+    let (batches, unreadable) = store.events_with(id, from_ms, says)?;
     if unreadable > 0 {
         warn(&format!(
             "warn: {name}: {unreadable} event lines cannot be read"
@@ -484,13 +513,10 @@ fn assess(
     let mut damaged = Vec::new();
     let mut device_logs = Vec::new();
     if let Some(store) = store {
-        for reference in &list[list.len().saturating_sub(check::WINDOW)..] {
-            ctx.step(&format!("loading {}", reference.path.display()));
-            match store.load(reference) {
-                Ok(mut snapshot) => {
-                    trim(&mut snapshot);
-                    snapshots.push(snapshot);
-                }
+        let window = &list[list.len().saturating_sub(check::WINDOW)..];
+        for snapshot in load_window(ctx, store, window) {
+            match snapshot {
+                Ok(snapshot) => snapshots.push(snapshot),
                 Err(error @ StoreError::Damaged { .. }) => damaged.push(error.to_string()),
                 Err(error) => return Err(error.into()),
             }

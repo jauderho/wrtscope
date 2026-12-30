@@ -1,14 +1,13 @@
 //! Numbers that a prediction can be about: one value for each interval or read of a subject.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::record::Snapshot;
 use crate::registry::{NetPort, ProcFile, Source};
 use crate::series::{
-    ClientDelta, Interval, Shot, Sum, Track, airtime, client_counts, client_deltas, client_points,
-    cpu_percent, percent, temperatures,
+    ClientDelta, Interval, Part, Shot, Sum, Track, airtime, client_counts, client_deltas,
+    client_points, cpu_percent, percent, temperatures,
 };
 
 /// Fewer packets give no index for one client, or for one radio.
@@ -158,52 +157,48 @@ fn of_shot(metric: Metric, device: &str, shot: &Shot) -> Vec<(String, Option<f64
     }
 }
 
-/// Sources that no metric uses. They are most of a snapshot.
-const UNUSED: [&str; 8] = [
-    "dawn.",
-    "iwinfo.freqlist",
-    "iwinfo.scan",
-    "iwinfo.txpowerlist",
-    "luci.",
-    "network.device.",
-    "network.interface.",
-    "usteer.",
-];
-
-fn keep(snapshot: &mut Snapshot, wanted: impl Fn(&str) -> bool) {
-    for device in &mut snapshot.devices {
-        device.responses.retain(|source, _| wanted(source));
-        device.records.retain(|record| wanted(&record.source));
-        device.records.shrink_to_fit();
+impl Metric {
+    /// This metric needs the replies of `source`. The rest of a snapshot, most of it, does not have
+    /// to be read, and a long time then fits in memory.
+    #[must_use]
+    pub fn uses(self, source: &str) -> bool {
+        let one_of = |starts: &[&str]| starts.iter().any(|start| source.starts_with(start));
+        // The time of the read and the uptime.
+        source == "system.info"
+            || match self {
+                Self::Cpu => source == Source::File(ProcFile::Stat).name(),
+                Self::Temperature => {
+                    one_of(&["file:/sys/class/hwmon/", "file:/sys/class/thermal/"])
+                }
+                Self::RadioClients | Self::ClientSignal | Self::ClientRetry | Self::RadioRetry => {
+                    one_of(RADIO_SOURCES) || one_of(&["iwinfo.assoclist:"])
+                }
+                Self::AirtimeBusy | Self::AirtimeTx | Self::AirtimeNotSelf => {
+                    one_of(RADIO_SOURCES) || one_of(&["iwinfo.survey:"])
+                }
+            }
     }
 }
 
-/// Drops the replies that no metric uses, and the config of all other packages than
-/// `packages`. A long time then fits in memory.
-pub fn keep_used(snapshot: &mut Snapshot, packages: &BTreeSet<&str>) {
-    keep(snapshot, |source| match source.strip_prefix("uci.") {
-        Some(package) => packages.contains(package),
-        None => !UNUSED.iter().any(|unused| source.starts_with(unused)),
-    });
-}
+/// What a radio does, and its clients by hostapd.
+const RADIO_SOURCES: &[&str] = &["hostapd.", "iwinfo.info:", "network.wireless.status"];
 
-/// Drops the replies that `series ports` does not use.
-pub fn keep_ports(snapshot: &mut Snapshot) {
-    let used: BTreeSet<String> = [
+/// `port_deltas` and the tables of the ports need the replies of `source`.
+#[must_use]
+pub fn ports_use(source: &str) -> bool {
+    [
         Source::SystemInfo,
         Source::DeviceStatus,
         Source::SwitchPorts,
     ]
     .into_iter()
     .chain(NetPort::ALL.map(|port| Source::File(ProcFile::CarrierChanges(port))))
-    .map(|source| source.name())
-    .collect();
-    keep(snapshot, |source| used.contains(source));
+    .any(|used| used.name() == source)
 }
 
-/// All values of `metric`, oldest first, by subject.
+/// The values of `metric` in one part of a track, by subject.
 #[must_use]
-pub fn values(metric: Metric, tracks: &[Track]) -> Values {
+pub fn part_values(metric: Metric, part: &Part) -> Values {
     let mut out = Values::new();
     let mut add = |found: Vec<(String, Option<f64>)>, from_ms: u64, at_ms: u64| {
         for (subject, value) in found {
@@ -216,22 +211,39 @@ pub fn values(metric: Metric, tracks: &[Track]) -> Values {
             }
         }
     };
-    for track in tracks {
-        for i in track.intervals() {
-            add(
-                of_interval(metric, track.name, &i),
-                i.from.at_ms,
-                i.to.at_ms,
-            );
-        }
-        for shot in &track.shots {
-            add(of_shot(metric, track.name, shot), shot.at_ms, shot.at_ms);
-        }
+    for i in &part.intervals {
+        add(of_interval(metric, part.name, i), i.from.at_ms, i.to.at_ms);
+    }
+    for shot in &part.shots {
+        add(of_shot(metric, part.name, shot), shot.at_ms, shot.at_ms);
+    }
+    out
+}
+
+/// One list for each subject, oldest first.
+#[must_use]
+pub fn join(parts: impl IntoIterator<Item = Values>) -> Values {
+    let mut out = Values::new();
+    for (subject, points) in parts.into_iter().flatten() {
+        out.entry(subject).or_default().extend(points);
     }
     for points in out.values_mut() {
         points.sort_by_key(|p| p.at_ms);
     }
     out
+}
+
+/// All values of `metric`, oldest first, by subject.
+#[must_use]
+pub fn values(metric: Metric, tracks: &[Track]) -> Values {
+    join(tracks.iter().map(|track| {
+        let part = Part {
+            name: track.name,
+            intervals: track.intervals().collect(),
+            shots: track.shots.clone(),
+        };
+        part_values(metric, &part)
+    }))
 }
 
 /// A statistic of some values. A tail such as `p90` is for a claim about the bad moments.

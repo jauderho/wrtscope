@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use super::events::coverage;
 use super::{Node, Report, Severity, ap_count, window};
-use crate::events::{DeviceLog, Event, Roam, View, roams};
+use crate::events::{Event, ParsedLog, Roam, View, roams};
 use crate::radio::{self, reply};
 use crate::record::Snapshot;
 use crate::registry::Source;
@@ -37,16 +37,16 @@ struct Samples {
     any: bool,
 }
 
-fn samples(logs: &[DeviceLog]) -> Samples {
+fn samples(logs: &[ParsedLog]) -> Samples {
     let mut out = Samples::default();
     for (device, log) in logs.iter().enumerate() {
-        for placed in log.events() {
+        for placed in &log.events {
             let Event::Heard {
                 ifname,
                 mac,
                 dbm,
                 view,
-            } = placed.event
+            } = &placed.event
             else {
                 continue;
             };
@@ -55,10 +55,15 @@ fn samples(logs: &[DeviceLog]) -> Samples {
                 continue;
             };
             let list = match view {
-                View::Client { bssid } => out.client.entry((mac, bssid)).or_default(),
-                View::Ap => out.ap.entry((mac, device, ifname)).or_default(),
+                View::Client { bssid } => {
+                    out.client.entry((mac.clone(), bssid.clone())).or_default()
+                }
+                View::Ap => out
+                    .ap
+                    .entry((mac.clone(), device, ifname.clone()))
+                    .or_default(),
             };
-            list.push((at, dbm));
+            list.push((at, *dbm));
         }
     }
     out
@@ -158,7 +163,7 @@ fn judge(report: &mut Report, mac: &Mac, total: usize, pairs: &[Pair], view: &st
     );
 }
 
-pub(super) fn run(report: &mut Report, newest: Option<&Snapshot>, logs: &[DeviceLog]) {
+pub(super) fn run(report: &mut Report, newest: Option<&Snapshot>, logs: &[ParsedLog]) {
     let Some(snapshot) = newest.filter(|s| !s.devices.is_empty()) else {
         let reason = match newest {
             Some(_) => "the newest snapshot has no device",

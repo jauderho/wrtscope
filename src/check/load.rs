@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use super::capacity::{air_line, measured};
-use super::clients::{AIR_INTERVALS, air_groups};
+use super::clients::AIR_INTERVALS;
 use super::neighbors::own_bssid_unknown;
 use super::{Node, Report, Severity, window};
 use crate::neighbors::{
@@ -59,7 +59,7 @@ struct Load {
 /// `None` when the air time of the present channel is measured in too few intervals.
 fn load(track: &Track, radio: &Radio) -> Option<Load> {
     let now = &radio.operating;
-    let samples = air_groups(track).remove(&radio.name)?;
+    let samples = track.air_groups().get(&radio.name)?;
     let newest = samples.last()?;
     let present = newest.width == now.width
         && now
@@ -361,15 +361,13 @@ fn kib(bytes: u64) -> f64 {
 
 /// The evidence when the available memory falls fast. `Err` when there are too few reads.
 fn falling(track: &Track, total: u64) -> Result<Vec<String>, String> {
-    let timed = Track {
-        name: track.name,
-        shots: track
-            .shots
-            .iter()
-            .filter(|s| s.uptime_s.is_some())
-            .copied()
-            .collect(),
-    };
+    let timed: Vec<Shot> = track
+        .shots
+        .iter()
+        .filter(|s| s.uptime_s.is_some())
+        .copied()
+        .collect();
+    let timed = Track::new(track.name, timed);
     let restart = timed.intervals().filter(|i| i.rebooted).last();
     let since = restart.map_or(0, |i| i.to.at_ms);
     let reads: Vec<(u64, u64)> = timed

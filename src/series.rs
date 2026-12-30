@@ -4,12 +4,14 @@
 //! Anything else is left out. It is never shown as zero.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
 
 use crate::radio::{Band, Radio, radios, reply};
 use crate::record::{DeviceSnapshot, FetchOutcome, Snapshot};
 use crate::registry::{NetPort, ProcFile, SensorIndex, Source};
+use crate::store::Wanted;
 use crate::types::{IfName, Mac};
 
 /// Uptime and connection time are whole seconds, and the calls of a snapshot take some time.
@@ -30,6 +32,7 @@ pub struct Track<'a> {
     /// The newest name.
     pub name: &'a str,
     pub shots: Vec<Shot<'a>>,
+    air: OnceLock<BTreeMap<String, Vec<Airtime>>>,
 }
 
 /// Two consecutive good reads.
@@ -43,39 +46,138 @@ pub struct Interval<'a> {
     pub rebooted: bool,
 }
 
+/// A device of the newest snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subject {
+    pub name: String,
+    /// `None` when no snapshot has it.
+    pub id: Option<Mac>,
+}
+
+impl Subject {
+    /// Learns the id from an older snapshot. An unreachable device has none in the newest one.
+    pub fn learn(&mut self, older: &Snapshot) {
+        if self.id.is_none() {
+            let named = older.devices.iter().find(|d| d.name == self.name);
+            self.id = named.and_then(|d| d.id.clone());
+        }
+    }
+
+    /// The good reads of this device.
+    fn shots<'a>(&self, snapshots: impl Iterator<Item = &'a Snapshot>) -> Vec<Shot<'a>> {
+        snapshots
+            .filter_map(|s| {
+                let device = s.devices.iter().find(|d| match (&self.id, &d.id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => d.name == self.name,
+                })?;
+                shot(device, s.taken_ms)
+            })
+            .collect()
+    }
+}
+
+#[must_use]
+pub fn subjects(newest: &Snapshot) -> Vec<Subject> {
+    let devices = newest.devices.iter();
+    devices
+        .map(|d| Subject {
+            name: d.name.clone(),
+            id: d.id.clone(),
+        })
+        .collect()
+}
+
 /// Reads of the devices that are in the newest snapshot. `snapshots` is oldest first.
 #[must_use]
 pub fn tracks(snapshots: &[Snapshot]) -> Vec<Track<'_>> {
     let Some(newest) = snapshots.last() else {
         return Vec::new();
     };
+    let mut subjects = subjects(newest);
+    for subject in &mut subjects {
+        let older = snapshots.iter().rev();
+        older.for_each(|s| subject.learn(s));
+    }
     newest
         .devices
         .iter()
-        .map(|current| {
-            // An unreachable device has no id now. Its earlier reads have one.
-            let id = current.id.as_ref().or_else(|| {
-                snapshots.iter().rev().find_map(|s| {
-                    let named = s.devices.iter().find(|d| d.name == current.name)?;
-                    named.id.as_ref()
-                })
-            });
-            let shots = snapshots
-                .iter()
-                .filter_map(|s| {
-                    let device = s.devices.iter().find(|d| match (id, &d.id) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => d.name == current.name,
-                    })?;
-                    shot(device, s.taken_ms)
-                })
-                .collect();
-            Track {
-                name: &current.name,
+        .zip(&subjects)
+        .map(|(device, subject)| Track::new(&device.name, subject.shots(snapshots.iter())))
+        .collect()
+}
+
+/// Snapshots in parts, oldest first, so that a long time does not have to be in memory.
+#[derive(Debug, Default)]
+pub struct Window {
+    subjects: Vec<Subject>,
+    /// Those that have the last good read of a device, and then the newest part.
+    snapshots: Vec<Snapshot>,
+    /// How many of `snapshots` are from earlier parts.
+    old: usize,
+}
+
+/// The new reads of one device, with the last one before them.
+#[derive(Debug, Clone)]
+pub struct Part<'a> {
+    pub name: &'a str,
+    /// Each pair of consecutive reads is in one part only.
+    pub intervals: Vec<Interval<'a>>,
+    pub shots: Vec<Shot<'a>>,
+}
+
+impl Window {
+    #[must_use]
+    pub fn new(subjects: Vec<Subject>) -> Self {
+        Self {
+            subjects,
+            ..Self::default()
+        }
+    }
+
+    /// Goes on to the next snapshots, and gives back those that are not needed any more.
+    pub fn next(&mut self, snapshots: Vec<Snapshot>) -> Vec<Snapshot> {
+        let mut needed = vec![false; self.snapshots.len()];
+        for subject in &self.subjects {
+            let last = subject
+                .shots(self.snapshots.iter())
+                .last()
+                .map(|s| s.device);
+            let has = |s: &Snapshot| {
+                s.devices
+                    .iter()
+                    .any(|d| last.is_some_and(|l| std::ptr::eq(l, d)))
+            };
+            for (snapshot, needed) in self.snapshots.iter().zip(&mut needed) {
+                *needed |= has(snapshot);
+            }
+        }
+        let mut needed = needed.into_iter();
+        let (kept, done) = std::mem::take(&mut self.snapshots)
+            .into_iter()
+            .partition(|_| needed.next() == Some(true));
+        self.snapshots = kept;
+        self.old = self.snapshots.len();
+        self.snapshots.extend(snapshots);
+        done
+    }
+
+    #[must_use]
+    pub fn parts(&self) -> Vec<Part<'_>> {
+        let (old, new) = self.snapshots.split_at(self.old);
+        let parts = self.subjects.iter().map(|subject| {
+            let shots = subject.shots(new.iter());
+            let last = subject.shots(old.iter()).pop();
+            let all = last.into_iter().chain(shots.iter().copied()).collect();
+            let track = Track::new(&subject.name, all);
+            Part {
+                name: &subject.name,
+                intervals: track.intervals().collect(),
                 shots,
             }
-        })
-        .collect()
+        });
+        parts.collect()
+    }
 }
 
 fn shot(device: &DeviceSnapshot, taken_ms: u64) -> Option<Shot<'_>> {
@@ -101,6 +203,31 @@ fn sent_ms(device: &DeviceSnapshot, source: &Source) -> Option<u64> {
 }
 
 impl<'a> Track<'a> {
+    pub(crate) fn new(name: &'a str, shots: Vec<Shot<'a>>) -> Self {
+        Self {
+            name,
+            shots,
+            air: OnceLock::new(),
+        }
+    }
+
+    /// Airtime samples of each radio on the frequency and width of its newest sample. Several
+    /// rules need them, so they are measured one time only.
+    pub(crate) fn air_groups(&self) -> &BTreeMap<String, Vec<Airtime>> {
+        self.air.get_or_init(|| {
+            let mut radios: BTreeMap<String, Vec<Airtime>> = BTreeMap::new();
+            for sample in self.intervals().flat_map(|i| airtime(&i)) {
+                radios.entry(sample.radio.clone()).or_default().push(sample);
+            }
+            for samples in radios.values_mut() {
+                if let Some((frequency, width)) = samples.last().map(|s| (s.frequency, s.width)) {
+                    samples.retain(|s| s.frequency == frequency && s.width == width);
+                }
+            }
+            radios
+        })
+    }
+
     /// Pairs in which both uptimes are known and the collector clock went forward.
     pub fn intervals(&self) -> impl Iterator<Item = Interval<'a>> {
         self.shots.windows(2).filter_map(|pair| {
@@ -240,48 +367,221 @@ fn ap_interfaces(device: &DeviceSnapshot) -> Vec<(Radio, Vec<IfName>)> {
         .collect()
 }
 
-/// Drops what each device says about the clients of other devices. DAWN and usteer give the
-/// table of the whole network on each AP, so many snapshots of a large site fill the memory.
-pub fn trim(snapshot: &mut Snapshot) {
-    for device in &mut snapshot.devices {
-        let own: BTreeSet<Mac> = device
-            .responses
-            .iter()
-            .filter(|(name, _)| name.starts_with("iwinfo.assoclist:"))
-            .filter_map(|(_, body)| body.get("results")?.as_array())
-            .flatten()
-            .filter_map(|row| Mac::parse(row.get("mac")?.as_str()?).ok())
-            .collect();
-        let keep = |clients: &mut Map<String, Value>| {
-            clients.retain(|mac, _| Mac::parse(mac).is_ok_and(|m| own.contains(&m)));
+fn own_clients(replies: &Map<String, Value>) -> BTreeSet<Mac> {
+    replies
+        .iter()
+        .filter(|(name, _)| name.starts_with("iwinfo.assoclist:"))
+        .filter_map(|(_, body)| body.get("results")?.as_array())
+        .flatten()
+        .filter_map(|row| Mac::parse(row.get("mac")?.as_str()?).ok())
+        .collect()
+}
+
+/// Large parts of a reply that nothing in a time series uses: the start of the source, the number
+/// of names in the path, and the last of them.
+const UNUSED: [(&str, usize, &[&str]); 5] = [
+    (
+        "hostapd.get_clients:",
+        3,
+        &[
+            "bytes",
+            "capabilities",
+            "extended_capabilities",
+            "rate",
+            "rrm",
+        ],
+    ),
+    (
+        "iwinfo.assoclist:",
+        2,
+        &[
+            "authenticated",
+            "authorized",
+            "mesh llid",
+            "mesh local PS",
+            "mesh non-peer PS",
+            "mesh peer PS",
+            "mesh plid",
+            "mfp",
+            "preamble",
+            "tdls",
+            "thr",
+            "wme",
+        ],
+    ),
+    (
+        "iwinfo.assoclist:",
+        3,
+        &[
+            "40mhz",
+            "bytes",
+            "drop_misc",
+            "he_dcm",
+            "he_gi",
+            "mhz",
+            "nss",
+            "short_gi",
+        ],
+    ),
+    (
+        "iwinfo.info:",
+        1,
+        &[
+            "encryption",
+            "hardware",
+            "htmodes",
+            "hwmodes",
+            "hwmodes_text",
+        ],
+    ),
+    ("iwinfo.survey:", 2, &["busy_time_ext", "noise", "rx_time"]),
+];
+
+pub(crate) fn has_unused(source: &str) -> bool {
+    UNUSED.iter().any(|(start, ..)| source.starts_with(start))
+}
+
+pub(crate) fn is_unused(source: &str, path: &[String]) -> bool {
+    let unused = UNUSED
+        .iter()
+        .filter(|(start, depth, _)| path.len() == *depth && source.starts_with(start));
+    unused
+        .flat_map(|(_, _, names)| *names)
+        .any(|name| path.last().is_some_and(|last| last == name))
+}
+
+/// What the rules read. Up to 100 snapshots are in memory at the same time. A debug build proves
+/// on each run of the rules that the rest changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rules {
+    /// All but what a device says about the clients of other devices. DAWN and usteer give the
+    /// table of the whole network on each AP, so that is most of a snapshot of a large site.
+    Newest,
+    /// What the rules follow over time.
+    Older,
+}
+
+const DEVICE_STATUS: &str = "network.device.status";
+const HEARING_MAP: &str = "dawn.get_hearing_map";
+const NETWORK_MAP: &str = "dawn.get_network";
+const USTEER_CLIENTS: &str = "usteer.get_clients";
+const USTEER_NODES: &str = "usteer.remote_info";
+/// The fields of one port in `network.device.status`.
+const PORT_FIELDS: [&str; 6] = [
+    "bridge-members",
+    "carrier",
+    "devtype",
+    "link-supported",
+    "speed",
+    "statistics",
+];
+
+impl Wanted for Rules {
+    /// The clients of the device.
+    type Context = BTreeSet<Mac>;
+
+    fn context(&self, replies: &Map<String, Value>) -> BTreeSet<Mac> {
+        own_clients(replies)
+    }
+
+    fn is_last(&self, source: &str) -> bool {
+        [HEARING_MAP, USTEER_CLIENTS].contains(&source)
+    }
+
+    fn planned(&self) -> bool {
+        *self == Self::Newest
+    }
+
+    fn reply(&self, source: &str) -> bool {
+        let newest_only = ["dawn.get_network", "poe.", "system.board", "uci."];
+        let lists = ["iwinfo.freqlist:", "iwinfo.txpowerlist:"];
+        let mut starts = newest_only.iter().chain(&lists);
+        *self == Self::Newest || !starts.any(|start| source.starts_with(start))
+    }
+
+    /// The failed calls are counted.
+    fn record(&self, _: &str) -> bool {
+        true
+    }
+
+    fn has_fields(&self, source: &str) -> bool {
+        let fields = [
+            DEVICE_STATUS,
+            HEARING_MAP,
+            NETWORK_MAP,
+            USTEER_CLIENTS,
+            USTEER_NODES,
+        ];
+        fields.contains(&source) || has_unused(source)
+    }
+
+    fn field(&self, source: &str, path: &[String], own: Option<&BTreeSet<Mac>>) -> bool {
+        let Some(name) = path.last() else {
+            return true;
         };
-        // Only the fact that this replied is used.
-        if let Some(body) = device.responses.get_mut(&Source::DawnNetwork.name()) {
-            *body = Value::Null;
-        }
-        let clients = device.responses.get_mut(&Source::UsteerClients.name());
-        if let Some(clients) = clients.and_then(Value::as_object_mut) {
-            keep(clients);
-        }
-        let nodes = device.responses.get_mut(&Source::UsteerRemoteInfo.name());
-        for node in nodes
-            .and_then(Value::as_object_mut)
-            .into_iter()
-            .flat_map(|nodes| nodes.values_mut())
-            .filter_map(Value::as_object_mut)
-        {
-            node.retain(|key, _| key == "bssid" || key == "ssid");
-        }
-        let map = device.responses.get_mut(&Source::DawnHearingMap.name());
-        for clients in map
-            .and_then(Value::as_object_mut)
-            .into_iter()
-            .flat_map(|map| map.values_mut())
-            .filter_map(Value::as_object_mut)
-        {
-            keep(clients);
+        let is_own = || {
+            let mac = Mac::parse(name);
+            own.is_none_or(|own| mac.is_ok_and(|mac| own.contains(&mac)))
+        };
+        match (source, path.len()) {
+            // The names are SSID, client and BSSID.
+            (HEARING_MAP, 2) | (USTEER_CLIENTS, 1) => is_own(),
+            (USTEER_NODES, 2) => name == "bssid" || name == "ssid",
+            // Only the fact that it replied is used.
+            (NETWORK_MAP, _) => false,
+            _ if *self == Self::Newest => true,
+            (HEARING_MAP, 4) => name == "signal",
+            (DEVICE_STATUS, 2) => PORT_FIELDS.contains(&name.as_str()),
+            (DEVICE_STATUS, 3) => name.ends_with("_errors") || name.ends_with("_packets"),
+            _ => !is_unused(source, path),
         }
     }
+}
+
+/// `snapshots` with only what `Rules` names.
+pub(crate) fn thinned(snapshots: &[Snapshot]) -> Vec<Snapshot> {
+    fn sift(
+        rules: Rules,
+        source: &str,
+        body: &mut Value,
+        path: &mut Vec<String>,
+        own: &BTreeSet<Mac>,
+    ) {
+        if let Value::Array(items) = body {
+            items
+                .iter_mut()
+                .for_each(|item| sift(rules, source, item, path, own));
+        } else if let Value::Object(fields) = body {
+            fields.retain(|name, inner| {
+                path.push(name.clone());
+                let wanted = rules.field(source, path, Some(own));
+                if wanted {
+                    sift(rules, source, inner, path, own);
+                }
+                path.pop();
+                wanted
+            });
+        }
+    }
+    let mut all = snapshots.to_vec();
+    for (age, snapshot) in all.iter_mut().rev().enumerate() {
+        let rules = if age == 0 {
+            Rules::Newest
+        } else {
+            Rules::Older
+        };
+        for device in &mut snapshot.devices {
+            if !rules.planned() {
+                device.planned.clear();
+            }
+            device.responses.retain(|source, _| rules.reply(source));
+            let own = own_clients(&device.responses);
+            for (source, body) in &mut device.responses {
+                sift(rules, source, body, &mut Vec::new(), &own);
+            }
+        }
+    }
+    all
 }
 
 #[must_use]

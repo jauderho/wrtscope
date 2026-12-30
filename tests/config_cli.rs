@@ -8,13 +8,14 @@ mod t {
 
     use serde_json::{Map, Value, json};
     use wrtscope::collect::collect_device;
+    use wrtscope::diff::{carry, diff, read_ms};
     use wrtscope::fingerprint::Fingerprinter;
     use wrtscope::inventory::{Device, Role};
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
     use wrtscope::registry::{self, Source};
     use wrtscope::store::{RunRecord, SnapshotRef, Store};
     use wrtscope::transport::{Fetched, Fetcher, TlsPolicy};
-    use wrtscope::types::{Mac, Site};
+    use wrtscope::types::{Mac, Site, utc};
 
     /// 2026-01-01T00:00:00Z.
     const T0: u64 = 1_767_225_600_000;
@@ -341,6 +342,95 @@ mod t {
         home.expect(2, &["diff"]);
         std::fs::write(&refs[3].path, b"not zstd").expect("damage");
         home.expect(2, &["inspect", "devices"]);
+    }
+
+    /// `history` does not compare a snapshot that says the same as the one before it. This must
+    /// give what a comparison of all of them gives.
+    #[test]
+    fn history_with_repeats_is_the_same_as_without_the_shortcut() {
+        let unread = || {
+            let mut all = wireless("1", "hmac:aa11");
+            let wireless = "uci.wireless";
+            all[0].responses.remove(wireless);
+            let record = all[0].records.iter_mut().find(|r| r.source == wireless);
+            record.expect("record").outcome = FetchOutcome::Failed {
+                reason: "timeout".to_string(),
+            };
+            all
+        };
+        let states = [
+            wireless("1", "hmac:aa11"),
+            wireless("6", "hmac:aa11"),
+            down(),
+            unread(),
+        ];
+        for order in [
+            "0000100001",
+            "0001111000",
+            "0022220001",
+            "0022221111",
+            "0033330001",
+            "0333311110",
+            "2220001133",
+            "3332200011",
+            "0011223300",
+        ] {
+            let all: Vec<_> = order
+                .bytes()
+                .map(|b| states[usize::from(b - b'0')].clone())
+                .collect();
+            let home = Home::new();
+            let store = home.store();
+            let snapshots: Vec<Snapshot> = home
+                .record(&all)
+                .iter()
+                .map(|r| store.load(r).expect("load"))
+                .collect();
+            for (args, cutoff) in [(&["history"][..], 0), (&["history", "--since", "4h"], 5)] {
+                let empty = Snapshot {
+                    devices: Vec::new(),
+                    ..snapshots[0].clone()
+                };
+                let mut last = carry(&empty, &snapshots[0]);
+                let (mut windows, mut notes) = (Vec::new(), Vec::new());
+                for (n, new) in snapshots.iter().enumerate().skip(1) {
+                    let found = diff(&last, new);
+                    if n > cutoff {
+                        if let Some(change) = found.changes.first() {
+                            let from = read_ms(&last, new, change).expect("time");
+                            windows.push((utc(from), utc(new.taken_ms)));
+                        }
+                        let window = format!("{} and {}", utc(last.taken_ms), utc(new.taken_ms));
+                        for note in found.notes {
+                            if !notes.iter().any(|(known, _)| *known == note) {
+                                notes.push((note, window.clone()));
+                            }
+                        }
+                    }
+                    last = carry(&last, new);
+                }
+                let value = home.json(i32::from(!windows.is_empty()), args);
+                let text = |v: &Value| v.as_str().expect("text").to_string();
+                let shown: Vec<_> = value["windows"]
+                    .as_array()
+                    .expect("windows")
+                    .iter()
+                    .map(|w| (text(&w["from"]), text(&w["to"])))
+                    .collect();
+                assert_eq!(shown, windows, "{order} {args:?}");
+                let expected: Vec<String> = notes
+                    .iter()
+                    .map(|(note, window)| format!("{note} (first between {window})"))
+                    .collect();
+                let shown: Vec<_> = value["notes"]
+                    .as_array()
+                    .expect("notes")
+                    .iter()
+                    .map(text)
+                    .collect();
+                assert_eq!(shown, expected, "{order} {args:?}");
+            }
+        }
     }
 
     #[test]

@@ -32,7 +32,7 @@ use crate::record::{DeviceSnapshot, Snapshot};
 use crate::registry::{Source, UciPackage};
 use crate::series::{
     Airtime, Interval, Track, airtime, client_counts, client_points, modern_clients, percent,
-    tracks,
+    thinned, tracks,
 };
 use crate::types::{IfName, Mac, utc};
 use crate::uci::{self, Section};
@@ -1480,6 +1480,16 @@ fn judge(input: &Input, device: &DeviceSnapshot, radio: &Radio, limits: Limits, 
 /// `limits.refuse` and `limits.busy`.
 #[must_use]
 pub fn propose(snapshots: &[Snapshot], limits: Limits, week: &Week) -> Outcome {
+    let outcome = judge_all(snapshots, limits, week);
+    debug_assert_eq!(
+        outcome,
+        judge_all(&thinned(snapshots), limits, week),
+        "a rule reads something that `series::Rules` leaves out"
+    );
+    outcome
+}
+
+fn judge_all(snapshots: &[Snapshot], limits: Limits, week: &Week) -> Outcome {
     let mut out = Outcome::default();
     let skip = |subject: String, reason: String| Skipped { subject, reason };
     let Some(newest) = snapshots.last() else {

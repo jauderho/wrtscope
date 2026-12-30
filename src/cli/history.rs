@@ -6,14 +6,14 @@ use std::fmt::Write as _;
 use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::Map;
-use wrtscope::diff::{Change, addresses, carry, diff, read_ms};
+use wrtscope::diff::{Change, addresses, carry, diff, is_compared, read_ms};
 use wrtscope::events::DeviceLog;
 use wrtscope::record::{DeviceSnapshot, Snapshot};
-use wrtscope::store::{Store, StoreError};
+use wrtscope::store::{Store, StoreError, Unparsed};
 use wrtscope::types::{Mac, utc};
 
 use super::diff::{DAY_MS, Labeled, Only, cutoff, write_changes, write_limits, write_note};
-use super::{CLEAN, CONTENT, Ctx, json, ledger, log_of, warn};
+use super::{CLEAN, CONTENT, Ctx, batch, json, ledger, log_of, warn};
 
 #[derive(Serialize)]
 struct Window {
@@ -34,6 +34,16 @@ struct Found {
     /// The newer snapshot, without the data that the labels do not use.
     new: Snapshot,
     changes: Vec<(Change, Option<Mac>)>,
+}
+
+/// The snapshot before, as text. Most snapshots say the same as the one before.
+struct Previous {
+    text: Unparsed,
+    /// It also said the same as the one before it, and the two are compared. Then another one with
+    /// this content gives nothing new.
+    settled: bool,
+    /// It was not compared, so its times are not in the older side of the next comparison yet.
+    repeated: bool,
 }
 
 /// The time fields of `snapshot`. A full snapshot for each window uses too much memory.
@@ -160,16 +170,33 @@ pub(super) fn run(
     };
 
     let mut last: Option<Snapshot> = None;
+    let mut previous: Option<Previous> = None;
     let mut found = Vec::new();
     let mut notes = Notes::default();
     let mut readable = 0usize;
     let mut device_seen = false;
     let mut address_seen = false;
-    for reference in &list {
+    let read = list.chunks(batch(&store, &list)).flat_map(|batch| {
+        for reference in batch {
+            ctx.step(&format!("loading {}", reference.path.display()));
+        }
+        let texts = store.read_all(batch, |reference| store.load_text(reference, is_compared));
+        batch.iter().zip(texts)
+    });
+    for (reference, text) in read {
         let in_range = cutoff.is_none_or(|c| reference.taken_ms > c);
-        ctx.step(&format!("loading {}", reference.path.display()));
-        let mut snapshot = match store.load(reference) {
-            Ok(snapshot) => snapshot,
+        let same = matches!((&text, &previous), (Ok(new), Some(old)) if old.text.same_content(new));
+        let text = match (text, &mut previous) {
+            (Ok(text), Some(old)) if same && (old.settled || !in_range) => {
+                readable += 1;
+                old.text = text;
+                old.repeated = true;
+                continue;
+            }
+            (text, _) => text,
+        };
+        let (text, mut snapshot) = match text.and_then(|text| Ok((text.parse()?, text))) {
+            Ok((snapshot, text)) => (text, snapshot),
             Err(error @ StoreError::Damaged { .. }) => {
                 warn(&format!("warn: {error}"));
                 if in_range {
@@ -194,6 +221,19 @@ pub(super) fn run(
                     .devices
                     .iter()
                     .any(|d| addresses(d).iter().any(|a| a.contains(text)));
+        }
+        let next = Previous {
+            text,
+            settled: same && in_range,
+            repeated: false,
+        };
+        let old = previous.replace(next).filter(|old| old.repeated);
+        if let (Some(before), Some(old)) = (&mut last, old) {
+            let mut newer = old.text.parse()?;
+            if let Some(only) = &only {
+                only.keep(&mut newer);
+            }
+            *before = carry(before, &newer);
         }
         let Some(before) = last.take() else {
             let empty = Snapshot {
