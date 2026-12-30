@@ -327,6 +327,19 @@ fn split_label(text: &str) -> Option<(&str, &str)> {
     colons.find_map(|(at, _)| Some((text.get(..at)?, text.get(at..)?.strip_prefix(": ")?)))
 }
 
+/// Whether `parse` can give something. Much faster, and true for some lines that give nothing.
+#[must_use]
+pub fn may_say(msg: &str) -> bool {
+    match msg.strip_prefix("hostapd: ") {
+        Some(text) => split_label(text).is_some_and(|(_, rest)| {
+            HOSTAPD_KINDS
+                .iter()
+                .any(|kind| rest.trim_ascii_start().starts_with(kind))
+        }),
+        None => parse(msg).is_some(),
+    }
+}
+
 #[must_use]
 pub fn parse(msg: &str) -> Option<Event> {
     // Only the program name at the start is trusted. A client can choose other parts.
@@ -366,6 +379,14 @@ fn written(text: &str) -> Option<Event> {
     })
 }
 
+/// The lines of hostapd that `hostapd` reads.
+const HOSTAPD_KINDS: [&str; 4] = [
+    "AP-STA-CONNECTED",
+    "AP-STA-DISCONNECTED",
+    "BEACON-RESP-RX",
+    "DFS-RADAR-DETECTED",
+];
+
 fn hostapd(text: &str) -> Option<Event> {
     let (ifname, rest) = split_label(text)?;
     let mut words = rest.split_ascii_whitespace();
@@ -389,11 +410,9 @@ fn hostapd(text: &str) -> Option<Event> {
             Event::Disconnected { ifname, mac }
         })
     };
-    matches!(
-        kind,
-        "AP-STA-CONNECTED" | "AP-STA-DISCONNECTED" | "DFS-RADAR-DETECTED"
-    )
-    .then(|| known().unwrap_or(Event::Unreadable))
+    HOSTAPD_KINDS
+        .contains(&kind)
+        .then(|| known().unwrap_or(Event::Unreadable))
 }
 
 /// The hex digits of a beacon report that reach the end of its TSF field.
@@ -643,7 +662,8 @@ pub fn roams(logs: &[ParsedLog]) -> BTreeMap<Mac, Roams> {
     #[derive(Default)]
     struct Client {
         connects: Vec<(u64, usize, IfName)>,
-        leaves: Vec<(u64, usize)>,
+        /// Device and time.
+        leaves: Vec<(usize, u64)>,
         unplaced: usize,
     }
     let mut clients: BTreeMap<Mac, Client> = BTreeMap::new();
@@ -657,7 +677,7 @@ pub fn roams(logs: &[ParsedLog]) -> BTreeMap<Mac, Roams> {
             let client = clients.entry(mac.clone()).or_default();
             match (placed.at_ms, joined) {
                 (Some(at), Some(ifname)) => client.connects.push((at, device, ifname.clone())),
-                (Some(at), None) => client.leaves.push((at, device)),
+                (Some(at), None) => client.leaves.push((device, at)),
                 (None, Some(_)) => client.unplaced += 1,
                 (None, None) => {}
             }
@@ -672,6 +692,7 @@ pub fn roams(logs: &[ParsedLog]) -> BTreeMap<Mac, Roams> {
             client
                 .connects
                 .sort_by_key(|(at, device, _)| (*at, *device));
+            client.leaves.sort_unstable();
             let mut out = Roams {
                 chains: vec![Vec::new()],
                 unordered: client.unplaced,
@@ -686,8 +707,10 @@ pub fn roams(logs: &[ParsedLog]) -> BTreeMap<Mac, Roams> {
                     continue;
                 }
                 let close = at - since < ORDER_MS;
-                let away = client.leaves.iter().any(|(left, from)| {
-                    *from == previous && *left > since && left.saturating_add(AWAY_MS) < at
+                // The first time that it left the device before.
+                let next = client.leaves.partition_point(|l| *l <= (previous, since));
+                let away = client.leaves.get(next).is_some_and(|(from, left)| {
+                    *from == previous && left.saturating_add(AWAY_MS) < at
                 });
                 if close {
                     out.unordered += 1;
@@ -815,6 +838,39 @@ mod tests {
             "a :b",
         ] {
             assert_eq!(split_label(text), text.split_once(": "), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_gives_an_event_may_say_something() {
+        let mac = "02:00:00:00:00:01";
+        let lines = [
+            format!("hostapd: phy0-ap0: AP-STA-CONNECTED {mac} auth_alg=open"),
+            format!("hostapd: phy0-ap0: AP-STA-DISCONNECTED {mac}"),
+            format!("hostapd[12]: phy0-ap0: AP-STA-CONNECTED {mac}"),
+            format!("hostapd: phy0-ap0:  AP-STA-CONNECTED {mac}"),
+            "hostapd: phy0-ap0: AP-STA-CONNECTED".to_string(),
+            "hostapd: phy0-ap0: DFS-RADAR-DETECTED freq=5500".to_string(),
+            format!(
+                "hostapd: phy0-ap0: BEACON-RESP-RX {mac} 7 00 {}5000{}",
+                "0".repeat(26),
+                "0".repeat(30)
+            ),
+            "dropbear[1]: Pubkey auth succeeded for 'root' with key x from 192.0.2.7:5".to_string(),
+            "netifd: Interface 'wan' is now down".to_string(),
+        ];
+        for line in &lines {
+            assert!(parse(line).is_some(), "{line}");
+            assert!(may_say(line), "{line}");
+        }
+        for line in [
+            "hostapd: phy0-ap0: STA 02:00:00:00:00:01 WPA: group key handshake completed",
+            "hostapd: phy0-ap0",
+            "hostapd: ",
+            "dropbear[1]: Exit before auth",
+            "",
+        ] {
+            assert!(!may_say(line) && parse(line).is_none(), "{line}");
         }
     }
 }

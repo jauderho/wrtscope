@@ -30,6 +30,7 @@ use wrtscope::check::{self, Finding, Indeterminate, Report, Severity};
 use wrtscope::events::{self as log_events, DeviceLog};
 use wrtscope::inventory::{Inventory, xdg_dir};
 use wrtscope::ledger::Entry;
+use wrtscope::parallel;
 use wrtscope::record::Snapshot;
 use wrtscope::series::Rules;
 use wrtscope::store::{SnapshotRef, Store, StoreError};
@@ -351,8 +352,7 @@ fn ledger(store: &Store) -> Result<(Vec<Entry>, bool)> {
 /// The log of one device, from the UTC day of `from_ms`. `None` when it was never read.
 fn log_of(store: &Store, name: &str, id: &Mac, from_ms: u64) -> Result<Option<DeviceLog>> {
     // The other lines, most of them, say nothing to any command.
-    let says = |text: &str| log_events::parse(text).is_some();
-    let (batches, unreadable) = store.events_with(id, from_ms, says)?;
+    let (batches, unreadable) = store.events_with(id, from_ms, log_events::may_say)?;
     if unreadable > 0 {
         warn(&format!(
             "warn: {name}: {unreadable} event lines cannot be read"
@@ -367,12 +367,11 @@ fn log_of(store: &Store, name: &str, id: &Mac, from_ms: u64) -> Result<Option<De
 /// The logs of the devices in `snapshot`, from the UTC day of `from_ms`. A device whose log was
 /// never read is left out.
 fn logs(store: &Store, snapshot: &Snapshot, from_ms: u64) -> Result<Vec<DeviceLog>> {
-    let mut logs = Vec::new();
-    for device in &snapshot.devices {
-        let Some(id) = &device.id else { continue };
-        logs.extend(log_of(store, &device.name, id, from_ms)?);
-    }
-    Ok(logs)
+    let logs = parallel::map(&snapshot.devices, |device| {
+        let id = device.id.as_ref()?;
+        log_of(store, &device.name, id, from_ms).transpose()
+    });
+    logs.into_iter().flatten().collect()
 }
 
 /// The MAC of each of `names` and of each device in the newest snapshot. A log is stored under
@@ -500,7 +499,7 @@ struct Assessment {
 }
 
 /// Runs the rules over the newest `check::WINDOW` of `list`. With `until`, the runs and logs
-/// are those of that time. The snapshots are dropped before this returns.
+/// are those of that time.
 fn assess(
     ctx: &Ctx,
     store: Option<&Store>,
@@ -546,7 +545,7 @@ fn assess(
             reason,
         }));
     let newest = snapshots.last();
-    Ok(Assessment {
+    let found = Assessment {
         report,
         newest_ms: newest.map(|s| s.taken_ms),
         reached: newest
@@ -555,7 +554,9 @@ fn assess(
             .filter(|d| d.connect_error.is_none())
             .map(|d| d.name.clone())
             .collect(),
-    })
+    };
+    parallel::discard((snapshots, device_logs));
+    Ok(found)
 }
 
 fn check_command(ctx: &Ctx, out: &mut String, all: bool, as_json: bool) -> Result<u8> {

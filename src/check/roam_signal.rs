@@ -25,7 +25,7 @@ const DROP_DB: f64 = 5.0;
 const MIN_DROPS: usize = 3;
 const DROP_PERCENT: usize = 60;
 
-/// Time and dBm.
+/// Time and dBm, oldest first.
 type Levels = Vec<(u64, f64)>;
 
 #[derive(Default)]
@@ -66,6 +66,10 @@ fn samples(logs: &[ParsedLog]) -> Samples {
             list.push((at, *dbm));
         }
     }
+    // Stable: levels of the same time keep the order of the log.
+    for list in out.client.values_mut().chain(out.ap.values_mut()) {
+        list.sort_by_key(|(t, _)| *t);
+    }
     out
 }
 
@@ -76,15 +80,18 @@ struct Pair {
     after: f64,
 }
 
+/// The levels from `start` to `end`. A client has thousands of levels, and only few are near one roam.
+fn between(levels: &Levels, start: u64, end: u64) -> impl DoubleEndedIterator<Item = &(u64, f64)> {
+    let first = levels.partition_point(|(t, _)| *t < start);
+    let after = levels.partition_point(|(t, _)| *t <= end);
+    levels.iter().take(after).skip(first)
+}
+
 /// The newest level at or before the roam, and the level nearest to it on either side.
 fn pair(at: u64, left: Option<&Levels>, joined: Option<&Levels>) -> Option<Pair> {
-    let before = left?
-        .iter()
-        .filter(|(t, _)| *t <= at && at - *t <= NEAR_MS)
-        .max_by_key(|(t, _)| *t)?;
-    let after = joined?
-        .iter()
-        .filter(|(t, _)| t.abs_diff(at) <= NEAR_MS)
+    let start = at.saturating_sub(NEAR_MS);
+    let before = between(left?, start, at).next_back()?;
+    let after = between(joined?, start, at.saturating_add(NEAR_MS))
         // At the same distance, the level after the roam is used.
         .min_by_key(|(t, _)| (t.abs_diff(at), *t < at))?;
     Some(Pair {
@@ -238,5 +245,49 @@ pub(super) fn run(report: &mut Report, newest: Option<&Snapshot>, logs: &[Parsed
                  the APs hear it"
             ),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The levels one after the other, as the text above `pair` says it.
+    fn slow(at: u64, left: &Levels, joined: &Levels) -> Option<(f64, f64)> {
+        let near = |t: u64| t.abs_diff(at) <= NEAR_MS;
+        let before = left.iter().filter(|(t, _)| *t <= at && near(*t));
+        let after = joined.iter().filter(|(t, _)| near(*t));
+        Some((
+            before.max_by_key(|(t, _)| *t)?.1,
+            after.min_by_key(|(t, _)| (t.abs_diff(at), *t < at))?.1,
+        ))
+    }
+
+    #[test]
+    fn the_levels_near_a_roam_are_found() {
+        // Some have the same time, and some are at the limit of 30 seconds.
+        let levels = |start: u64, step: u64| -> Levels {
+            (0..40u32)
+                .map(|n| (start + u64::from(n / 2) * step, -f64::from(n)))
+                .collect()
+        };
+        let lists = [
+            Vec::new(),
+            levels(0, 5_000),
+            levels(100_000, 7_000),
+            levels(70_000, 30_000),
+        ];
+        let mut found = 0;
+        for left in &lists {
+            for joined in &lists {
+                for at in (0..700_000).step_by(1_000) {
+                    let fast = pair(at, Some(left), Some(joined)).map(|p| (p.before, p.after));
+                    assert_eq!(fast, slow(at, left, joined), "{at}");
+                    found += usize::from(fast.is_some());
+                }
+            }
+        }
+        assert!(found > 500);
+        assert!(pair(1, None, Some(&lists[1])).is_none());
     }
 }
