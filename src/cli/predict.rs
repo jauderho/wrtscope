@@ -13,12 +13,13 @@ use wrtscope::ledger::{
     self, Baseline, Claim, ClaimState, Entry, Graded, LEDGER_SCHEMA, Prediction, Verdict,
 };
 use wrtscope::metrics::{Metric, Point, Stat, Values, join, part_values, roaming, values};
+use wrtscope::moving::Seen;
 use wrtscope::parallel;
 use wrtscope::record::Snapshot;
-use wrtscope::series::tracks;
+use wrtscope::series::{Part, tracks};
 use wrtscope::store::SnapshotRef;
 use wrtscope::terminal::sanitize;
-use wrtscope::types::{now_unix_millis, utc};
+use wrtscope::types::{Mac, now_unix_millis, utc};
 
 use super::diff::{DAY_MS, cutoff, span_ms, write_note};
 use super::inspect::write_table;
@@ -51,6 +52,14 @@ fn stat_of(name: &str) -> Result<Stat, String> {
     .into_iter()
     .find(|s| s.name() == name)
     .ok_or_else(|| "use min, p10, median, p90, max or mean".to_string())
+}
+
+fn add(seen: &mut Seen, parts: &[Part]) {
+    for part in parts {
+        for shot in &part.shots {
+            seen.add(part.name, shot);
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -91,12 +100,17 @@ pub(super) fn metrics(
     let used = |source: &str| metrics.iter().any(|m| m.uses(source));
     let sources: BTreeSet<Metric> = metrics.iter().map(|m| m.in_snapshots()).collect();
     let sources: Vec<Metric> = sources.into_iter().collect();
+    let by_device = metrics.contains(&Metric::DeviceShortVisits);
+    let mut seen = Seen::default();
     let mut found: BTreeMap<Metric, Vec<Values>> = BTreeMap::new();
     walk(ctx, &store, &list, &mut notes, used, |parts| {
         let each = |metric: &Metric| parts.iter().map(|p| part_values(*metric, p)).collect();
         let values: Vec<Vec<Values>> = parallel::map(&sources, each);
         for (metric, values) in sources.iter().zip(values) {
             found.entry(*metric).or_default().extend(values);
+        }
+        if by_device {
+            add(&mut seen, parts);
         }
     })?;
     let mut found: BTreeMap<Metric, Values> = found
@@ -105,7 +119,18 @@ pub(super) fn metrics(
         .collect();
     if metrics.iter().any(|m| m.is_roaming()) {
         let logs = parsed_logs(ctx, &store, &list, from, &mut notes)?;
-        let moving = ctx.inventory()?.moving_clients;
+        let why = seen.moving(&ctx.inventory()?.clients);
+        if by_device && !why.is_empty() {
+            let list: Vec<String> = why
+                .iter()
+                .map(|(mac, why)| format!("{mac} ({why})"))
+                .collect();
+            notes.push(format!(
+                "device.short_visits leaves out the clients that are expected to move: {}",
+                list.join(", ")
+            ));
+        }
+        let moving: BTreeSet<Mac> = why.into_keys().collect();
         let present = found.remove(&Metric::ClientSignal).unwrap_or_default();
         for metric in metrics.iter().filter(|m| m.is_roaming()) {
             found.insert(*metric, roaming(*metric, &present, &logs, &moving));
@@ -273,8 +298,8 @@ fn print_prediction(out: &mut String, entry: &Entry) -> Result<()> {
         writeln!(out, "changes: none")?;
     }
     if !p.moving.is_empty() {
-        let count = p.moving.len();
-        writeln!(out, "moving clients that do not count: {count}")?;
+        let list: Vec<&str> = p.moving.iter().map(Mac::as_str).collect();
+        writeln!(out, "moving clients that do not count: {}", list.join(", "))?;
     }
     for claim in &p.claims {
         let text = format!("{}:{}", claim.device, claim.address);
@@ -322,11 +347,7 @@ pub(super) fn predict(ctx: &Ctx, out: &mut String, args: &Predict) -> Result<u8>
         above: args.above,
         below: args.below,
         min_samples: args.min_samples,
-        moving: if metric == Metric::DeviceShortVisits {
-            ctx.inventory()?.moving_clients
-        } else {
-            BTreeSet::new()
-        },
+        moving: BTreeSet::new(),
         claims: args
             .change
             .iter()
@@ -346,6 +367,8 @@ pub(super) fn predict(ctx: &Ctx, out: &mut String, args: &Predict) -> Result<u8>
     }
 
     let mut notes = Vec::new();
+    let by_device = metric == Metric::DeviceShortVisits;
+    let mut seen = Seen::default();
     let mut found = Vec::new();
     walk(
         ctx,
@@ -356,10 +379,16 @@ pub(super) fn predict(ctx: &Ctx, out: &mut String, args: &Predict) -> Result<u8>
         |parts| {
             let metric = metric.in_snapshots();
             found.extend(parts.iter().map(|part| part_values(metric, part)));
+            if by_device {
+                add(&mut seen, parts);
+            }
         },
     )?;
     let mut found = join(found);
     let from = newest.taken_ms.saturating_sub(BASELINE_MS);
+    if by_device {
+        prediction.moving = seen.moving(&ctx.inventory()?.clients).into_keys().collect();
+    }
     if metric.is_roaming() {
         let logs = parsed_logs(ctx, &store, &list, from, &mut notes)?;
         found = roaming(metric, &found, &logs, &prediction.moving);

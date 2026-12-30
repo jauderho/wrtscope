@@ -8,6 +8,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::action::Refuse;
+use crate::moving::Owner;
 use crate::quiet::Quiet;
 use crate::registry::Target;
 use crate::thresholds::Thresholds;
@@ -73,8 +74,8 @@ pub struct Inventory {
     /// The limits of the rules of `check`. `propose` does not use them.
     pub thresholds: Thresholds,
     pub quiet: Vec<Quiet>,
-    /// Clients that move, such as a phone or a watch. That they roam is not a problem.
-    pub moving_clients: BTreeSet<Mac>,
+    /// Which clients move, such as a phone or a watch. That they roam is not a problem.
+    pub clients: Owner,
     pub devices: Vec<Device>,
 }
 
@@ -105,6 +106,8 @@ struct RawInventory {
     timeout_s: Option<u64>,
     #[serde(default)]
     moving_clients: Vec<String>,
+    #[serde(default)]
+    settled_clients: Vec<String>,
     #[serde(default)]
     improve: RawImprove,
     #[serde(default)]
@@ -219,10 +222,12 @@ fn parse(text: &str) -> Result<Inventory, String> {
     if !(1..=MAX_TIMEOUT_S).contains(&timeout_s) {
         return Err(format!("timeout_s must be 1 to {MAX_TIMEOUT_S}"));
     }
-    let mut moving_clients = BTreeSet::new();
-    for (index, text) in raw.moving_clients.iter().enumerate() {
-        let mac = Mac::parse(text).map_err(|_| format!("moving_clients {}: no MAC", index + 1))?;
-        moving_clients.insert(mac);
+    let clients = Owner {
+        moving: macs("moving_clients", &raw.moving_clients)?,
+        settled: macs("settled_clients", &raw.settled_clients)?,
+    };
+    if !clients.moving.is_disjoint(&clients.settled) {
+        return Err("a client is in moving_clients and in settled_clients".to_string());
     }
     let airtime_limit = raw.improve.airtime_not_self_pct;
     if airtime_limit.is_some_and(|p| !(1.0..=100.0).contains(&p)) {
@@ -286,9 +291,16 @@ fn parse(text: &str) -> Result<Inventory, String> {
         busy_limit,
         thresholds,
         quiet,
-        moving_clients,
+        clients,
         devices,
     })
+}
+
+fn macs(key: &str, list: &[String]) -> Result<BTreeSet<Mac>, String> {
+    let parse = |(index, text): (usize, &String)| {
+        Mac::parse(text).map_err(|_| format!("{key} {}: no MAC", index + 1))
+    };
+    list.iter().enumerate().map(parse).collect()
 }
 
 /// Two spellings of one address give the same text.

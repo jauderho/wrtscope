@@ -504,7 +504,7 @@ fn report_text(out: &mut String, report: &Report, policy: &Policy, all: bool) ->
     if report.findings.is_empty() {
         writeln!(out, "no findings")?;
     }
-    policy.summary_text(out, &report.findings, all)
+    policy.summary_text(out, report, all)
 }
 
 /// `check --json`. The quiet findings are always in it, in their own list.
@@ -516,9 +516,9 @@ struct CheckOutput<'a> {
     quiet: Vec<Hidden<'a>>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     limits: &'a [Changed],
-    /// How many clients the config lists as moving.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    moving_clients: Option<usize>,
+    /// See `Report`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    moving: &'a BTreeMap<Mac, String>,
 }
 
 /// The report of some snapshots, and what a comparison needs to know about them.
@@ -573,7 +573,7 @@ fn assess(
         &runs,
         &device_logs,
         &inventory.thresholds,
-        &inventory.moving_clients,
+        &inventory.clients,
     );
     // A snapshot that was left out must be visible in the result.
     report
@@ -611,7 +611,7 @@ fn check_command(ctx: &Ctx, out: &mut String, all: bool, as_json: bool) -> Resul
             indeterminate: &report.indeterminate,
             quiet: policy.hidden(&report.findings),
             limits: &policy.limits,
-            moving_clients: policy.moving_clients,
+            moving: &report.moving,
         };
         json(out, &output)?;
     } else {

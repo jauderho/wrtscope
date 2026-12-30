@@ -34,8 +34,9 @@ A change that was made before the prediction cannot be graded. Describe it with
 Roaming has one value for each UTC hour, from the logs. An hour counts only when no AP log has a gap
 in it and the client was there. A short visit is a roam to an AP and back within 60 s: a person who
 walks stays longer, so use it to judge a change. `client.roams` also counts normal movement.
-`device.short_visits` leaves out the `moving_clients` of the config. Connections less than 2 s apart
-have no order and do not count. Use `--stat mean`, because most hours are 0.
+`device.short_visits` leaves out the clients that are expected to move, and the output names them. If
+they make most of the short visits, judge a change by `client.short_visits` of one client.
+Connections less than 2 s apart have no order and do not count. Use `--stat mean`: most hours are 0.
 
 - Statistic (`--stat`): `median` (default) for the normal case. `p90` or `max` when the claim
   is about bad moments. `p10` or `min` for the low end, such as weak signal.

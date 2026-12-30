@@ -63,7 +63,10 @@ const STARTER: &str = r#"# wrtscope config. Passwords do not go here: set WRTSCO
 site = "home"
 # data_dir = "/path"        # default: $XDG_DATA_HOME/wrtscope or ~/.local/share/wrtscope
 # timeout_s = 10            # 1 to 120
-# moving_clients = ["02:00:00:00:00:05"] # clients that move, such as a phone or a watch: that they roam is no problem
+# Clients that move, such as a phone, are expected to roam. Apple Watches, and Apple devices whose signal
+# shows that they move, are found without these lists.
+# moving_clients = ["02:00:00:00:00:05"]  # these move too
+# settled_clients = ["02:00:00:00:00:06"] # these do not, whatever the data shows
 
 # A router can ping one address at each collect, to measure latency and loss. Add to its block
 # ping = "192.0.2.1"        and install the ACL from `wrtscope config acl --ping <that address>`.

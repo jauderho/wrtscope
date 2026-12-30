@@ -520,9 +520,10 @@ Words used below:
 
 - Looks at: connects and disconnects in the logs of two or more APs. A reversal is a roam
   A to B and back. Order is known only to 2 s.
-- Info: 4 or more reversals in one hour, and a log has a gap in that time. Or the client moves:
-  `moving_clients` in the config lists it, and then only visits of 60 s or less count. Or its
-  signal on one radio changes by 15 dB or more, and fewer than 4 of the visits were that short.
+- Info: 4 or more reversals in one hour, and a log has a gap in that time. Or the client is expected
+  to move, and then only visits of 60 s or less count: `moving_clients` in the config lists it, it is
+  an Apple Watch, or it is an Apple device whose signal on one radio changes by 15 dB or more. Or
+  another client has such a signal, and fewer than 4 of the visits were that short.
 - Warn: 4 or more reversals in one hour, the logs of all APs are complete in that time, and movement
   does not explain it.
 - INDET: no finding and a log is complete for less than 90% of the last 24 hours, or
@@ -530,8 +531,9 @@ Words used below:
 - Causes: weak edge between cells, too much overlap, a steering daemon that kicks. The finding
   says when no daemon moves clients on both APs now. An earlier config is not checked.
 - Next: `wrtscope events --since 1d`, `wrtscope series clients`, `wrtscope inspect radios`.
-- A person can: change power or steering thresholds, one change at a time. List a client that is
-  expected to move in `moving_clients`. Ask the owner, and do not guess from the signal.
+- A person can: change power or steering thresholds, one change at a time. List another client that
+  is expected to move in `moving_clients`, and one that is not in `settled_clients`. Ask the owner.
+  `check --all` names the clients that are expected to move, with the reason.
 - Wrong if: complete logs show fewer than 4 reversals in each hour.
 
 ## roaming.client_roam_sticky_or_degraded

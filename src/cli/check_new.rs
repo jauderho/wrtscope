@@ -1,6 +1,7 @@
 //! `wrtscope check --new`: what is different from the state one day before the newest
 //! snapshot.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result, bail};
@@ -8,7 +9,7 @@ use serde::Serialize;
 use wrtscope::check::{self, Finding, Indeterminate, Severity};
 use wrtscope::store::{SnapshotRef, Store, StoreError};
 use wrtscope::thresholds::Changed;
-use wrtscope::types::utc;
+use wrtscope::types::{Mac, utc};
 
 use super::{CLEAN, CONTENT, Ctx, Hidden, Policy, assess, indeterminate_text, json, warn};
 
@@ -32,8 +33,8 @@ struct Output<'a> {
     quiet: Vec<Hidden<'a>>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     limits: &'a [Changed],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    moving_clients: Option<usize>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    moving: &'a BTreeMap<Mac, String>,
 }
 
 fn length(ms: u64) -> String {
@@ -117,7 +118,7 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, all: bool, as_json: bool) -> Resu
                 unchanged: delta.unchanged,
                 quiet: policy.hidden(&now.report.findings),
                 limits: &policy.limits,
-                moving_clients: policy.moving_clients,
+                moving: &now.report.moving,
             },
         )?;
     } else {
@@ -150,7 +151,7 @@ pub(super) fn run(ctx: &Ctx, out: &mut String, all: bool, as_json: bool) -> Resu
             writeln!(out, "nothing is new")?;
         }
         writeln!(out, "{} findings are unchanged", delta.unchanged)?;
-        policy.summary_text(out, &now.report.findings, all)?;
+        policy.summary_text(out, &now.report, all)?;
     }
     Ok(if warns { CONTENT } else { CLEAN })
 }

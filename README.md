@@ -51,11 +51,13 @@ line in `check` means that the data cannot decide, not that all is well.
 
 ## Adjust the check
 
-Some clients move all the time, such as a phone or a watch. List their MAC addresses at the top of
-the config, so that their normal roams are no problem in `check` and `metrics`:
+Some clients move all the time, such as a phone or a watch, and their normal roams are no problem.
+wrtscope finds Apple Watches, and other Apple devices whose signal shows that they move.
+`check --all` names the ones that roam much. Correct this at the top of the config:
 
 ```toml
-moving_clients = ["02:00:00:00:00:05"]
+moving_clients = ["02:00:00:00:00:05"]    # moves too, such as an Android phone
+settled_clients = ["02:00:00:00:00:06"]   # does not move
 ```
 
 In the config, `[thresholds]` changes the limits of the rules, and `[[quiet]]` hides a finding that

@@ -2,11 +2,12 @@
 
 #[cfg(test)]
 mod t {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use serde_json::{Map, Value, json};
     use wrtscope::check::{EVENT_WINDOW_MS, Finding, Report, Severity, run, run_with};
     use wrtscope::events::{DeviceLog, LogRead, advance};
+    use wrtscope::moving::Owner;
     use wrtscope::record::{DeviceSnapshot, FetchOutcome, FetchRecord, SCHEMA, Snapshot};
     use wrtscope::thresholds::Thresholds;
     use wrtscope::types::{Mac, utc};
@@ -1343,67 +1344,164 @@ mod t {
         assert!(found(6.0).is_empty());
     }
 
-    /// A read each quarter of an hour, where the phone has the signal of `levels` in turn.
-    fn with_signals(levels: &[i64], logs: &[DeviceLog], moving: &[&str]) -> Report {
-        let site: Vec<Snapshot> = (0..12u64)
-            .map(|n| {
+    const APPLE: &str = "wifi4|probe:0,1,45,htcap:006f|assoc:0,1,48,45,127,191,221(0017f2,10),\
+                         221(0050f2,2),htcap:006f,htagg:1b,htmcs:0000ffff,vhtcap:0f817076";
+    const ONE_STREAM: &str = "wifi4|probe:0,1,45,htcap:812c|assoc:0,1,48,45,127,221(0017f2,10),\
+                              221(0050f2,2),htcap:812c,htagg:1e,htmcs:000000ff,txpow:1100";
+    const STILL: [i64; 2] = [-60, -62];
+    const WALKING: [i64; 2] = [-45, -75];
+
+    fn owner(moving: &[&str], settled: &[&str]) -> Owner {
+        let macs = |list: &[&str]| list.iter().map(|m| Mac::parse(m).unwrap()).collect();
+        Owner {
+            moving: macs(moving),
+            settled: macs(settled),
+        }
+    }
+
+    /// A read each quarter of an hour, one for each signal in `levels`.
+    fn with_signals(
+        mac: &str,
+        signature: Option<&str>,
+        levels: &[i64],
+        logs: &[DeviceLog],
+        owner: &Owner,
+    ) -> Report {
+        let site: Vec<Snapshot> = (0u64..)
+            .zip(levels)
+            .map(|(n, level)| {
                 let mut one = ap("ap-one", 2437, 20);
-                let at = usize::try_from(n).unwrap() % levels.len();
-                one.responses.insert(
-                    "iwinfo.assoclist:w0".to_string(),
-                    json!({"results": [{"mac": PHONE, "signal": levels[at]}]}),
-                );
-                one.records
-                    .push(record("iwinfo.assoclist:w0", FetchOutcome::Ok));
-                snapshot(NOW - (11 - n) * QUARTER, vec![one, ap("ap-two", 2462, 20)])
+                for (source, body) in [
+                    (
+                        "iwinfo.assoclist:w0",
+                        json!({"results": [{"mac": mac, "signal": level}]}),
+                    ),
+                    (
+                        "hostapd.get_clients:w0",
+                        json!({"clients": {mac: {"signature": signature}}}),
+                    ),
+                ] {
+                    one.responses.insert(source.to_string(), body);
+                    one.records.push(record(source, FetchOutcome::Ok));
+                }
+                snapshot(
+                    NOW - (levels.len() as u64 - 1 - n) * QUARTER,
+                    vec![one, ap("ap-two", 2462, 20)],
+                )
             })
             .collect();
-        let moving: BTreeSet<Mac> = moving.iter().map(|m| Mac::parse(m).unwrap()).collect();
-        run_with(&site, &[], logs, &Thresholds::default(), &moving)
+        run_with(&site, &[], logs, &Thresholds::default(), owner)
+    }
+
+    /// The logs of `turns` with another client.
+    fn turns_of(mac: &str, times: &[u64]) -> Vec<DeviceLog> {
+        let mut logs = turns(times);
+        for entry in logs.iter_mut().flat_map(|l| &mut l.batches[0].entries) {
+            entry.msg = entry.msg.replace(PHONE, mac);
+        }
+        logs
     }
 
     #[test]
     fn a_client_that_moves_is_expected_to_roam() {
         // Visits of 10 minutes, and visits of one minute.
         let (long, short) = (turns(&every(6, 10 * MIN)), turns(&every(6, MIN)));
-        let still = [-60, -62];
-        let walking = [-45, -75];
         let hint = "changed by 30 dB (p10 to p90), so it probably moves";
+        let none = Owner::default();
+        let check = |levels: &[i64], logs: &[DeviceLog], owner: &Owner| {
+            with_signals(PHONE, None, &levels.repeat(6), logs, owner)
+        };
 
         // Not listed, and it stays in its place.
         for (logs, count) in [(&long, "at most 0"), (&short, "at most 4")] {
-            let report = with_signals(&still, logs, &[]);
+            let report = check(&STILL, logs, &none);
             let text = fires(&report, PING_PONG, Severity::Warn, &[count]);
             assert!(!text.contains("probably moves"), "{text}");
+            assert!(report.moving.is_empty());
         }
         // Its signal shows that it moves. That explains only the long visits.
-        let report = with_signals(&walking, &long, &[]);
+        let report = check(&WALKING, &long, &none);
         fires(
             &report,
             PING_PONG,
             Severity::Info,
             &[hint, "moving_clients"],
         );
-        let report = with_signals(&walking, &short, &[]);
+        let report = check(&WALKING, &short, &none);
         fires(&report, PING_PONG, Severity::Warn, &[hint, "at most 4"]);
+        // The owner knows better.
+        let report = check(&WALKING, &long, &owner(&[], &[PHONE]));
+        let text = fires(&report, PING_PONG, Severity::Warn, &["4 reversals"]);
+        assert!(!text.contains("probably"), "{text}");
 
         // Listed.
-        for levels in [still, walking] {
-            quiet(&with_signals(&levels, &long, &[PHONE]), PING_PONG);
-            let report = with_signals(&levels, &short, &[PHONE]);
+        for levels in [STILL, WALKING] {
+            let report = check(&levels, &long, &owner(&[PHONE], &[]));
+            quiet(&report, PING_PONG);
+            let why = report.moving.values().next().expect("the reason");
+            assert_eq!(why, "moving_clients in the config has it");
+            let report = check(&levels, &short, &owner(&[PHONE], &[]));
             let text = fires(
                 &report,
                 PING_PONG,
                 Severity::Info,
-                &[
-                    "moving_clients in the config has this client",
-                    "4 reversals",
-                ],
+                &["expected to move: moving_clients", "4 reversals"],
             );
             assert!(!text.contains("probably"), "{text}");
         }
         // Another client in the list changes nothing.
-        let report = with_signals(&still, &long, &["02:00:00:00:00:77"]);
+        let report = check(&STILL, &long, &owner(&["02:00:00:00:00:77"], &[]));
         fires(&report, PING_PONG, Severity::Warn, &["4 reversals"]);
+        // A client that does not go back and forth is not named.
+        let calm = check(&STILL, &turns(&every(2, HOUR)), &owner(&[PHONE], &[]));
+        assert!(calm.moving.is_empty());
+    }
+
+    #[test]
+    fn apple_devices_that_move_are_found() {
+        // The second one has a vendor in its MAC, so it is not private.
+        let vendor = "00:11:22:33:44:55";
+        let why = |mac: &str, signature: Option<&str>, levels: &[i64], owner: &Owner| {
+            let logs = turns_of(mac, &every(6, 10 * MIN));
+            let report = with_signals(mac, signature, &levels.repeat(6), &logs, owner);
+            let expected = !report.moving.is_empty();
+            assert_eq!(of(&report, PING_PONG).is_empty(), expected, "{report:#?}");
+            report.moving.into_values().next()
+        };
+        let none = Owner::default();
+        let moved =
+            "an Apple device, and its signal at ap-one radio0 changed by 30 dB (p10 to p90)";
+        // A phone, a tablet or a laptop that moves, and one that stays.
+        for mac in [PHONE, vendor] {
+            assert_eq!(
+                why(mac, Some(APPLE), &WALKING, &none).as_deref(),
+                Some(moved)
+            );
+            assert_eq!(why(mac, Some(APPLE), &STILL, &none), None);
+        }
+        // One read fewer than needed.
+        let few = &WALKING.repeat(6)[1..];
+        let logs = turns(&every(6, 10 * MIN));
+        let report = with_signals(PHONE, Some(APPLE), few, &logs, &none);
+        fires(&report, PING_PONG, Severity::Warn, &["4 reversals"]);
+        assert!(report.moving.is_empty());
+        // A watch, also when it is not moved now. A speaker has the same signature.
+        let watch = why(PHONE, Some(ONE_STREAM), &STILL, &none).expect("a watch");
+        assert!(watch.contains("Apple Watch"), "{watch}");
+        assert_eq!(why(vendor, Some(ONE_STREAM), &STILL, &none), None);
+        // Another vendor, a probe of Apple only, and no signature.
+        let other = APPLE.replace("0017f2", "00904c");
+        let probe = "wifi4|probe:0,221(0017f2,10),htmcs:000000ff|assoc:0,1,htmcs:000000ff";
+        for signature in [Some(other.as_str()), Some(probe), Some(""), None] {
+            assert_eq!(
+                why(PHONE, signature, &WALKING, &none),
+                None,
+                "{signature:?}"
+            );
+        }
+        // The owner knows better.
+        let settled = owner(&[], &[PHONE]);
+        assert_eq!(why(PHONE, Some(APPLE), &WALKING, &settled), None);
+        assert_eq!(why(PHONE, Some(ONE_STREAM), &STILL, &settled), None);
     }
 }

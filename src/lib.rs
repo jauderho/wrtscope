@@ -15,6 +15,7 @@ mod hearing;
 pub mod inventory;
 pub mod ledger;
 pub mod metrics;
+pub mod moving;
 mod neighbors;
 pub mod parallel;
 pub mod ping;

@@ -11,12 +11,13 @@ use serde_json::Value;
 use super::{Node, Report, Severity, ap_count, governance, window};
 use crate::events::{DeviceLog, Event, ParsedLog, Placed, Roam, Roams, SHORT_VISIT_MS, roams};
 use crate::metrics::Stat;
+use crate::moving::{Owner, Seen, Why};
 use crate::parallel;
 use crate::ping::{self, Ping};
 use crate::radio::{self, Band, Missing, Radio, reply};
 use crate::record::{DeviceSnapshot, FetchOutcome, Snapshot};
 use crate::registry::{Source, Target};
-use crate::series::{Track, client_points, percent};
+use crate::series::{Track, percent};
 use crate::types::{Mac, utc};
 
 pub(super) const DFS: &str = "governance.dfs_radar_recurring";
@@ -31,10 +32,6 @@ const RADAR_WARN: usize = 3;
 const DFS_SPANS: [(u64, u64); 2] = [(5250, 5350), (5470, 5725)];
 const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 24 * HOUR_MS;
-/// The signal of a client that stays in its place changes by less than this between p10 and p90.
-/// Assumed: 1 to 4 dB for such clients, and 12 to 43 dB for those that moved.
-const MOVES_DB: f64 = 15.0;
-const SIGNAL_READS: usize = 12;
 /// Lines of one link loss are closer together than this.
 const SAME_LOSS_MS: u64 = 60_000;
 /// Uptime is in whole seconds, and the calls of a snapshot take some time.
@@ -253,41 +250,31 @@ fn peak(list: &[Reversal]) -> Option<(usize, u64, u64)> {
     best
 }
 
-/// The clients whose signal on one radio changed much, with that radio and the change in dB.
-fn movers(tracks: &[Track]) -> BTreeMap<Mac, (String, f64)> {
-    let mut signals: BTreeMap<(Mac, String), Vec<f64>> = BTreeMap::new();
-    for track in tracks {
-        for point in track.shots.iter().flat_map(client_points) {
-            let signal = point.signal_dbm.and_then(|s| i32::try_from(s).ok());
-            if let Some(signal) = signal {
-                let radio = format!("{} {}", track.name, point.radio);
-                let list = signals.entry((point.mac, radio)).or_default();
-                list.push(f64::from(signal));
-            }
-        }
-    }
-    let mut out: BTreeMap<Mac, (String, f64)> = BTreeMap::new();
-    for ((mac, radio), list) in signals {
-        let stat = |stat: Stat| stat.of(list.iter().copied());
-        let (Some(low), Some(high)) = (stat(Stat::P10), stat(Stat::P90)) else {
-            continue;
-        };
-        let change = high - low;
-        let more = out.get(&mac).is_none_or(|(_, most)| change > *most);
-        if list.len() >= SIGNAL_READS && change >= MOVES_DB && more {
-            out.insert(mac, (radio, change));
-        }
-    }
-    out
-}
-
 /// What is known about the clients that move.
 struct Moving<'a> {
-    /// By the owner.
-    listed: &'a BTreeSet<Mac>,
+    owner: &'a Owner,
     tracks: &'a [Track<'a>],
-    /// By their signal. Only a finding needs it.
-    seen: OnceCell<BTreeMap<Mac, (String, f64)>>,
+    /// Only a client that goes back and forth needs it.
+    seen: OnceCell<Seen>,
+    expected: OnceCell<BTreeMap<Mac, Why>>,
+    moved: OnceCell<BTreeMap<Mac, (String, f64)>>,
+}
+
+impl Moving<'_> {
+    fn seen(&self) -> &Seen {
+        self.seen.get_or_init(|| Seen::of(self.tracks))
+    }
+
+    fn why(&self, mac: &Mac) -> Option<&Why> {
+        let expected = self.expected.get_or_init(|| self.seen().moving(self.owner));
+        expected.get(mac)
+    }
+
+    /// The radio and the change in dB of a client whose signal changed much.
+    fn moved(&self, mac: &Mac) -> Option<&(String, f64)> {
+        let moved = self.moved.get_or_init(|| self.seen().moved());
+        moved.get(mac).filter(|_| !self.owner.settled.contains(mac))
+    }
 }
 
 fn ping_pong(
@@ -345,12 +332,19 @@ fn ping_pong_of<'a>(
     named: &mut BTreeSet<&'a str>,
 ) {
     let (mut most, mut found) = (0, false);
-    let listed = moving.listed.contains(mac);
     for (devices, mut list) in reversals(client) {
         let mut short = list.clone();
         short.retain(|r| r.last_ms.saturating_sub(r.first_ms) <= SHORT_VISIT_MS);
         let short_peak = peak(&short).map_or(0, |(count, ..)| count);
-        if listed {
+        let all_peak = peak(&list).map_or(0, |(count, ..)| count);
+        let expected = if number(all_peak) < limit {
+            None
+        } else {
+            moving.why(mac)
+        };
+        if let Some(why) = expected {
+            // It says why a longer visit is no finding.
+            report.moving.insert(mac.clone(), why.to_string());
             list = short;
         }
         let Some((count, first, last)) = peak(&list) else {
@@ -383,19 +377,18 @@ fn ping_pong_of<'a>(
         ];
         let visit = SHORT_VISIT_MS / 1000;
         // A walk through the building explains a return, but not many in a very short time.
-        let mut walks = listed;
-        if listed {
+        let mut walks = expected.is_some();
+        if let Some(why) = expected {
             evidence.push(format!(
-                "moving_clients in the config has this client, so only visits of {visit} s or less \
-                 count, and this is a note"
+                "this client is expected to move: {why}. So only visits of {visit} s or less count, \
+                 and this is a note"
             ));
         } else {
             evidence.push(format!(
                 "at most {short_peak} reversals in one hour were visits of {visit} s or less, \
                  which a moving client does not explain"
             ));
-            let seen = moving.seen.get_or_init(|| movers(moving.tracks));
-            if let Some((radio, change)) = seen.get(mac) {
+            if let Some((radio, change)) = moving.moved(mac) {
                 walks = number(short_peak) < limit;
                 evidence.push(format!(
                     "its signal at {radio} changed by {change:.0} dB (p10 to p90), so it probably \
@@ -1005,7 +998,7 @@ pub(super) fn run(
     tracks: &[Track],
     logs: &[ParsedLog],
     ping_pong_limit: f64,
-    moving: &BTreeSet<Mac>,
+    owner: &Owner,
 ) {
     let newest = snapshots.last();
     let now = newest.map_or(0, |s| s.taken_ms);
@@ -1031,9 +1024,11 @@ pub(super) fn run(
         dfs_radar(report, node, logs, now);
     }
     let moving = Moving {
-        listed: moving,
+        owner,
         tracks,
         seen: OnceCell::new(),
+        expected: OnceCell::new(),
+        moved: OnceCell::new(),
     };
     ping_pong(report, &nodes, logs, now, ping_pong_limit, &moving);
     let mut routers = devices.iter().filter(|d| d.role == "router").peekable();

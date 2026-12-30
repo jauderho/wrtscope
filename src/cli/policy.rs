@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use anyhow::Result;
 use serde::Serialize;
-use wrtscope::check::Finding;
+use wrtscope::check::{Finding, Report};
 use wrtscope::inventory::Inventory;
 use wrtscope::quiet::{Quiet, Verdict, verdict};
 use wrtscope::terminal::sanitize;
@@ -17,8 +17,6 @@ pub(super) struct Policy<'a> {
     quiet: &'a [Quiet],
     now_ms: u64,
     pub(super) limits: Vec<Changed>,
-    /// `None` when the config lists none.
-    pub(super) moving_clients: Option<usize>,
 }
 
 /// A quiet finding with its rule.
@@ -36,7 +34,6 @@ impl<'a> Policy<'a> {
             quiet: &inventory.quiet,
             now_ms: now_ms.unwrap_or(0),
             limits: inventory.thresholds.changed(),
-            moving_clients: Some(inventory.moving_clients.len()).filter(|n| *n > 0),
         }
     }
 
@@ -90,13 +87,9 @@ impl<'a> Policy<'a> {
         Ok(())
     }
 
-    /// What the config changed in this report. `findings` are all of now.
-    pub(super) fn summary_text(
-        &self,
-        out: &mut String,
-        findings: &[Finding],
-        all: bool,
-    ) -> Result<()> {
+    /// What the config changed in this report of now.
+    pub(super) fn summary_text(&self, out: &mut String, report: &Report, all: bool) -> Result<()> {
+        let findings = &report.findings;
         let count = self.hidden(findings).len();
         if count > 0 {
             let (what, more) = match (count, all) {
@@ -128,8 +121,18 @@ impl<'a> Policy<'a> {
                 "limit from the config: {key} {value} (default {default})"
             )?;
         }
-        if let Some(count) = self.moving_clients {
-            writeln!(out, "moving clients from the config: {count}")?;
+        if !report.moving.is_empty() {
+            let (count, more) = (
+                report.moving.len(),
+                if all { "" } else { ", --all names them" },
+            );
+            writeln!(
+                out,
+                "clients that go back and forth and are expected to move: {count}{more}"
+            )?;
+        }
+        for (mac, why) in report.moving.iter().filter(|_| all) {
+            writeln!(out, "  {mac}: {}", sanitize(why))?;
         }
         Ok(())
     }

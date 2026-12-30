@@ -643,6 +643,20 @@ fn hostapd_clients<'a>(device: &'a DeviceSnapshot, ifname: &IfName) -> BTreeMap<
         .collect()
 }
 
+/// What each client sent when it connected, as hostapd writes it. Not every build of hostapd does.
+pub(crate) fn signatures(device: &DeviceSnapshot) -> Vec<(Mac, &str)> {
+    let mut out = Vec::new();
+    for (_, names) in ap_interfaces(device) {
+        for ifname in names {
+            let clients = hostapd_clients(device, &ifname).into_iter();
+            out.extend(
+                clients.filter_map(|(mac, row)| Some((mac, row.get("signature")?.as_str()?))),
+            );
+        }
+    }
+    out
+}
+
 /// Rates of 802.11b end here, in kbit/s.
 const OLD_RATE_KBPS: u64 = 11_000;
 

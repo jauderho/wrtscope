@@ -1148,7 +1148,9 @@ mod t {
         let text = std::fs::read_to_string(home.config()).expect("read");
         std::fs::write(
             home.config(),
-            format!("moving_clients = [\"{PHONE}\"]\n{text}"),
+            format!(
+                "moving_clients = [\"{PHONE}\"]\n{text}\n[thresholds]\nroam_ping_pong_count = 2\n"
+            ),
         )
         .expect("write");
         check();
@@ -1165,16 +1167,24 @@ mod t {
         args.extend(["--stat", "mean", "--dryrun"]);
         let out = home.ok(&args);
         assert!(
-            out.contains("moving clients that do not count: 1\n"),
+            out.contains(&format!("moving clients that do not count: {PHONE}\n")),
             "{out}"
         );
         assert!(out.contains("expected: mean above 1 per hour"), "{out}");
         let out = home.run(&["check"]).out;
         assert!(
-            out.ends_with("moving clients from the config: 1\n"),
+            out.ends_with("expected to move: 1, --all names them\n"),
             "{out}"
         );
-        assert_eq!(home.json(&["check", "--json"])["moving_clients"], 1);
+        assert!(home.json(&["check", "--json"])["moving"][PHONE].is_string());
+        let out = home.run(&["check", "--all"]).out;
+        let last = format!("move: 1\n  {PHONE}: moving_clients in the config has it\n");
+        assert!(out.ends_with(&last), "{out}");
+        let out = home.ok(&["metrics", "--metric", "device.short_visits"]);
+        assert!(
+            out.contains(&format!("move: {PHONE} (moving_clients")),
+            "{out}"
+        );
 
         std::fs::write(
             home.config(),
@@ -1185,6 +1195,18 @@ mod t {
         assert_eq!(run.code, 2);
         assert!(
             run.err.contains("moving_clients 2: no MAC") && !run.err.contains("phone"),
+            "{}",
+            run.err
+        );
+        std::fs::write(
+            home.config(),
+            format!("moving_clients = [\"{PHONE}\"]\nsettled_clients = [\"{PHONE}\"]\n{text}"),
+        )
+        .expect("write");
+        let run = home.run(&["check"]);
+        assert_eq!(run.code, 2);
+        assert!(
+            run.err.contains("moving_clients and in settled"),
             "{}",
             run.err
         );

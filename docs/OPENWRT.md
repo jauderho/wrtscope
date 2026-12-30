@@ -492,13 +492,23 @@ A phone in a pocket roams, and that is right. So a count of roams alone says not
 network. A **short visit** is a roam to an AP and back within 60 seconds. A person who walks stays
 longer, so this is a problem also for a client that moves.
 
-- `moving_clients` in the config lists the clients that the owner expects to move. For them, only short
-  visits count in rule 25, and the finding is a note. The signal can only suggest such a client: it
-  changed by 1 to 4 dB between p10 and p90 on one radio for clients in a fixed place, and by up to
-  43 dB for others (Measured). The limit of 15 dB is Assumed.
+- For a client that is expected to move, only short visits count in rule 25, and the finding is a
+  note. The MAC cannot say which client that is: its prefix names the vendor and not the kind of
+  device, and a private address has none. wrtscope finds these clients in two ways:
+  - An Apple Watch, by the signature that hostapd keeps: the vendor element of Apple, one antenna,
+    no 802.11ac, and a private address. Some speakers have the same signature. That these have no
+    private address is Assumed.
+  - Any other Apple device, when its signal shows that it moves. A phone, a tablet and a laptop look
+    alike in the signature. A laptop, a television or a speaker that stays in its place is not
+    expected to roam.
+- The signal of clients in a fixed place changed by 1 to 4 dB between p10 and p90 on one radio, and by
+  up to 43 dB for others (Measured). The limit of 15 dB, with 12 reads, is Assumed. For a device of
+  another vendor, the signal gives only a hint.
+- The owner has the last word: `moving_clients` in the config adds a client, and `settled_clients`
+  removes one. `check --all` names the clients that this affected, with the reason.
 - `device.short_visits` counts them for each AP without these clients. `client.short_visits` and
   `client.roams` count for each client. A prediction keeps the list of its time, so a later change of
-  the config does not change its result.
+  the config or of the data does not change its result.
 - Of about 1100 returns of 8 clients, 4 in 10 were within 60 seconds (Measured). The limit itself is
   Assumed.
 - An hour with a gap in the log of an AP, or without the client, has no value. It is never 0.

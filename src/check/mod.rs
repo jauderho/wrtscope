@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::events::{DeviceLog, ParsedLog};
+use crate::moving::Owner;
 use crate::parallel;
 use crate::radio::{self, Radio};
 use crate::record::{DeviceSnapshot, FetchOutcome, Snapshot};
@@ -134,6 +135,9 @@ pub struct Indeterminate {
 pub struct Report {
     pub findings: Vec<Finding>,
     pub indeterminate: Vec<Indeterminate>,
+    /// The clients that go back and forth and are expected to move, with the reason. Their longer
+    /// visits are no finding.
+    pub moving: BTreeMap<Mac, String>,
 }
 
 impl Finding {
@@ -492,24 +496,24 @@ pub fn run(snapshots: &[Snapshot], runs: &[RunRecord], logs: &[DeviceLog]) -> Re
         runs,
         logs,
         &Thresholds::default(),
-        &BTreeSet::new(),
+        &Owner::default(),
     )
 }
 
 /// Runs all rules. `snapshots` and `runs` are oldest first. `logs` has the devices of the
-/// newest snapshot whose log was read. `moving` are the clients that the owner expects to move.
+/// newest snapshot whose log was read. `owner` says which clients move.
 #[must_use]
 pub fn run_with(
     snapshots: &[Snapshot],
     runs: &[RunRecord],
     logs: &[DeviceLog],
     limits: &Thresholds,
-    moving: &BTreeSet<Mac>,
+    owner: &Owner,
 ) -> Report {
-    let report = judge(snapshots, runs, logs, limits, moving);
+    let report = judge(snapshots, runs, logs, limits, owner);
     debug_assert_eq!(
         report,
-        judge(&series::thinned(snapshots), runs, logs, limits, moving),
+        judge(&series::thinned(snapshots), runs, logs, limits, owner),
         "a rule reads something that `series::Rules` leaves out"
     );
     report
@@ -520,7 +524,7 @@ fn judge(
     runs: &[RunRecord],
     logs: &[DeviceLog],
     limits: &Thresholds,
-    moving: &BTreeSet<Mac>,
+    owner: &Owner,
 ) -> Report {
     let recent = &snapshots[snapshots.len().saturating_sub(WINDOW)..];
     let collected = &snapshots[snapshots.len().saturating_sub(COLLECTOR_WINDOW)..];
@@ -552,7 +556,7 @@ fn judge(
         },
         &|report| {
             let limit = limits.roam_ping_pong_count;
-            events::run(report, recent, &tracks, &logs, limit, moving);
+            events::run(report, recent, &tracks, &logs, limit, owner);
         },
         &|report| roam_signal::run(report, recent.last(), &logs),
     ];
@@ -563,6 +567,7 @@ fn judge(
     }) {
         report.findings.extend(part.findings);
         report.indeterminate.extend(part.indeterminate);
+        report.moving.extend(part.moving);
     }
     report
 }

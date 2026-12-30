@@ -96,6 +96,12 @@ impl Mac {
         Ok(Mac(out))
     }
 
+    /// Made by the device or its software, so its start does not name a vendor.
+    #[must_use]
+    pub fn is_private(&self) -> bool {
+        matches!(self.0[1], b'2' | b'6' | b'a' | b'e')
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         // Always ASCII.
@@ -193,6 +199,21 @@ pub fn utc(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_macs() {
+        for (mac, private) in [
+            ("02:00:00:00:00:01", true),
+            ("a6:00:00:00:00:01", true),
+            ("3a:00:00:00:00:01", true),
+            ("fe:00:00:00:00:01", true),
+            ("00:00:00:00:00:01", false),
+            ("20:22:00:00:00:01", false),
+            ("ac:00:00:00:00:01", false),
+        ] {
+            assert_eq!(Mac::parse(mac).unwrap().is_private(), private, "{mac}");
+        }
+    }
 
     #[test]
     fn mac_forms() {
