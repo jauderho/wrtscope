@@ -26,6 +26,8 @@ mod t {
     use wrtscope::store::{RunRecord, Store};
     use wrtscope::types::{Mac, Site};
 
+    /// Not a part of the skill that is installed.
+    const PAGE: &str = "../SKILL.md";
     const FILES: [&str; 4] = [
         "SKILL.md",
         "references/rules.md",
@@ -168,8 +170,9 @@ mod t {
 
         assert!(skill.lines().count() <= 200);
         assert!(read("references/experiments.md").lines().count() <= 100);
+        assert!(read(PAGE).lines().count() <= 80);
         let mut links = 0;
-        for name in FILES {
+        for name in FILES.into_iter().chain([PAGE]) {
             let here = root().join(name);
             for part in read(name).split("](").skip(1) {
                 let target = part.split_once(')').expect("a closed link").0;
@@ -268,7 +271,7 @@ mod t {
             all.extend(flags(&text));
         }
         let mut checked = 0;
-        for name in FILES {
+        for name in FILES.into_iter().chain([PAGE]) {
             let (commands, text) = mentions(&read(name));
             for flag in flags(&text) {
                 assert!(all.contains(&flag), "{name}: {flag}");

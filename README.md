@@ -132,6 +132,7 @@ permits that one ping command and no other. PoE power (`realtek-poe`) and the si
 a network with wrtscope. The skill is in [skills/wrtscope](skills/wrtscope/SKILL.md). The command
 only adds files: your other skills are not touched, and a file that you changed is kept. After an
 update, `--force` replaces the files of this skill, and `--dryrun` shows what would be written.
+[skills/SKILL.md](skills/SKILL.md) is a one-page guide for an LLM without skills.
 
 ## What is stored, and where
 
