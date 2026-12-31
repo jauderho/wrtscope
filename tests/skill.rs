@@ -141,10 +141,8 @@ mod t {
 
     // --- The skill files ---
 
-    #[test]
-    fn frontmatter_sizes_and_links() {
-        let skill = read("SKILL.md");
-        let (front, _) = skill
+    fn frontmatter(text: &str, name: &str) {
+        let (front, _) = text
             .strip_prefix("---\n")
             .and_then(|s| s.split_once("\n---\n"))
             .expect("frontmatter");
@@ -155,18 +153,25 @@ mod t {
                 let value = fields.get_mut(key).expect("a key before the text");
                 value.push_str(more);
             } else {
-                let (name, value) = line.split_once(':').expect("key: value");
-                key = name;
+                let (field, value) = line.split_once(':').expect("key: value");
+                key = field;
                 let value = value.trim().trim_start_matches(">-").trim();
                 // A plain YAML value cannot hold this.
                 assert!(!value.contains(": "), "{line}");
-                assert!(fields.insert(name, value.to_string()).is_none(), "{name}");
+                assert!(fields.insert(field, value.to_string()).is_none(), "{field}");
             }
         }
         assert_eq!(fields.keys().collect::<Vec<_>>(), [&"description", &"name"]);
-        assert_eq!(fields["name"], "wrtscope");
+        assert_eq!(fields["name"], name);
         let description = fields["description"].len();
         assert!((1..=1024).contains(&description), "{description}");
+    }
+
+    #[test]
+    fn frontmatter_sizes_and_links() {
+        let skill = read("SKILL.md");
+        frontmatter(&skill, "wrtscope");
+        frontmatter(&read(PAGE), "wrtscope-quick");
 
         assert!(skill.lines().count() <= 200);
         assert!(read("references/experiments.md").lines().count() <= 100);

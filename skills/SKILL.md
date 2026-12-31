@@ -1,3 +1,11 @@
+---
+name: wrtscope-quick
+description: >-
+  One-page guide to operate the wrtscope CLI on an OpenWrt network: pick a command, read a
+  finding, and make one approved change. Use it for a quick check or when the full wrtscope
+  skill is not installed. Not for UniFi.
+---
+
 # Operate wrtscope: one page for an LLM
 
 wrtscope records OpenWrt devices over time and runs fixed rules on the record. This page is the
