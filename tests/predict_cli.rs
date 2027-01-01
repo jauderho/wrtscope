@@ -1104,6 +1104,67 @@ mod t {
         (home, base)
     }
 
+    /// `check` judges the newest 100 snapshots, and the logs of 7 days.
+    #[test]
+    fn check_finds_movement_as_far_back_as_the_logs() {
+        let (home, base) = roaming();
+        let text = std::fs::read_to_string(home.config()).expect("read");
+        let text = format!("{text}\n[thresholds]\nroam_ping_pong_count = 2\n");
+        std::fs::write(home.config(), text).expect("write");
+        let state = State {
+            channel: "36",
+            htmode: "HT20",
+            busy_ms: 0,
+        };
+        let add = |at: u64, signature: Option<&str>| {
+            let mut one = snapshot(at, at - HOUR, &state);
+            let replies = &mut one.devices[0].responses;
+            replies["iwinfo.assoclist:w0"] = json!({"results": [{"mac": PHONE, "signal": -60}]});
+            let body = json!({"clients": {PHONE: {"signature": signature}}});
+            let source = "hostapd.get_clients:w0".to_string();
+            replies.insert(source.clone(), body);
+            one.devices[0].records.push(FetchRecord {
+                source,
+                outcome: FetchOutcome::Ok,
+                sent_ms: Some(at),
+                elapsed_ms: 0,
+            });
+            home.append(&one);
+        };
+        let moving = || {
+            let report = home.json(&["check", "--json"]);
+            let found = report["findings"].as_array().expect("findings");
+            let warns = found
+                .iter()
+                .any(|f| f["rule"] == "roaming.client_ping_pong");
+            let why = report["moving"][PHONE].as_str().map(str::to_string);
+            assert_eq!(warns, why.is_none(), "{report:#}");
+            why
+        };
+        let watch = "wifi4|probe:0|assoc:0,221(0017f2,10),htmcs:000000ff";
+        for k in 33..=110 {
+            add(base - k * QUARTER, None);
+        }
+        // Older than the logs that count.
+        add(base - 7 * DAY - HOUR, Some(watch));
+        assert_eq!(moving(), None);
+        add(base - 6 * DAY, Some(watch));
+        assert!(moving().expect("a watch").contains("Apple Watch"));
+        let out = home.ok(&["metrics", "--metric", "device.short_visits"]);
+        assert!(out.contains("Apple Watch"), "{out}");
+
+        // A damaged snapshot of that time is named.
+        let mut files: Vec<PathBuf> = std::fs::read_dir(home.site().join("snapshots"))
+            .expect("list")
+            .map(|f| f.expect("file").path())
+            .collect();
+        files.sort();
+        std::fs::write(&files[1], "x").expect("write");
+        assert_eq!(moving(), None);
+        let out = home.run(&["check"]).out;
+        assert!(out.contains("damaged"), "{out}");
+    }
+
     #[test]
     fn short_visits_are_graded_without_the_moving_clients() {
         let (home, base) = roaming();

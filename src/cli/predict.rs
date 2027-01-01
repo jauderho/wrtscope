@@ -8,6 +8,7 @@ use std::mem;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use wrtscope::apply::current;
+use wrtscope::check::EVENT_WINDOW_MS;
 use wrtscope::diff::{WHOLE_PACKAGE, addresses, names_its_section, source_name};
 use wrtscope::ledger::{
     self, Baseline, Claim, ClaimState, Entry, Graded, LEDGER_SCHEMA, Prediction, Verdict,
@@ -54,9 +55,10 @@ fn stat_of(name: &str) -> Result<Stat, String> {
     .ok_or_else(|| "use min, p10, median, p90, max or mean".to_string())
 }
 
-fn add(seen: &mut Seen, parts: &[Part]) {
+/// Adds the reads from `from_ms` on. An old habit of a client says little about now.
+pub(super) fn add(seen: &mut Seen, parts: &[Part], from_ms: u64) {
     for part in parts {
-        for shot in &part.shots {
+        for shot in part.shots.iter().filter(|s| s.at_ms >= from_ms) {
             seen.add(part.name, shot);
         }
     }
@@ -101,6 +103,8 @@ pub(super) fn metrics(
     let sources: BTreeSet<Metric> = metrics.iter().map(|m| m.in_snapshots()).collect();
     let sources: Vec<Metric> = sources.into_iter().collect();
     let by_device = metrics.contains(&Metric::DeviceShortVisits);
+    // At least as far back as `check`, so that both name the same clients.
+    let moves_from = from.min(newest.taken_ms.saturating_sub(EVENT_WINDOW_MS));
     let mut seen = Seen::default();
     let mut found: BTreeMap<Metric, Vec<Values>> = BTreeMap::new();
     walk(ctx, &store, &list, &mut notes, used, |parts| {
@@ -110,7 +114,7 @@ pub(super) fn metrics(
             found.entry(*metric).or_default().extend(values);
         }
         if by_device {
-            add(&mut seen, parts);
+            add(&mut seen, parts, moves_from);
         }
     })?;
     let mut found: BTreeMap<Metric, Values> = found
@@ -368,6 +372,7 @@ pub(super) fn predict(ctx: &Ctx, out: &mut String, args: &Predict) -> Result<u8>
 
     let mut notes = Vec::new();
     let by_device = metric == Metric::DeviceShortVisits;
+    let from = newest.taken_ms.saturating_sub(BASELINE_MS);
     let mut seen = Seen::default();
     let mut found = Vec::new();
     walk(
@@ -380,12 +385,11 @@ pub(super) fn predict(ctx: &Ctx, out: &mut String, args: &Predict) -> Result<u8>
             let metric = metric.in_snapshots();
             found.extend(parts.iter().map(|part| part_values(metric, part)));
             if by_device {
-                add(&mut seen, parts);
+                add(&mut seen, parts, from);
             }
         },
     )?;
     let mut found = join(found);
-    let from = newest.taken_ms.saturating_sub(BASELINE_MS);
     if by_device {
         prediction.moving = seen.moving(&ctx.inventory()?.clients).into_keys().collect();
     }

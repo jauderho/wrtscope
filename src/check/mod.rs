@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::events::{DeviceLog, ParsedLog};
-use crate::moving::Owner;
+use crate::moving::{Owner, Seen};
 use crate::parallel;
 use crate::radio::{self, Radio};
 use crate::record::{DeviceSnapshot, FetchOutcome, Snapshot};
@@ -488,6 +488,10 @@ fn snapshot_rules(
     applied::run(report, &nodes);
 }
 
+/// What the snapshots between `EVENT_WINDOW_MS` and `WINDOW` show about the clients. Most reports do
+/// not need it, so it is read only on demand.
+pub type Older<'a> = &'a (dyn Fn() -> Seen + Sync);
+
 /// Runs all rules with the default limits.
 #[must_use]
 pub fn run(snapshots: &[Snapshot], runs: &[RunRecord], logs: &[DeviceLog]) -> Report {
@@ -510,16 +514,37 @@ pub fn run_with(
     limits: &Thresholds,
     owner: &Owner,
 ) -> Report {
-    let report = judge(snapshots, runs, logs, limits, owner);
+    run_after(&Seen::default, snapshots, runs, logs, limits, owner)
+}
+
+/// As `run_with`, when there are older snapshots.
+#[must_use]
+pub fn run_after(
+    older: Older,
+    snapshots: &[Snapshot],
+    runs: &[RunRecord],
+    logs: &[DeviceLog],
+    limits: &Thresholds,
+    owner: &Owner,
+) -> Report {
+    let report = judge(older, snapshots, runs, logs, limits, owner);
     debug_assert_eq!(
         report,
-        judge(&series::thinned(snapshots), runs, logs, limits, owner),
+        judge(
+            older,
+            &series::thinned(snapshots),
+            runs,
+            logs,
+            limits,
+            owner
+        ),
         "a rule reads something that `series::Rules` leaves out"
     );
     report
 }
 
 fn judge(
+    older: Older,
     snapshots: &[Snapshot],
     runs: &[RunRecord],
     logs: &[DeviceLog],
@@ -556,7 +581,7 @@ fn judge(
         },
         &|report| {
             let limit = limits.roam_ping_pong_count;
-            events::run(report, recent, &tracks, &logs, limit, owner);
+            events::run(report, recent, &tracks, &logs, limit, owner, older);
         },
         &|report| roam_signal::run(report, recent.last(), &logs),
     ];

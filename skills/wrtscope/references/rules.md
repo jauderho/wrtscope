@@ -518,8 +518,8 @@ Words used below:
 
 ## roaming.client_ping_pong
 
-- Looks at: connects and disconnects in the logs of two or more APs. A reversal is a roam
-  A to B and back. Order is known only to 2 s.
+- Looks at: connects and disconnects in the logs of two or more APs, and the signal and kind of the
+  client in 7 days. A reversal is a roam A to B and back. Order is known only to 2 s.
 - Info: 4 or more reversals in one hour, and a log has a gap in that time. Or the client is expected
   to move, and then only visits of 60 s or less count: `moving_clients` in the config lists it, it is
   an Apple Watch, or it is an Apple device whose signal on one radio changes by 15 dB or more. Or

@@ -504,6 +504,8 @@ longer, so this is a problem also for a client that moves.
 - The signal of clients in a fixed place changed by 1 to 4 dB between p10 and p90 on one radio, and by
   up to 43 dB for others (Measured). The limit of 15 dB, with 12 reads, is Assumed. For a device of
   another vendor, the signal gives only a hint.
+- The signal and the signature come from the snapshots of 7 days, as the logs do. The other rules use
+  the newest 100 snapshots. The older ones are read only when a client goes back and forth.
 - The owner has the last word: `moving_clients` in the config adds a client, and `settled_clients`
   removes one. `check --all` names the clients that this affected, with the reason.
 - `device.short_visits` counts them for each AP without these clients. `client.short_visits` and

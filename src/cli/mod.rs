@@ -21,6 +21,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -30,6 +31,8 @@ use wrtscope::check::{self, Finding, Indeterminate, Report, Severity};
 use wrtscope::events::{self as log_events, DeviceLog, ParsedLog};
 use wrtscope::inventory::{Inventory, xdg_dir};
 use wrtscope::ledger::Entry;
+use wrtscope::metrics::Metric;
+use wrtscope::moving::Seen;
 use wrtscope::parallel;
 use wrtscope::record::Snapshot;
 use wrtscope::series::Rules;
@@ -530,6 +533,33 @@ struct Assessment {
     reached: BTreeSet<String>,
 }
 
+/// What the snapshots of `list` before `judged` show about the clients, as far back as the logs, and
+/// what could not be read.
+fn seen_before(
+    ctx: &Ctx,
+    store: Option<&Store>,
+    list: &[SnapshotRef],
+    judged: &[Snapshot],
+) -> (Seen, Vec<String>) {
+    let (mut seen, mut notes) = (Seen::default(), Vec::new());
+    let (Some(store), Some(newest)) = (store, judged.last()) else {
+        return (seen, notes);
+    };
+    let from = newest.taken_ms.saturating_sub(check::EVENT_WINDOW_MS);
+    let list = &list[..list.len().saturating_sub(check::WINDOW)];
+    let list = &list[list.partition_point(|r| r.taken_ms < from)..];
+    if !list.is_empty() {
+        let used = |source: &str| Metric::DeviceShortVisits.uses(source);
+        let read = series::walk(ctx, store, list, &mut notes, used, |parts| {
+            predict::add(&mut seen, parts, from);
+        });
+        if let Err(error) = read {
+            notes.push(format!("older snapshots: {error:#}"));
+        }
+    }
+    (seen, notes)
+}
+
 /// Runs the rules over the newest `check::WINDOW` of `list`. With `until`, the runs and logs
 /// are those of that time.
 fn assess(
@@ -568,13 +598,17 @@ fn assess(
             }
         }
     }
-    let mut report = check::run_with(
+    let older = OnceLock::new();
+    let read_older = || older.get_or_init(|| seen_before(ctx, store, list, &snapshots));
+    let mut report = check::run_after(
+        &|| read_older().0.clone(),
         &snapshots,
         &runs,
         &device_logs,
         &inventory.thresholds,
         &inventory.clients,
     );
+    damaged.extend(older.into_inner().into_iter().flat_map(|(_, notes)| notes));
     // A snapshot that was left out must be visible in the result.
     report
         .indeterminate

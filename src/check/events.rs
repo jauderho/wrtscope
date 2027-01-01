@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::{Node, Report, Severity, ap_count, governance, window};
+use super::{Node, Older, Report, Severity, ap_count, governance, window};
 use crate::events::{DeviceLog, Event, ParsedLog, Placed, Roam, Roams, SHORT_VISIT_MS, roams};
 use crate::metrics::Stat;
 use crate::moving::{Owner, Seen, Why};
@@ -254,6 +254,7 @@ fn peak(list: &[Reversal]) -> Option<(usize, u64, u64)> {
 struct Moving<'a> {
     owner: &'a Owner,
     tracks: &'a [Track<'a>],
+    older: Older<'a>,
     /// Only a client that goes back and forth needs it.
     seen: OnceCell<Seen>,
     expected: OnceCell<BTreeMap<Mac, Why>>,
@@ -262,7 +263,11 @@ struct Moving<'a> {
 
 impl Moving<'_> {
     fn seen(&self) -> &Seen {
-        self.seen.get_or_init(|| Seen::of(self.tracks))
+        self.seen.get_or_init(|| {
+            let mut seen = (self.older)();
+            seen.add_tracks(self.tracks);
+            seen
+        })
     }
 
     fn why(&self, mac: &Mac) -> Option<&Why> {
@@ -999,6 +1004,7 @@ pub(super) fn run(
     logs: &[ParsedLog],
     ping_pong_limit: f64,
     owner: &Owner,
+    older: Older,
 ) {
     let newest = snapshots.last();
     let now = newest.map_or(0, |s| s.taken_ms);
@@ -1026,6 +1032,7 @@ pub(super) fn run(
     let moving = Moving {
         owner,
         tracks,
+        older,
         seen: OnceCell::new(),
         expected: OnceCell::new(),
         moved: OnceCell::new(),

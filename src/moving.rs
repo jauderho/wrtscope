@@ -74,7 +74,7 @@ fn kind(mac: &Mac, signature: &str) -> Option<Kind> {
 }
 
 /// What the snapshots show about each client.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Seen {
     signals: BTreeMap<(Mac, String), Vec<f64>>,
     kinds: BTreeMap<Mac, Kind>,
@@ -98,14 +98,12 @@ impl Seen {
         }
     }
 
-    pub(crate) fn of(tracks: &[Track]) -> Self {
-        let mut out = Self::default();
+    pub(crate) fn add_tracks(&mut self, tracks: &[Track]) {
         for track in tracks {
             for shot in &track.shots {
-                out.add(track.name, shot);
+                self.add(track.name, shot);
             }
         }
-        out
     }
 
     /// The clients whose signal on one radio changed much, with that radio and the change in dB.
