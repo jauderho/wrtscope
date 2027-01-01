@@ -410,7 +410,7 @@ Rule ids stay the same, so uniscope's explainers and habits carry over.
 | # | Rule | Decision | OpenWrt input and changes | Phase |
 |---|---|---|---|---|
 | 24 | `roaming.client_alternate_ap_observed` | Port | Signal per AP across snapshots. With DAWN or `usteer`, several APs hear the client at the same time, which removes the "client simply moved" explanation | 3 |
-| 25 | `roaming.client_ping_pong` | Adapt | Build roams from `AP-STA-CONNECTED` and `AP-STA-DISCONNECTED` on different devices. Signal class is `INDET` without a steering daemon. A kick is called not likely when no daemon moves clients on both APs in the newest snapshot. A client that moves is expected to roam, see [Clients that move](#clients-that-move) | 4 |
+| 25 | `roaming.client_ping_pong` | Adapt | Build roams from `AP-STA-CONNECTED` and `AP-STA-DISCONNECTED` on different devices. The signal at the roams, from the beacon reports or `usteer` lines of rule 26, tells a weak edge from too much overlap when most roams agree. The limit of -70 dBm is Assumed. Without them the cause is not known. A kick is called not likely when no daemon moves clients on both APs in the newest snapshot. A client that moves is expected to roam, see [Clients that move](#clients-that-move) | 4 |
 | 26 | `roaming.client_roam_sticky_or_degraded` | Conditional | Needs signal at the moment of the roam. hostapd does not log it. `usteer` does when `event_log_types` is set. With DAWN, use the 802.11k beacon reports in the hostapd log (Measured). They show how the **client** hears each AP, a view uniscope never has | 7 |
 
 ### AP and wired health (9)

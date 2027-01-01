@@ -456,8 +456,8 @@ $ wrtscope explain ping_pong
   does not explain it.
 - INDET: no finding and a log is complete for less than 90% of the last 24 hours, or
   connections that cannot be put in order could make 4.
-- Causes: weak edge between cells, too much overlap, a steering daemon that kicks. The finding
-  says when no daemon moves clients on both APs now. An earlier config is not checked.
+- Causes: a weak edge (most roams with both APs at -70 dBm or lower), too much overlap (most with both
+  higher), a daemon that kicks. The finding has the levels if 3 roams have them, as in the rule below.
 - Next: `wrtscope events --since 1d`, `wrtscope series clients`, `wrtscope inspect radios`.
 - A person can: change power or steering thresholds, one change at a time. List another client that
   is expected to move in `moving_clients`, and one that is not in `settled_clients`. Ask the owner.

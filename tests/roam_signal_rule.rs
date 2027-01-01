@@ -291,6 +291,77 @@ mod t {
     }
 
     #[test]
+    fn the_signal_says_why_a_client_goes_back_and_forth() {
+        // Six roams in one hour.
+        let text = |list: &[Roam]| {
+            let report = of(list);
+            let mut found = report
+                .findings
+                .iter()
+                .filter(|f| f.rule() == "roaming.client_ping_pong");
+            let finding = found.next().expect("a finding");
+            assert!(found.next().is_none());
+            assert_eq!(finding.severity(), Severity::Warn);
+            finding.evidence().join("\n")
+        };
+        let has = |list: &[Roam], parts: &[&str]| {
+            let text = text(list);
+            for part in parts {
+                assert!(text.contains(part), "{part:?} not in {text}");
+            }
+            assert!(!text.contains("is not known"), "{text}");
+        };
+        let (weak, strong, mixed) = (
+            client(-70.0, -74.0),
+            client(-69.5, -60.0),
+            client(-60.0, -75.0),
+        );
+        has(
+            &vec![weak.clone(); 6],
+            &[
+                "-70 dBm from the AP it left, -74 dBm from the AP it joined, as the client hears",
+                "in 6 of 6 roams with a signal, and both are higher in 0",
+                "a hole in the coverage between them is likely",
+                "a kick by a steering daemon is not excluded",
+            ],
+        );
+        has(
+            &vec![strong.clone(); 6],
+            &["higher in 6", "too much overlap is likely"],
+        );
+        has(
+            &vec![mixed.clone(); 6],
+            &["in 0 of 6", "higher in 0", "does not show one cause"],
+        );
+        // Half is not most.
+        let half = [&weak, &weak, &weak, &strong, &strong, &strong].map(Clone::clone);
+        has(
+            &half,
+            &["in 3 of 6", "higher in 3", "does not show one cause"],
+        );
+        let most = [&weak, &weak, &weak, &weak, &strong, &strong].map(Clone::clone);
+        has(&most, &["in 4 of 6", "a hole in the coverage"]);
+        // The view of the client is used first.
+        has(
+            &vec![by_ap(-75.0, -75.0); 6],
+            &["as the APs hear the client", "a hole"],
+        );
+        let both = Roam {
+            ap: by_ap(-50.0, -50.0).ap,
+            ..weak.clone()
+        };
+        has(&vec![both; 6], &["as the client hears the APs", "a hole"]);
+        // Two roams with a signal are too few.
+        let none = Roam::default();
+        let few = [&weak, &weak, &none, &none, &none, &none].map(Clone::clone);
+        for list in [&few[..], &vec![none.clone(); 6]] {
+            let text = text(list);
+            assert!(text.contains("the signal at a roam is not known"), "{text}");
+            assert!(!text.contains("median"), "{text}");
+        }
+    }
+
+    #[test]
     fn a_roam_names_both_interfaces() {
         let join = |ifname: &str| format!("hostapd: {ifname}: AP-STA-CONNECTED {PHONE}");
         let logs = [

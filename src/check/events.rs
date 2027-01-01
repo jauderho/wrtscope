@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use super::roam_signal::Signals;
 use super::{Node, Older, Report, Severity, ap_count, governance, window};
 use crate::events::{DeviceLog, Event, ParsedLog, Placed, Roam, Roams, SHORT_VISIT_MS, roams};
 use crate::metrics::Stat;
@@ -251,7 +252,7 @@ fn peak(list: &[Reversal]) -> Option<(usize, u64, u64)> {
 }
 
 /// What is known about the clients that move.
-struct Moving<'a> {
+pub(super) struct Moving<'a> {
     owner: &'a Owner,
     tracks: &'a [Track<'a>],
     older: Older<'a>,
@@ -261,7 +262,18 @@ struct Moving<'a> {
     moved: OnceCell<BTreeMap<Mac, (String, f64)>>,
 }
 
-impl Moving<'_> {
+impl<'a> Moving<'a> {
+    pub(super) fn new(owner: &'a Owner, tracks: &'a [Track<'a>], older: Older<'a>) -> Self {
+        Self {
+            owner,
+            tracks,
+            older,
+            seen: OnceCell::new(),
+            expected: OnceCell::new(),
+            moved: OnceCell::new(),
+        }
+    }
+
     fn seen(&self) -> &Seen {
         self.seen.get_or_init(|| {
             let mut seen = (self.older)();
@@ -288,7 +300,7 @@ fn ping_pong(
     logs: &[ParsedLog],
     now: u64,
     limit: f64,
-    moving: &Moving,
+    about: (&Moving, &Signals),
 ) {
     let aps: Vec<&Node> = nodes
         .iter()
@@ -311,7 +323,7 @@ fn ping_pong(
                 nodes,
                 logs,
                 limit,
-                moving,
+                about,
                 &mut named,
             );
         }
@@ -333,7 +345,7 @@ fn ping_pong_of<'a>(
     nodes: &[Node],
     logs: &'a [ParsedLog],
     limit: f64,
-    moving: &Moving,
+    (moving, signals): (&Moving, &Signals),
     named: &mut BTreeSet<&'a str>,
 ) {
     let (mut most, mut found) = (0, false);
@@ -405,23 +417,30 @@ fn ping_pong_of<'a>(
             let node = nodes.iter().find(|n| n.name() == log.name);
             node.is_some_and(|n| governance::no_steering(n.device))
         };
-        if quiet(a) && quiet(b) {
+        let no_kick = quiet(a) && quiet(b);
+        if no_kick {
             evidence.push(
                 "no steering daemon moves clients on these devices in the newest snapshot, so a \
                  kick is not likely"
                     .to_string(),
             );
-            evidence.push(
-                "the signal at a roam is not known, so a weak edge and too much overlap look the \
-                 same"
-                    .to_string(),
-            );
+        }
+        let roams: Vec<Roam> = between().cloned().collect();
+        if let Some(lines) = signals.edge(mac, &roams) {
+            evidence.extend(lines);
+            if !no_kick {
+                evidence.push("a kick by a steering daemon is not excluded".to_string());
+            }
         } else {
-            evidence.push(
-                "the signal at a roam is not known, so a weak edge, too much overlap and a kick \
-                 by a steering daemon look the same"
-                    .to_string(),
-            );
+            let (comma, kick) = if no_kick {
+                (" and", "")
+            } else {
+                (",", " and a kick by a steering daemon")
+            };
+            evidence.push(format!(
+                "the signal at a roam is not known, so a weak edge{comma} too much overlap{kick} look \
+                 the same"
+            ));
         }
         // The roams themselves are proven. A gap can hide a stay on a third device between them.
         let gap = logs.iter().any(|log| !log.covers(first, last));
@@ -1000,11 +1019,10 @@ fn wan_health(
 pub(super) fn run(
     report: &mut Report,
     snapshots: &[Snapshot],
-    tracks: &[Track],
     logs: &[ParsedLog],
     ping_pong_limit: f64,
-    owner: &Owner,
-    older: Older,
+    moving: &Moving,
+    signals: &Signals,
 ) {
     let newest = snapshots.last();
     let now = newest.map_or(0, |s| s.taken_ms);
@@ -1029,15 +1047,8 @@ pub(super) fn run(
     for node in &nodes {
         dfs_radar(report, node, logs, now);
     }
-    let moving = Moving {
-        owner,
-        tracks,
-        older,
-        seen: OnceCell::new(),
-        expected: OnceCell::new(),
-        moved: OnceCell::new(),
-    };
-    ping_pong(report, &nodes, logs, now, ping_pong_limit, &moving);
+    let about = (moving, signals);
+    ping_pong(report, &nodes, logs, now, ping_pong_limit, about);
     let mut routers = devices.iter().filter(|d| d.role == "router").peekable();
     if routers.peek().is_none() {
         report.unknown(
@@ -1046,7 +1057,7 @@ pub(super) fn run(
         );
     }
     for device in routers {
-        if let Some(track) = tracks.iter().find(|t| t.name == device.name) {
+        if let Some(track) = moving.tracks.iter().find(|t| t.name == device.name) {
             wan_health(report, device, track, logs, now);
         }
     }

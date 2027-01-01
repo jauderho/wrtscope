@@ -2,8 +2,11 @@
 //!
 //! The client view (how the client hears each AP) and the AP view (how each AP hears the
 //! client) are different numbers, so one judgment uses one view only.
+//!
+//! Rule 25 uses the same levels to tell a weak edge from too much overlap.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use super::events::coverage;
 use super::{Node, Report, Severity, ap_count, window};
@@ -24,6 +27,8 @@ const STICKY_DBM: f64 = -78.0;
 const DROP_DB: f64 = 5.0;
 const MIN_DROPS: usize = 3;
 const DROP_PERCENT: usize = 60;
+/// At this level or lower, many clients look for another AP. Assumed: Apple names it for its devices.
+const WEAK_DBM: f64 = -70.0;
 
 /// Time and dBm, oldest first.
 type Levels = Vec<(u64, f64)>;
@@ -123,6 +128,85 @@ fn pairs<'a>(roams: &[Roam], levels: impl Fn(usize, &IfName) -> Option<&'a Level
         .collect()
 }
 
+/// The levels in the logs, read once for all rules and only when one needs them.
+pub(super) struct Signals<'a> {
+    newest: Option<&'a Snapshot>,
+    logs: &'a [ParsedLog],
+    samples: OnceLock<Samples>,
+}
+
+impl<'a> Signals<'a> {
+    pub(super) fn new(newest: Option<&'a Snapshot>, logs: &'a [ParsedLog]) -> Self {
+        Self {
+            newest,
+            logs,
+            samples: OnceLock::new(),
+        }
+    }
+
+    fn samples(&self) -> &Samples {
+        self.samples.get_or_init(|| samples(self.logs))
+    }
+
+    /// The roams with a level on both sides, as the client hears the APs and as they hear it.
+    fn views(&self, mac: &Mac, roams: &[Roam]) -> [Vec<Pair>; 2] {
+        let samples = self.samples();
+        let by_client = pairs(roams, |device, ifname| {
+            let bssid = bssid(self.newest?, &self.logs.get(device)?.name, ifname)?;
+            samples.client.get(&(mac.clone(), bssid))
+        });
+        let by_ap = pairs(roams, |device, ifname| {
+            samples.ap.get(&(mac.clone(), device, ifname.clone()))
+        });
+        [by_client, by_ap]
+    }
+
+    /// What the levels say about why a client goes back and forth in `roams`. `None` when too few
+    /// roams have them.
+    pub(super) fn edge(&self, mac: &Mac, roams: &[Roam]) -> Option<Vec<String>> {
+        let (pairs, view) = choose(self.views(mac, roams))?;
+        let count = pairs.len();
+        let weak = |p: &&Pair| p.before.max(p.after) <= WEAK_DBM;
+        let strong = |p: &&Pair| p.before.min(p.after) > WEAK_DBM;
+        let (weak, strong) = (
+            pairs.iter().filter(weak).count(),
+            pairs.iter().filter(strong).count(),
+        );
+        let before = median(pairs.iter().map(|p| p.before))?;
+        let after = median(pairs.iter().map(|p| p.after))?;
+        let meaning = if weak * 2 > count {
+            "most of these roams are between two weak APs, so a hole in the coverage between them is \
+             likely, and less power makes it larger"
+        } else if strong * 2 > count {
+            "most of these roams are between two strong APs, so too much overlap is likely"
+        } else {
+            "the signal does not show one cause: a weak edge and too much overlap are both possible"
+        };
+        Some(vec![
+            format!(
+                "median signal at a roam: {before} dBm from the AP it left, {after} dBm from the AP \
+                 it joined, {view}"
+            ),
+            format!(
+                "both are {WEAK_DBM} dBm or lower in {weak} of {count} roams with a signal, and both \
+                 are higher in {strong}"
+            ),
+            meaning.to_string(),
+        ])
+    }
+}
+
+/// One view with enough roams. The view of the client is better: the client decides.
+fn choose([by_client, by_ap]: [Vec<Pair>; 2]) -> Option<(Vec<Pair>, &'static str)> {
+    if by_client.len() >= MIN_PAIRS {
+        Some((by_client, "as the client hears the APs"))
+    } else if by_ap.len() >= MIN_PAIRS {
+        Some((by_ap, "as the APs hear the client"))
+    } else {
+        None
+    }
+}
+
 fn judge(report: &mut Report, mac: &Mac, total: usize, pairs: &[Pair], view: &str) {
     let Some(before) = median(pairs.iter().map(|p| p.before)) else {
         return;
@@ -170,7 +254,8 @@ fn judge(report: &mut Report, mac: &Mac, total: usize, pairs: &[Pair], view: &st
     );
 }
 
-pub(super) fn run(report: &mut Report, newest: Option<&Snapshot>, logs: &[ParsedLog]) {
+pub(super) fn run(report: &mut Report, signals: &Signals) {
+    let (newest, logs) = (signals.newest, signals.logs);
     let Some(snapshot) = newest.filter(|s| !s.devices.is_empty()) else {
         let reason = match newest {
             Some(_) => "the newest snapshot has no device",
@@ -199,8 +284,7 @@ pub(super) fn run(report: &mut Report, newest: Option<&Snapshot>, logs: &[Parsed
         }
         return;
     }
-    let samples = samples(logs);
-    if !samples.any {
+    if !signals.samples().any {
         report.unknown(
             STICKY,
             "no log shows the signal at a roam: DAWN with 802.11k beacon reports, or usteer \
@@ -213,20 +297,10 @@ pub(super) fn run(report: &mut Report, newest: Option<&Snapshot>, logs: &[Parsed
     for (mac, client) in roams(logs) {
         let list: Vec<Roam> = client.chains.into_iter().flatten().collect();
         total += list.len();
-        let by_client = pairs(&list, |device, ifname| {
-            let bssid = bssid(snapshot, &logs.get(device)?.name, ifname)?;
-            samples.client.get(&(mac.clone(), bssid))
-        });
-        let by_ap = pairs(&list, |device, ifname| {
-            samples.ap.get(&(mac.clone(), device, ifname.clone()))
-        });
-        most_client = most_client.max(by_client.len());
-        most_ap = most_ap.max(by_ap.len());
-        let (chosen, view) = if by_client.len() >= MIN_PAIRS {
-            (by_client, "as the client hears the APs")
-        } else if by_ap.len() >= MIN_PAIRS {
-            (by_ap, "as the APs hear the client")
-        } else {
+        let views = signals.views(&mac, &list);
+        most_client = most_client.max(views[0].len());
+        most_ap = most_ap.max(views[1].len());
+        let Some((chosen, view)) = choose(views) else {
             continue;
         };
         judged = true;

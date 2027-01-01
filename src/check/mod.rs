@@ -571,6 +571,7 @@ fn judge(
         .last()
         .map_or(0, |s| s.taken_ms.saturating_sub(EVENT_WINDOW_MS));
     let logs = events::recent(logs, since);
+    let signals = roam_signal::Signals::new(recent.last(), &logs);
     // They do not depend on each other. The report has their order.
     let groups: [&(dyn Fn(&mut Report) + Sync); 5] = [
         &|report| snapshot_rules(report, recent, &tracks, &logs, limits),
@@ -581,9 +582,10 @@ fn judge(
         },
         &|report| {
             let limit = limits.roam_ping_pong_count;
-            events::run(report, recent, &tracks, &logs, limit, owner, older);
+            let moving = events::Moving::new(owner, &tracks, older);
+            events::run(report, recent, &logs, limit, &moving, &signals);
         },
-        &|report| roam_signal::run(report, recent.last(), &logs),
+        &|report| roam_signal::run(report, &signals),
     ];
     for part in parallel::map(&groups, |rules| {
         let mut part = Report::default();
