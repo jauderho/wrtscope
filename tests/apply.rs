@@ -1683,4 +1683,136 @@ mod t {
             assert_eq!(back, setting);
         }
     }
+
+    // --- All faults together ---
+
+    const FAULTS: [Fault; 32] = [
+        Fault::Silent,
+        Fault::WrongChannel,
+        Fault::OneMissing,
+        Fault::RadarCheck,
+        Fault::Cut(20),
+        Fault::Cut(60),
+        Fault::Cut(70),
+        Fault::Cut(80),
+        Fault::Cut(85),
+        Fault::Cut(90),
+        Fault::Cut(95),
+        Fault::Cut(4000),
+        Fault::ApplyLost,
+        Fault::ApplyDropped,
+        Fault::ApplyRefused,
+        Fault::SetRefused,
+        Fault::ConfirmLost,
+        Fault::ConfirmDropped,
+        Fault::RollbackDropped,
+        Fault::Restart,
+        Fault::OtherApply,
+        Fault::Edited,
+        Fault::Expired,
+        Fault::Width(20),
+        Fault::OddClass,
+        Fault::NoClass,
+        Fault::Power(23),
+        Fault::Power(16),
+        Fault::NoPower,
+        Fault::OldLimit,
+        Fault::SameRates,
+        Fault::TextLimit,
+    ];
+
+    /// The values in the file, and the edit of someone else.
+    fn filed(device: &Device) -> (Staged, String) {
+        let values = (
+            device.file.borrow().clone(),
+            device.htmode.borrow().clone(),
+            device.txpower.borrow().clone(),
+            device.refuse.borrow().clone(),
+            device.rates.borrow().clone(),
+        );
+        (values, device.country.borrow().clone())
+    }
+
+    /// What the answer of wrtscope gets wrong, for a change of `kind` on a device with `faults`.
+    fn wrong_end(kind: usize, faults: &[Fault]) -> Option<String> {
+        let device = match kind {
+            1 => Device::wide(faults),
+            4 => Device::rated("1", faults),
+            _ => Device::new(faults),
+        };
+        let old = filed(&device);
+        let (order, spoils): (Order, &[Fault]) = match kind {
+            0 => (order(&device), &[]),
+            1 => (
+                narrower(&device),
+                &[Fault::Width(20), Fault::OddClass, Fault::NoClass],
+            ),
+            2 => (
+                less(&device),
+                &[Fault::Power(23), Fault::Power(16), Fault::NoPower],
+            ),
+            3 => (weak(&device), &[Fault::OldLimit]),
+            _ => {
+                let order = Order {
+                    from: OldRates::On.into(),
+                    to: OldRates::Off.into(),
+                    ..order(&device)
+                };
+                (order, &[Fault::SameRates])
+            }
+        };
+        let mut new = old.clone();
+        match kind {
+            0 => new.0.0 = "149".to_string(),
+            1 => new.0.1 = "HE40".to_string(),
+            2 => new.0.2 = "20".to_string(),
+            3 => new.0.3 = "-82".to_string(),
+            _ => new.0.4 = "0".to_string(),
+        }
+        let end = go(&device, &order);
+        let at_the_end = filed(&device);
+        device.now.set(device.now.get() + 5000);
+        device.tick();
+        let later = filed(&device);
+
+        let bad_radio = [
+            Fault::Silent,
+            Fault::WrongChannel,
+            Fault::OneMissing,
+            Fault::RadarCheck,
+        ];
+        let bad = |f: &Fault| bad_radio.contains(f) || spoils.contains(f);
+        // Only these take the knowledge or the rollback away.
+        let blind = |f: &Fault| {
+            matches!(
+                f,
+                Fault::Cut(4000)
+                    | Fault::Restart
+                    | Fault::OtherApply
+                    | Fault::ConfirmLost
+                    | Fault::Expired
+            )
+        };
+        let right = match &end {
+            End::Kept => at_the_end == new && later == new && !faults.iter().any(bad),
+            End::RolledBack(_) => at_the_end == old && later == old,
+            End::NotStarted(_) => later == old && device.applied_at.get().is_none(),
+            End::Open(_) => faults.iter().any(blind),
+        };
+        (!right).then(|| format!("{end:?}, then {at_the_end:?}, then {later:?}"))
+    }
+
+    /// Each fault and each pair of faults, for each kind of change.
+    #[test]
+    fn the_answer_is_right_for_all_faults_together() {
+        for kind in 0..5 {
+            for (n, first) in FAULTS.iter().enumerate() {
+                for second in &FAULTS[n..] {
+                    let faults = [*first, *second];
+                    let wrong = wrong_end(kind, &faults);
+                    assert_eq!(wrong, None, "change {kind}, {faults:?}");
+                }
+            }
+        }
+    }
 }
