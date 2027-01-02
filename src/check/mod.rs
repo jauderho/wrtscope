@@ -489,8 +489,8 @@ fn snapshot_rules(
 }
 
 /// What the snapshots between `EVENT_WINDOW_MS` and `WINDOW` show about the clients. Most reports do
-/// not need it, so it is read only on demand.
-pub type Older<'a> = &'a (dyn Fn() -> Seen + Sync);
+/// not need it, so it is read only on demand, and only for some clients.
+pub type Older<'a> = &'a (dyn Fn(&BTreeSet<Mac>) -> Seen + Sync);
 
 /// Runs all rules with the default limits.
 #[must_use]
@@ -514,7 +514,7 @@ pub fn run_with(
     limits: &Thresholds,
     owner: &Owner,
 ) -> Report {
-    run_after(&Seen::default, snapshots, runs, logs, limits, owner)
+    run_after(&Seen::only, snapshots, runs, logs, limits, owner)
 }
 
 /// As `run_with`, when there are older snapshots.

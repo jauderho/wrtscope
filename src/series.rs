@@ -180,7 +180,7 @@ impl Window {
     }
 }
 
-fn shot(device: &DeviceSnapshot, taken_ms: u64) -> Option<Shot<'_>> {
+pub(crate) fn shot(device: &DeviceSnapshot, taken_ms: u64) -> Option<Shot<'_>> {
     if device.connect_error.is_some() {
         return None;
     }

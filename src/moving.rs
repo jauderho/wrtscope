@@ -9,14 +9,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::metrics::Stat;
-use crate::series::{Shot, Track, client_points, signatures};
+use serde_json::{Map, Value};
+
+use crate::metrics::{Metric, Stat};
+use crate::record::Snapshot;
+use crate::series::{Shot, Track, client_points, shot, signatures};
+use crate::store::Wanted;
 use crate::types::Mac;
 
 /// The signal of a client that stays in its place changes by less than this between p10 and p90.
 /// Assumed: 1 to 4 dB for such clients, and 12 to 43 dB for those that moved.
 const MOVES_DB: f64 = 15.0;
 const SIGNAL_READS: usize = 12;
+const HOSTAPD: &str = "hostapd.get_clients:";
+const ASSOC: &str = "iwinfo.assoclist:";
 /// The vendor element that Apple devices send.
 const APPLE: &str = "221(0017f2,";
 
@@ -78,11 +84,80 @@ fn kind(mac: &Mac, signature: &str) -> Option<Kind> {
 pub struct Seen {
     signals: BTreeMap<(Mac, String), Vec<f64>>,
     kinds: BTreeMap<Mac, Kind>,
+    /// `None` is all clients.
+    only: Option<BTreeSet<Mac>>,
+}
+
+/// What `Seen` needs of a snapshot for some clients. On a large site this is a small part of it.
+pub struct Part<'a>(pub &'a BTreeSet<Mac>);
+
+impl Wanted for Part<'_> {
+    type Context = ();
+
+    fn context(&self, _: &Map<String, Value>) {}
+
+    fn reply(&self, source: &str) -> bool {
+        Metric::DeviceShortVisits.uses(source)
+    }
+
+    fn has_fields(&self, source: &str) -> bool {
+        source.starts_with(HOSTAPD) || source.starts_with(ASSOC)
+    }
+
+    fn field(&self, source: &str, path: &[String], _: Option<&()>) -> bool {
+        let Some(name) = path.last() else {
+            return true;
+        };
+        match path.len() {
+            2 if source.starts_with(HOSTAPD) => Mac::parse(name).is_ok_and(|m| self.0.contains(&m)),
+            3 if source.starts_with(HOSTAPD) => name == "signature",
+            2 if source.starts_with(ASSOC) => ["mac", "signal", "signal_avg"].contains(&&**name),
+            _ => true,
+        }
+    }
 }
 
 impl Seen {
+    #[must_use]
+    pub fn only(clients: &BTreeSet<Mac>) -> Self {
+        Self {
+            only: Some(clients.clone()),
+            ..Self::default()
+        }
+    }
+
+    fn wants(&self, mac: &Mac) -> bool {
+        self.only.as_ref().is_none_or(|only| only.contains(mac))
+    }
+
+    pub fn add_snapshot(&mut self, snapshot: &Snapshot) {
+        for device in &snapshot.devices {
+            if let Some(shot) = shot(device, snapshot.taken_ms) {
+                self.add(&device.name, &shot);
+            }
+        }
+    }
+
+    /// Adds what `other` has.
+    pub fn join(&mut self, other: Self) {
+        for (key, list) in other.signals {
+            self.signals.entry(key).or_default().extend(list);
+        }
+        for (mac, kind) in other.kinds {
+            self.learn(mac, kind);
+        }
+    }
+
+    fn learn(&mut self, mac: Mac, kind: Kind) {
+        let known = self.kinds.entry(mac).or_insert(kind);
+        *known = kind.max(*known);
+    }
+
     pub fn add(&mut self, device: &str, shot: &Shot) {
         for point in client_points(shot) {
+            if !self.wants(&point.mac) {
+                continue;
+            }
             let signal = point.signal_dbm.and_then(|s| i32::try_from(s).ok());
             if let Some(signal) = signal {
                 let radio = format!("{device} {}", point.radio);
@@ -91,9 +166,8 @@ impl Seen {
             }
         }
         for (mac, signature) in signatures(shot.device) {
-            if let Some(kind) = kind(&mac, signature) {
-                let known = self.kinds.entry(mac).or_insert(kind);
-                *known = kind.max(*known);
+            if let Some(kind) = kind(&mac, signature).filter(|_| self.wants(&mac)) {
+                self.learn(mac, kind);
             }
         }
     }

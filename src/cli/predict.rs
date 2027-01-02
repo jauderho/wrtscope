@@ -56,7 +56,7 @@ fn stat_of(name: &str) -> Result<Stat, String> {
 }
 
 /// Adds the reads from `from_ms` on. An old habit of a client says little about now.
-pub(super) fn add(seen: &mut Seen, parts: &[Part], from_ms: u64) {
+fn add(seen: &mut Seen, parts: &[Part], from_ms: u64) {
     for part in parts {
         for shot in part.shots.iter().filter(|s| s.at_ms >= from_ms) {
             seen.add(part.name, shot);

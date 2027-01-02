@@ -31,8 +31,7 @@ use wrtscope::check::{self, Finding, Indeterminate, Report, Severity};
 use wrtscope::events::{self as log_events, DeviceLog, ParsedLog};
 use wrtscope::inventory::{Inventory, xdg_dir};
 use wrtscope::ledger::Entry;
-use wrtscope::metrics::Metric;
-use wrtscope::moving::Seen;
+use wrtscope::moving::{Part, Seen};
 use wrtscope::parallel;
 use wrtscope::record::Snapshot;
 use wrtscope::series::Rules;
@@ -533,28 +532,34 @@ struct Assessment {
     reached: BTreeSet<String>,
 }
 
-/// What the snapshots of `list` before `judged` show about the clients, as far back as the logs, and
+/// What the snapshots of `list` before `judged` show about `clients`, as far back as the logs, and
 /// what could not be read.
 fn seen_before(
     ctx: &Ctx,
     store: Option<&Store>,
     list: &[SnapshotRef],
     judged: &[Snapshot],
+    clients: &BTreeSet<Mac>,
 ) -> (Seen, Vec<String>) {
-    let (mut seen, mut notes) = (Seen::default(), Vec::new());
+    let (mut seen, mut notes) = (Seen::only(clients), Vec::new());
     let (Some(store), Some(newest)) = (store, judged.last()) else {
         return (seen, notes);
     };
     let from = newest.taken_ms.saturating_sub(check::EVENT_WINDOW_MS);
     let list = &list[..list.len().saturating_sub(check::WINDOW)];
     let list = &list[list.partition_point(|r| r.taken_ms < from)..];
-    if !list.is_empty() {
-        let used = |source: &str| Metric::DeviceShortVisits.uses(source);
-        let read = series::walk(ctx, store, list, &mut notes, used, |parts| {
-            predict::add(&mut seen, parts, from);
-        });
-        if let Err(error) = read {
-            notes.push(format!("older snapshots: {error:#}"));
+    for reference in list {
+        ctx.step(&format!("loading {}", reference.path.display()));
+    }
+    let read = store.read_all(list, |reference| {
+        let mut one = Seen::only(clients);
+        one.add_snapshot(&store.load_part(reference, &Part(clients))?);
+        Ok::<_, StoreError>(one)
+    });
+    for one in read {
+        match one {
+            Ok(one) => seen.join(one),
+            Err(error) => notes.push(error.to_string()),
         }
     }
     (seen, notes)
@@ -599,9 +604,13 @@ fn assess(
         }
     }
     let older = OnceLock::new();
-    let read_older = || older.get_or_init(|| seen_before(ctx, store, list, &snapshots));
+    let read_older = |clients: &BTreeSet<Mac>| {
+        let read: &(Seen, _) =
+            older.get_or_init(|| seen_before(ctx, store, list, &snapshots, clients));
+        read.0.clone()
+    };
     let mut report = check::run_after(
-        &|| read_older().0.clone(),
+        &read_older,
         &snapshots,
         &runs,
         &device_logs,

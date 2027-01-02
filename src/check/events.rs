@@ -256,6 +256,8 @@ pub(super) struct Moving<'a> {
     owner: &'a Owner,
     tracks: &'a [Track<'a>],
     older: Older<'a>,
+    /// The clients that go back and forth, without those that the owner listed.
+    often: OnceCell<BTreeSet<Mac>>,
     /// Only a client that goes back and forth needs it.
     seen: OnceCell<Seen>,
     expected: OnceCell<BTreeMap<Mac, Why>>,
@@ -268,6 +270,7 @@ impl<'a> Moving<'a> {
             owner,
             tracks,
             older,
+            often: OnceCell::new(),
             seen: OnceCell::new(),
             expected: OnceCell::new(),
             moved: OnceCell::new(),
@@ -276,7 +279,11 @@ impl<'a> Moving<'a> {
 
     fn seen(&self) -> &Seen {
         self.seen.get_or_init(|| {
-            let mut seen = (self.older)();
+            let often = self.often.get_or_init(BTreeSet::new);
+            if often.is_empty() {
+                return Seen::only(often);
+            }
+            let mut seen = (self.older)(often);
             seen.add_tracks(self.tracks);
             seen
         })
@@ -316,7 +323,19 @@ fn ping_pong(
     }
     let mut named: BTreeSet<&str> = BTreeSet::new();
     if logs.len() >= 2 {
-        for (mac, client) in roams(logs) {
+        let all = roams(logs);
+        about.0.often.get_or_init(|| {
+            let often = all.iter().filter(|(mac, client)| {
+                let owner = about.0.owner;
+                !owner.moving.contains(*mac)
+                    && !owner.settled.contains(*mac)
+                    && reversals(client)
+                        .values()
+                        .any(|list| peak(list).is_some_and(|(count, ..)| number(count) >= limit))
+            });
+            often.map(|(mac, _)| mac.clone()).collect()
+        });
+        for (mac, client) in all {
             ping_pong_of(
                 report,
                 (&mac, &client),

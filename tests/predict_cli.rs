@@ -1116,11 +1116,13 @@ mod t {
             htmode: "HT20",
             busy_ms: 0,
         };
-        let add = |at: u64, signature: Option<&str>| {
+        let add = |at: u64, signature: Option<&str>, signal: i64| {
             let mut one = snapshot(at, at - HOUR, &state);
             let replies = &mut one.devices[0].responses;
-            replies["iwinfo.assoclist:w0"] = json!({"results": [{"mac": PHONE, "signal": -60}]});
-            let body = json!({"clients": {PHONE: {"signature": signature}}});
+            replies["iwinfo.assoclist:w0"] = json!({"results": [
+                {"mac": "02:00:00:00:00:02", "signal": -50},
+                {"mac": PHONE.to_uppercase(), "signal": -60, "signal_avg": signal}]});
+            let body = json!({"clients": {PHONE: {"signature": signature, "aid": 1}}});
             let source = "hostapd.get_clients:w0".to_string();
             replies.insert(source.clone(), body);
             one.devices[0].records.push(FetchRecord {
@@ -1143,12 +1145,12 @@ mod t {
         };
         let watch = "wifi4|probe:0|assoc:0,221(0017f2,10),htmcs:000000ff";
         for k in 33..=110 {
-            add(base - k * QUARTER, None);
+            add(base - k * QUARTER, None, -60);
         }
         // Older than the logs that count.
-        add(base - 7 * DAY - HOUR, Some(watch));
+        add(base - 7 * DAY - HOUR, Some(watch), -60);
         assert_eq!(moving(), None);
-        add(base - 6 * DAY, Some(watch));
+        add(base - 6 * DAY, Some(watch), -60);
         assert!(moving().expect("a watch").contains("Apple Watch"));
         let out = home.ok(&["metrics", "--metric", "device.short_visits"]);
         assert!(out.contains("Apple Watch"), "{out}");
@@ -1163,6 +1165,18 @@ mod t {
         assert_eq!(moving(), None);
         let out = home.run(&["check"]).out;
         assert!(out.contains("damaged"), "{out}");
+
+        // A phone of Apple, whose signal in these older snapshots shows that it moves.
+        let phone = "wifi4|probe:0|assoc:0,221(0017f2,10),htmcs:0000ffff,vhtcap:0f817076";
+        for k in 0..60 {
+            let signal = if k % 2 == 0 { -45 } else { -75 };
+            add(base - 5 * DAY + k * QUARTER, Some(phone), signal);
+        }
+        let why = moving().expect("it moves");
+        assert!(
+            why.contains("Apple device") && why.contains("30 dB"),
+            "{why}"
+        );
     }
 
     #[test]

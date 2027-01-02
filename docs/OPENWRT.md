@@ -1106,7 +1106,9 @@ was measured.
 Measured on made-up sites with 12 APs, 1800 clients and 100 snapshots: `check` prints 1402 lines and
 not 49 240. In the worst case, where the text of one snapshot is 112 MB and the limit is 128 MB,
 `check` needs 13 s and 2.4 GB on a computer with 8 cores, `series` 9 s and 1.3 GB, and `history`
-8 s and 0.5 GB. A small site needs 0.1 s and 0.1 GB. Limits:
+8 s and 0.5 GB. A small site needs 0.1 s and 0.1 GB. When clients go back and forth, `check` also reads
+the older snapshots of 7 days, but only the signal and the signature of these clients. With 3.5 MB of
+text for each snapshot this adds 1.1 s to 1.0 s, and no memory. Limits:
 
 - `check` and `propose` keep up to 100 snapshots in memory, so their memory grows with the clients
   of the site. The other commands read the snapshots in parts.
