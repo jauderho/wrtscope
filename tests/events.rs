@@ -28,6 +28,13 @@ mod t {
             .collect()
     }
 
+    /// As `rows`, after the newest entry of a read at `before_ms`, which is still in the buffer.
+    fn more(ids: std::ops::Range<u64>, before_ms: u64, read_ms: u64) -> Vec<Value> {
+        let mut all = rows(ids.start - 1..ids.start, before_ms);
+        all.extend(rows(ids, read_ms));
+        all
+    }
+
     fn read(rows: Vec<Value>, read_ms: u64) -> LogRead {
         LogRead::new(
             &json!({ "log": rows }),
@@ -59,8 +66,8 @@ mod t {
         assert_eq!(first.gap, None);
         assert_eq!(first.covers_from_ms, T0 - 10_000);
         assert_eq!(first.buffer_ms, Some(10_000));
-        // Overlap, exactly the next entry, and nothing new.
-        for (range, new) in [(15..25, 5), (20..25, 5), (15..20, 0)] {
+        // Entries are new, and nothing is new.
+        for (range, new) in [(15..25, 5), (19..25, 5), (15..20, 0)] {
             let at = T0 + 2 * MIN;
             let mut all = rows(range, at);
             for row in &mut all {
@@ -97,6 +104,29 @@ mod t {
         assert_eq!(touching.proven(), [(T0 - 10_000, T0), (T0, at)]);
     }
 
+    /// The ids can have started again and be exactly at the next one.
+    #[test]
+    fn the_next_id_without_the_last_entry_proves_nothing() {
+        let first = next(None, read(rows(10..20, T0), T0));
+        let at = T0 + 10 * MIN;
+        let second = next(Some(&first), read(rows(20..25, at), at));
+        assert_eq!(second.gap, Some(Gap::Lost { entries: 0 }));
+        assert_eq!(second.covers_from_ms, at - 5000);
+        assert_eq!(ids(&second), [20, 21, 22, 23, 24]);
+    }
+
+    /// The first entry of the log service is long after the start of the device.
+    #[test]
+    fn a_late_first_entry_does_not_cover_the_start_of_the_device() {
+        let first = next(None, read(rows(10..20, T0), T0));
+        let (boot, at) = (T0 + 5 * MIN, T0 + 10 * MIN);
+        for (wait, covers) in [(MIN, boot), (MIN + 1, boot + MIN + 1)] {
+            let body = json!({ "log": [row(0, boot + wait, "x: y")] });
+            let read = LogRead::new(&body, at, Some(boot), Some(0)).unwrap();
+            assert_eq!(next(Some(&first), read).covers_from_ms, covers);
+        }
+    }
+
     #[test]
     fn a_hole_or_a_bad_row_inside_a_read_is_a_gap() {
         let mut all = rows(10..20, T0);
@@ -115,15 +145,15 @@ mod t {
         let at = T0 + 2 * MIN;
         for stale in [&[976_695_354][..], &[809_115_714, 976_695_354], &[25]] {
             let mut all: Vec<Value> = stale.iter().map(|id| row(*id, at, "x: stale")).collect();
-            all.extend(rows(20..25, at));
+            all.extend(more(20..25, T0, at));
             let second = next(Some(&first), read(all.clone(), at));
             assert_eq!(second.gap, None, "{stale:?}");
             assert_eq!(second.covers_from_ms, T0);
             assert_eq!(ids(&second), [20, 21, 22, 23, 24]);
             assert_eq!(second.unreadable, stale.len() as u64);
-            assert_eq!(second.buffer_ms, Some(5000));
+            assert_eq!(second.buffer_ms, Some(2 * MIN + 1000));
             // Entries that are really lost are still counted.
-            all.remove(stale.len());
+            all.remove(stale.len() + 1);
             let second = next(Some(&first), read(all, at));
             assert_eq!(second.gap, Some(Gap::Lost { entries: 1 }));
         }
@@ -544,7 +574,7 @@ mod t {
                 assert_eq!(origin(Some(&log), from, to), Origin::CoverageUnproven);
             }
         }
-        let second = next(Some(&first), read(rows(20..30, at), at));
+        let second = next(Some(&first), read(more(20..30, T0, at), at));
         let log = log("ap", vec![first, second]);
         assert_eq!(
             origin(Some(&log), T0 - 4000, at - 2000),
@@ -559,8 +589,12 @@ mod t {
         let mac = Mac::parse("02:00:00:00:00:aa").unwrap();
         assert_eq!(store.events(&mac, 0).unwrap(), (vec![], 0));
         let add = |range: std::ops::Range<u64>, at: u64| {
+            let rows = |b: Option<&Batch>| match b {
+                Some(b) => more(range, b.read_ms, at),
+                None => rows(range, at),
+            };
             store
-                .append_events(&mac, |b| advance(b, "ap", "c", read(rows(range, at), at)))
+                .append_events(&mac, |b| advance(b, "ap", "c", read(rows(b), at)))
                 .unwrap()
         };
         assert!(add(10..20, T0 - MIN).unwrap().gap.is_none());
@@ -611,8 +645,12 @@ mod t {
             names
         };
         let add = |range: std::ops::Range<u64>, at: u64| {
+            let rows = |b: Option<&Batch>| match b {
+                Some(b) => more(range, b.read_ms, at),
+                None => rows(range, at),
+            };
             store
-                .append_events(&mac, |b| advance(b, "ap", "c", read(rows(range, at), at)))
+                .append_events(&mac, |b| advance(b, "ap", "c", read(rows(b), at)))
                 .unwrap()
         };
         add(10..20, T0 - 2 * MIN);

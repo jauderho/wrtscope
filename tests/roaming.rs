@@ -27,6 +27,7 @@ mod t {
         );
         let mut id = 0;
         let mut batches = Vec::new();
+        let mut newest: Option<Value> = None;
         let middle = gap_at.map_or(T0 + 3 * HOUR - 1, |at| T0 + at);
         for (from, to, lost) in [
             (0, middle, 0),
@@ -37,6 +38,9 @@ mod t {
             if lost > 0 {
                 id += 1;
                 rows.push(json!({"id": id, "time": from, "priority": 30, "msg": "cron: a"}));
+            } else {
+                // The newest entry of the read before is still in the buffer.
+                rows.extend(newest.take());
             }
             for (at, msg) in entries.iter().filter(|(at, _)| (from..to).contains(at)) {
                 id += 1;
@@ -44,6 +48,7 @@ mod t {
             }
             id += 1;
             rows.push(json!({"id": id, "time": to - 1, "priority": 30, "msg": "cron: end"}));
+            newest = rows.last().cloned();
             let read = LogRead::new(&json!({ "log": rows }), to, None, Some(0)).unwrap();
             batches.push(advance(batches.last(), name, "c", read).unwrap());
         }

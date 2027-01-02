@@ -17,6 +17,9 @@ pub const EVENT_SCHEMA: u32 = 1;
 const CLOCK_SLACK_MS: u64 = 120_000;
 /// The uptime is in whole seconds.
 const BOOT_SLACK_MS: u64 = 1000;
+/// The log service starts with the device. When its first entry is later than this, the service
+/// itself can have started again (Assumed).
+const FIRST_ENTRY_MS: u64 = 60_000;
 /// The skew comes from a clock in whole seconds, so two devices can be compared only so well.
 pub const ORDER_MS: u64 = 2000;
 /// One write can give more than one line. Lines of the same file this close are one write.
@@ -50,10 +53,21 @@ pub struct Cursor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "gap", rename_all = "snake_case")]
 pub enum Gap {
-    /// The buffer was full, and entries were dropped before they were read.
+    /// The buffer was full, and entries were dropped before they were read. With 0 entries, the
+    /// last known entry is gone, and nothing shows that the next one follows it.
     Lost { entries: u64 },
     /// The device or its log service started again, so its buffer was cleared.
     Restarted,
+}
+
+impl std::fmt::Display for Gap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lost { entries: 0 } => f.write_str("entries can be lost"),
+            Self::Lost { entries } => write!(f, "{entries} entries were lost"),
+            Self::Restarted => f.write_str("the log started again"),
+        }
+    }
 }
 
 /// What one read added. One line in the event file of the device.
@@ -201,10 +215,12 @@ pub fn advance(
         entries.retain(|e| e.id > cursor.id);
     }
 
-    // The entry after the last hole starts the proven time.
+    // The entry after the last hole starts the proven time. When the last known entry is not in
+    // the buffer any more, the next id proves nothing: the ids can have started again.
     let mut previous = known.map(|c| c.id);
     let mut lost = 0u64;
-    let mut hole: Option<usize> = None;
+    let unseen = known.is_some_and(|c| oldest.as_ref().is_some_and(|e| e.id > c.id));
+    let mut hole: Option<usize> = unseen.then_some(0);
     for (index, entry) in entries.iter().enumerate() {
         if let Some(id) = previous
             && entry.id != id.saturating_add(1)
@@ -219,11 +235,16 @@ pub fn advance(
     let covers_from_ms = match (hole, before) {
         (Some(index), _) => start_of(index),
         (None, Some(b)) if !restarted => b.read_ms,
-        // Nothing was dropped since the start of the device.
-        (None, _) if oldest.as_ref().is_some_and(|e| e.id == 0) => {
-            rebooted.unwrap_or_else(|| start_of(0))
-        }
-        (None, _) => start_of(0),
+        // Nothing was dropped since the start of the device. An entry without a time is from
+        // before the time sync.
+        (None, _) => rebooted
+            .filter(|boot| {
+                oldest.as_ref().is_some_and(|e| {
+                    let late = |at: u64| at > boot.saturating_add(FIRST_ENTRY_MS);
+                    e.id == 0 && !e.at_ms.is_some_and(late)
+                })
+            })
+            .unwrap_or_else(|| start_of(0)),
     };
     let gap = if restarted {
         Some(Gap::Restarted)
@@ -718,34 +739,40 @@ pub fn roams(logs: &[ParsedLog]) -> BTreeMap<Mac, Roams> {
                 chains: vec![Vec::new()],
                 unordered: client.unplaced,
             };
-            let mut last: Option<(u64, usize, IfName)> = None;
-            for (at, device, ifname) in client.connects {
-                let Some((since, previous, left)) = last.replace((at, device, ifname.clone()))
-                else {
+            for (n, pair) in client.connects.windows(2).enumerate() {
+                let [(since, previous, left), (at, device, ifname)] = pair else {
                     continue;
                 };
+                let (since, previous, at, device) = (*since, *previous, *at, *device);
                 if device == previous {
                     continue;
                 }
                 let close = at - since < ORDER_MS;
+                out.unordered += usize::from(close);
+                // One just before `since` can be the later one. Then the client was there.
+                let before = client.connects.iter().take(n).rev();
+                let doubt = before
+                    .take_while(|(t, ..)| since - t < ORDER_MS)
+                    .any(|(_, other, _)| *other != previous);
+                // One just after `at` can be the earlier one. Then the client went there first.
+                let after = client.connects.iter().skip(n + 2);
+                let detour = after
+                    .take_while(|(t, ..)| t - at < ORDER_MS)
+                    .any(|(_, other, _)| *other != previous && *other != device);
                 // The first time that it left the device before.
                 let next = client.leaves.partition_point(|l| *l <= (previous, since));
                 let away = client.leaves.get(next).is_some_and(|(from, left)| {
                     *from == previous && left.saturating_add(AWAY_MS) < at
                 });
-                if close {
-                    out.unordered += 1;
-                    // Which device has the client now is not known.
-                    last = None;
-                }
-                if close || away || !covered(previous, since, at) || !covered(device, since, at) {
+                let known = !close && !doubt && !detour && !away;
+                if !known || !covered(previous, since, at) || !covered(device, since, at) {
                     out.chains.push(Vec::new());
                 } else if let Some(chain) = out.chains.last_mut() {
                     chain.push(Roam {
                         from: previous,
                         to: device,
-                        from_ifname: left,
-                        to_ifname: ifname,
+                        from_ifname: left.clone(),
+                        to_ifname: ifname.clone(),
                         at_ms: at,
                     });
                 }

@@ -83,11 +83,9 @@ impl What {
                     Some(from) => format!("from {from} to {incomplete_to}"),
                     None => format!("before {incomplete_to}"),
                 };
-                let why = match why {
-                    Some(Gap::Lost { entries }) => format!("{entries} entries were lost"),
-                    Some(Gap::Restarted) => "the log started again".to_string(),
-                    None => "a read is missing".to_string(),
-                };
+                let why = why
+                    .as_ref()
+                    .map_or("a read is missing".to_string(), Gap::to_string);
                 ("gap", format!("the log is not complete {span}: {why}"))
             }
         }

@@ -221,7 +221,10 @@ opened before the window, a script, a package upgrade and a serial console all l
 `log.read` returns `id`, `time` (ms), `priority` and `msg`. The id increases by one per
 entry (Sourced: `ubox/log/syslog.c`). If the oldest entry returned has an id above
 `cursor + 1`, entries were lost, and a `Gap` is written. An id lower than the cursor, or a
-new boot, means the buffer restarted, which is also a `Gap`.
+new boot, means the buffer restarted, which is also a `Gap`. When the entry at the cursor is not
+in the reply any more, the id `cursor + 1` proves nothing, because the ids can have started again.
+After a boot, the log counts as complete from the start only when id 0 comes in the first minute
+(Assumed) or before the time sync.
 
 With a full buffer, a reply can start with one or two stale rows that have any id. This occurred two
 times in a day, and looked like 900 million lost entries (Measured). The ids only go
@@ -856,7 +859,8 @@ Over HTTPS with the read-only login it was tested in a container. Limits:
   Sourced, and no device that has them was sampled. The line for a lost interface was seen in
   a container.
 - The order of events on two devices is known only to two seconds. Two connections closer
-  together than that are not used for roams.
+  together than that are not used for roams, and the roam after them is left out too.
+- A third device with a gap in its log does not stop a roam between two others.
 - A roam is not built across a gap, or when the client was away for more than one minute.
 - A direct ubus login, as wrtscope itself uses, leaves no line in the log (Sourced). The text
   that comes with `⚠ NO LOGIN SEEN` says so.

@@ -172,11 +172,10 @@ impl EventLine {
         if let Some(error) = &self.error {
             return format!("{name}: log not read: {error}");
         }
-        let gap = match &self.gap {
-            None => String::new(),
-            Some(Gap::Restarted) => ", gap: the log started again".to_string(),
-            Some(Gap::Lost { entries }) => format!(", gap: {entries} entries were lost"),
-        };
+        let gap = self
+            .gap
+            .as_ref()
+            .map_or(String::new(), |gap| format!(", gap: {gap}"));
         let buffer = self
             .buffer_minutes
             .map_or("unknown".to_string(), |m| format!("{m} min"));
