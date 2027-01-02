@@ -42,7 +42,7 @@ mod tests {
 
     #[test]
     fn keeps_normal_unicode() {
-        let s = "Caf\u{e9} \u{4e2d}\u{6587} \u{1f600} e\u{301} - \\ {}";
+        let s = "Z\u{fc}rich \u{4e2d}\u{6587} \u{1f600} e\u{301} - \\ {}";
         assert_eq!(sanitize(s), s);
     }
 

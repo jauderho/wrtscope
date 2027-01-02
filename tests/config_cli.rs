@@ -326,7 +326,7 @@ mod t {
         assert!(!run.out.contains("\"1\" -> \"6\""), "{}", run.out);
         home.expect(1, &["history", "--match", "radio0.channel"]);
         home.expect(0, &["history", "--match", "radio0.key"]);
-        let run = home.expect(2, &["history", "--match", "chanel"]);
+        let run = home.expect(2, &["history", "--match", "chnl"]);
         assert!(run.err.contains("spelling"), "{}", run.err);
         home.expect(2, &["history", "--device", "typo"]);
         let value = home.json(1, &["history", "--device", "ap-one"]);

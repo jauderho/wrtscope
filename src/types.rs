@@ -270,7 +270,7 @@ mod tests {
             "-a",
             "a_",
             "a b",
-            "caf\u{e9}",
+            "ap\u{e9}",
             "CON",
             "nul.txt",
             "Com1",
