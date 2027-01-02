@@ -161,8 +161,7 @@ To share test data, use `tools/redact.py` to make a redacted fixture.
 ## Credits
 
 wrtscope is based on [uniscope](https://github.com/igrigorik/uniscope) by Ilya
-Grigorik, which is under the MIT License. The copy of that license is in
-[LICENSES/uniscope-MIT.txt](LICENSES/uniscope-MIT.txt).
+Grigorik, which is under the MIT License.
 
 ## License
 
