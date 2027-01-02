@@ -93,7 +93,8 @@ enum Command {
         /// Show only what is different from the state 24 hours before the newest snapshot
         #[arg(long)]
         new: bool,
-        /// Also print the findings that a quiet rule of the config hides
+        /// Also print the findings that a quiet rule of the config hides, and name the clients that go
+        /// back and forth and are expected to move
         #[arg(long)]
         all: bool,
         /// Print the result as JSON

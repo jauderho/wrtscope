@@ -65,6 +65,10 @@ When `check` says that findings are quiet, tell the person how many, and use `--
 say that all is well. Do not add a quiet rule or change a limit to get a clean report. The person
 decides that.
 
+Clients that move, such as a phone or a watch, are expected to roam, so only returns within 60 s count
+for them. `check --all` names those that go back and forth, with the reason. The person can correct
+this with `moving_clients` and `settled_clients` in the config.
+
 A missing finding is not proof of health. A rule can be quiet because the problem is not in
 its inputs. See `wrtscope explain <RULE>` for what each rule looks at.
 
