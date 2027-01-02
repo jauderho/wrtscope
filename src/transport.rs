@@ -178,6 +178,7 @@ pub struct Session {
     /// `None` once the session is destroyed.
     sid: Option<String>,
     write_grants: Vec<String>,
+    acls: Value,
 }
 
 impl fmt::Debug for Session {
@@ -226,6 +227,7 @@ impl Session {
         Ok(Self {
             sid: Some(sid.to_string()),
             write_grants: find_write_grants(data.get("acls")),
+            acls: data.get("acls").cloned().unwrap_or_default(),
             client,
         })
     }
@@ -235,6 +237,13 @@ impl Session {
     #[must_use]
     pub fn write_grants(&self) -> Vec<String> {
         self.write_grants.clone()
+    }
+
+    /// What `collect` reads and this session may not, as `scope object function`. An ACL file from
+    /// an older version, or one that `rpcd` did not load, has gaps. Needs no call.
+    #[must_use]
+    pub fn missing_reads(&self, ping: Option<registry::Target>) -> Vec<String> {
+        find_missing_reads(&self.acls, &registry::acl(false, ping))
     }
 
     /// Destroys the session on the device.
@@ -650,6 +659,57 @@ fn find_write_grants(acls: Option<&Value>) -> Vec<String> {
         }
     }
     writes.into_iter().collect()
+}
+
+/// As `fnmatch` in rpcd, where `*` also matches `/`. Here, `?` and `[` match only themselves.
+fn matches(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let mut last = None;
+    for part in parts {
+        if let Some(middle) = last.replace(part) {
+            let Some(at) = rest.find(middle) else {
+                return false;
+            };
+            rest = &rest[at + middle.len()..];
+        }
+    }
+    last.map_or(rest.is_empty(), |end| rest.ends_with(end))
+}
+
+fn find_missing_reads(acls: &Value, wanted: &Value) -> Vec<String> {
+    let granted = |scope: &str, object: &str, function: &str| {
+        let objects = acls.get(scope).and_then(Value::as_object);
+        objects.into_iter().flatten().any(|(pattern, functions)| {
+            matches(pattern, object)
+                && functions
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|f| f.as_str().is_some_and(|f| matches(f, function)))
+        })
+    };
+    let read = &wanted["wrtscope"]["read"];
+    let mut missing = Vec::new();
+    let mut want = |scope: &str, object: &str, function: &str| {
+        if !granted(scope, object, function) {
+            missing.push(format!("{scope} {object} {function}"));
+        }
+    };
+    for scope in ["ubus", "file"] {
+        for (object, functions) in read[scope].as_object().into_iter().flatten() {
+            for function in functions.as_array().into_iter().flatten() {
+                want(scope, object, function.as_str().unwrap_or_default());
+            }
+        }
+    }
+    for package in read["uci"].as_array().into_iter().flatten() {
+        want("uci", package.as_str().unwrap_or_default(), "read");
+    }
+    missing
 }
 
 /// Accepts exactly one certificate. Name, chain and expiry are not looked at.

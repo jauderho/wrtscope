@@ -23,6 +23,11 @@ const OTHERS_WRITE: u32 = 0o022;
 /// Three polls of two minutes.
 const MIN_BUFFER_MS: u64 = 6 * 60_000;
 
+/// Each snapshot needs this read: it has the clock and the uptime.
+const NEEDED: &str = "ubus system info";
+/// Missing permissions that are named.
+const NAMED: usize = 5;
+
 /// What doctor needs to find the logs.
 struct Logs {
     store: Option<Store>,
@@ -173,14 +178,40 @@ impl Lines<'_> {
             Ok(session) => {
                 let grants = session.write_grants();
                 if grants.is_empty() {
-                    self.add("ok", &format!("{name}: login works and cannot write"))
+                    self.add("ok", &format!("{name}: login works and cannot write"))?;
                 } else {
                     let list = grants.join(", ");
-                    self.add("FAIL", &format!("{name}: the login can write: {list}"))
+                    self.add("FAIL", &format!("{name}: the login can write: {list}"))?;
                 }
+                self.reads(name, &session.missing_reads(device.ping))
             }
         }?;
         self.write_login(inventory, device)
+    }
+
+    /// A login can work and still read nothing.
+    fn reads(&mut self, name: &str, missing: &[String]) -> Result<()> {
+        if missing.is_empty() {
+            return self.add(
+                "ok",
+                &format!("{name}: the login can read all that is needed"),
+            );
+        }
+        let advice = "install the ACL from `wrtscope config acl` again and restart rpcd";
+        if missing.iter().any(|m| m == NEEDED) {
+            let text = format!("{name}: the login cannot read the device: {advice}");
+            return self.add("FAIL", &text);
+        }
+        let list = missing.iter().take(NAMED).cloned().collect::<Vec<_>>();
+        let more = match missing.len() - list.len() {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let list = list.join(", ");
+        self.add(
+            "warn",
+            &format!("{name}: the login cannot read {list}{more}: {advice}"),
+        )
     }
 
     fn write_login(&mut self, inventory: &Inventory, device: &Device) -> Result<()> {

@@ -3,7 +3,7 @@
 Plan for a CLI that records an OpenWrt network, diagnoses it, and then **improves it with
 changes that the evidence supports**. The first two parts are modelled on [uniscope](https://github.com/igrigorik/uniscope) v1.0.0
 (`bf5a9ff`, MIT), which never writes to the network. The third part is new. Later versions are
-compared [below](#later-versions-of-uniscope), up to v1.1.0 (`f54be02`).
+compared [below](#later-versions-of-uniscope), up to `831c757`.
 
 Status: **Phases [1](#phase-1-record) (record), [2](#phase-2-configuration) (configuration),
 [3](#phase-3-measurement) (measurement), [4](#phase-4-events) (events),
@@ -1159,7 +1159,7 @@ text for each snapshot this adds 1.1 s to 1.0 s, and no memory. Limits:
 
 ## Later versions of uniscope
 
-Each change between v1.0.0 and v1.1.0 (`f54be02`), and what it means here:
+Each change after v1.0.0, up to `831c757` (after v1.1.0), and what it means here:
 
 | uniscope change | wrtscope |
 |---|---|
@@ -1176,6 +1176,8 @@ Each change between v1.0.0 and v1.1.0 (`f54be02`), and what it means here:
 | Own fields to remove, `[capture] scrub` | Not taken. The sources are a fixed list, so no unknown config is read |
 | Example configs for OpenTelemetry collectors | Not taken. OpenWrt has exporters, see [the packages](#packages-that-fill-the-gaps) |
 | Release notes from a file | Added: `docs/releases/`. The release workflow stops when the file of the version is missing |
+| `doctor` does not accept a key that can log in and cannot read | Added. `doctor` compares the permissions in the login reply with what `collect` reads, without another call. Tested with the real rpcd of 23.05.5, 24.10.8 and 25.12.7 in containers: the ACL of now, an older one, and none (Measured) |
+| A second way to find the site, for keys that can only view | Not needed. There is no site to ask for, and the read-only login is an rpcd login |
 
 ## Public repository rule
 

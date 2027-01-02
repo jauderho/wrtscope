@@ -461,6 +461,74 @@ fn own_acl_and_session_functions_are_read_only() {
 }
 
 #[test]
+fn missing_reads_are_listed() {
+    let missing = |acls: Value| {
+        let mock = serve(
+            None,
+            Arc::new(move |r| match r["params"][2].as_str() {
+                Some("login") => login_ok(acls.clone()),
+                _ => result(json!([0])),
+            }),
+        );
+        let session = Session::connect(&access(&mock.url, TlsPolicy::Verify)).unwrap();
+        session.missing_reads(Some("192.0.2.1".parse().unwrap()))
+    };
+    // The reply of rpcd has a list of functions for each UCI package.
+    let own = |ping: Option<&str>| {
+        let acl = wrtscope::registry::acl(false, ping.map(|p| p.parse().unwrap()));
+        let read = acl["wrtscope"]["read"].clone();
+        let packages = read["uci"].as_array().unwrap().iter();
+        let uci: serde_json::Map<String, Value> = packages
+            .map(|p| (p.as_str().unwrap().to_string(), json!(["read"])))
+            .collect();
+        json!({"ubus": read["ubus"], "file": read["file"], "uci": uci})
+    };
+    let none = Vec::<String>::new();
+    assert_eq!(missing(own(Some("192.0.2.1"))), none);
+    let all = json!({"*": ["*"]});
+    assert_eq!(missing(json!({"ubus": all, "file": all, "uci": all})), none);
+    // The ping was added to the config later.
+    assert_eq!(
+        missing(own(None)),
+        [
+            "ubus file exec",
+            "file /bin/ping -c 5 -W 2 -q 192.0.2.1 exec"
+        ]
+    );
+    // An older file, and patterns.
+    let mut old = own(Some("192.0.2.1"));
+    old["ubus"].as_object_mut().unwrap().remove("poe");
+    old["ubus"]["system"] = json!(["boar*"]);
+    old["uci"].as_object_mut().unwrap().remove("mwan3");
+    old["uci"]["wireless"] = json!(["write"]);
+    old["file"].as_object_mut().unwrap().remove("/proc/stat");
+    assert_eq!(
+        missing(old.clone()),
+        [
+            "ubus poe info",
+            "ubus system info",
+            "file /proc/stat read",
+            "uci wireless read",
+            "uci mwan3 read"
+        ]
+    );
+    old["file"]["/pr*t"] = json!(["read"]);
+    old["ubus"]["*o*"] = json!(["info"]);
+    old["ubus"]["sys*em"] = json!(["info"]);
+    old["uci"]["*3"] = json!(["read"]);
+    old["uci"]["wire*lesss"] = json!(["read"]);
+    assert_eq!(missing(old), ["uci wireless read"]);
+    // rpcd did not load the file, or the reply has no list.
+    for acls in [
+        json!({"ubus": {"session": ["access", "login"]}}),
+        Value::Null,
+    ] {
+        let list = missing(acls);
+        assert!(list.contains(&"ubus system info".to_string()) && list.len() > 50);
+    }
+}
+
+#[test]
 fn write_grants_are_listed_sorted() {
     let got = grants(json!({
         "ubus": {
@@ -812,5 +880,70 @@ fn a_refused_scan_gives_one_warning_and_a_normal_collect_sends_none() {
     assert!(
         warned.contains("`wrtscope config acl --neighbors`"),
         "{warned}"
+    );
+}
+
+#[test]
+fn doctor_names_what_the_login_cannot_read() {
+    let doctor = |cut: fn(&mut Value)| {
+        let acl = wrtscope::registry::acl(false, None);
+        let read = &acl["wrtscope"]["read"];
+        let mut acls = json!({"ubus": read["ubus"], "file": read["file"], "uci": {"*": ["read"]}});
+        cut(&mut acls);
+        let mock = serve(
+            None,
+            Arc::new(move |r| match r["params"][2].as_str() {
+                Some("login") => login_ok(acls.clone()),
+                _ => result(json!([0])),
+            }),
+        );
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.toml");
+        let text = format!(
+            "site = \"home\"\ndata_dir = \"{}\"\n[[device]]\nname = \"ap\"\nurl = \"{}\"\n\
+             role = \"ap\"\nallow_http = true\n",
+            home.path().join("data").display(),
+            mock.url
+        );
+        std::fs::write(&config, text).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_wrtscope"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("WRTSCOPE_CONFIG", &config)
+            .env("WRTSCOPE_PASSWORD", PASSWORD)
+            .arg("doctor")
+            .output()
+            .unwrap();
+        assert_eq!(mock.seen.count("login"), 1);
+        assert_eq!(mock.seen.requests.lock().unwrap().len(), 2, "no other call");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let good = doctor(|_| ());
+    assert!(
+        good.contains("ok ap: login works and cannot write"),
+        "{good}"
+    );
+    assert!(good.contains("ok ap: the login can read all"), "{good}");
+    let old = doctor(|a| {
+        for object in ["dawn", "poe", "mwan3", "usteer", "iwinfo"] {
+            a["ubus"].as_object_mut().unwrap().remove(object);
+        }
+    });
+    assert!(
+        old.contains(
+            "warn ap: the login cannot read ubus dawn get_hearing_map, ubus dawn get_network"
+        ),
+        "{old}"
+    );
+    assert!(old.contains(" and 6 more: install the ACL"), "{old}");
+    let none = doctor(|a| a["ubus"] = json!({"session": ["access"]}));
+    assert!(
+        none.contains("ok ap: login works and cannot write"),
+        "{none}"
+    );
+    assert!(
+        none.contains("FAIL ap: the login cannot read the device"),
+        "{none}"
     );
 }
